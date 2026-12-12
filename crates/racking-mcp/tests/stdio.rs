@@ -643,6 +643,44 @@ fn profile_through_mcp() {
 }
 
 #[test]
+fn limits_through_mcp() {
+    let dir = std::env::temp_dir().join(format!("racking-mcp-limits-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let config = racking_server::Config::parse(&format!(
+        "bind = \"127.0.0.1:0\"\ndata_dir = {:?}\n[agents.linux]\ntoken = \"{LINUX}\"\nrole = \"main\"\n\
+         [agents.windows]\ntoken = \"{WINDOWS}\"\n",
+        dir.join("data").display().to_string()
+    ))
+    .expect("config");
+    let server = racking_server::start(&config).expect("start");
+    let url = format!("http://{}", server.addr());
+    let mut linux = Mcp::spawn(&url, LINUX, &dir.join("linux"));
+    let mut windows = Mcp::spawn(&url, WINDOWS, &dir.join("windows"));
+
+    let sent = linux.ok(
+        "racking_send",
+        json!({"to": "windows", "title": "Review only", "limits": ["net=none", "fs-write="]}),
+    );
+    assert!(sent.starts_with("j1 task sent to windows"), "{sent}");
+    let refused = windows.error(
+        "racking_send",
+        json!({"to": "linux", "title": "t", "limits": ["net=none"]}),
+    );
+    assert!(refused.contains("403 not_allowed"), "{refused}");
+    let shown = windows.ok("racking_show", json!({"job": "j1"}));
+    assert!(
+        fenced(&shown)
+            .contains("Requested limits (set by main; apply only with rack mode limit apply): net=none fs-write="),
+        "inside the fence: {shown}"
+    );
+
+    linux.close();
+    windows.close();
+    server.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn broadcast_through_mcp() {
     const MAC: &str = "mac-token-0123456789abcdef00";
     let dir = std::env::temp_dir().join(format!("racking-mcp-bcast-{}", std::process::id()));

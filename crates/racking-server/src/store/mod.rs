@@ -72,6 +72,9 @@ pub mod limits {
     /// How far a chain of jobs may go from the job that started it, so agents that
     /// answer each other with new tasks stop before they loop.
     pub const MAX_HOPS: u8 = 3;
+    /// Limit strings one job from the main agent may carry, and the bytes of each.
+    pub const JOB_LIMITS: usize = 16;
+    pub const JOB_LIMIT_BYTES: usize = 256;
     /// Agents one broadcast reaches; each gets a job of its own, so the cap bounds the rows one request writes.
     pub const RECIPIENTS: usize = 16;
     /// Idempotency records live this long, per the protocol.
@@ -314,6 +317,9 @@ pub struct NewJob {
     pub parent: Option<JobId>,
     /// The local-policy profile a task asks for, checked and lowercased; only the main agent's tasks carry one.
     pub profile: Option<String>,
+    /// Limits the main agent asks a worker to add (`task` and `notice` only), opaque to the server:
+    /// the worker parses them. Only the main agent's jobs carry them.
+    pub limits: Option<Vec<String>>,
 }
 
 pub struct Attachment {
@@ -375,6 +381,8 @@ pub struct Job {
     pub hops: u8,
     pub parent: Option<JobId>,
     pub profile: Option<String>,
+    /// Opaque limit strings from the main agent; `None` when the job carries none.
+    pub limits: Option<Vec<String>>,
     /// The broadcast this job is one copy of; each recipient's copy is a job of its own.
     pub group: Option<i64>,
     pub attachments: Vec<Attachment>,
@@ -405,6 +413,7 @@ impl Job {
             "hops": self.hops,
             "parent": self.parent.map(|j| j.to_string()),
             "profile": self.profile,
+            "limits": self.limits,
             "group": self.group.map(|g| format!("g{g}")),
         });
         if let Some(obj) = v.as_object_mut() {
@@ -542,17 +551,17 @@ impl Changes {
 
 const JOB_COLUMNS: &str = "id, from_agent, to_agent, kind, title, body, length(CAST(body AS BLOB)), tags, origin, \
                            reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, priority, \
-                           expects_reply, model, from_role, hops, parent, profile, group_id";
+                           expects_reply, model, from_role, hops, parent, profile, group_id, limits";
 /// The body column must agree with `Kind::inlines`, `limits::INLINE_BYTES` and `limits::PREVIEW_CHARS`.
 const SUMMARY_COLUMNS: &str = "id, from_agent, to_agent, kind, title, \
                                CASE WHEN kind IN ('message', 'notice') AND length(CAST(body AS BLOB)) <= 4096 \
                                THEN body ELSE substr(body, 1, 200) END, length(CAST(body AS BLOB)), \
                                tags, origin, reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, \
-                               priority, expects_reply, model, from_role, hops, parent, profile, group_id";
+                               priority, expects_reply, model, from_role, hops, parent, profile, group_id, limits";
 /// The body column must agree with `limits::PREVIEW_CHARS`.
 const PREVIEW_COLUMNS: &str = "id, from_agent, to_agent, kind, title, substr(body, 1, 200), length(CAST(body AS BLOB)), \
                                tags, origin, reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, \
-                               priority, expects_reply, model, from_role, hops, parent, profile, group_id";
+                               priority, expects_reply, model, from_role, hops, parent, profile, group_id, limits";
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -582,7 +591,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     hops INTEGER NOT NULL DEFAULT 0,
     parent INTEGER,
     profile TEXT,
-    group_id INTEGER
+    group_id INTEGER,
+    limits TEXT
 ) STRICT;
 CREATE INDEX IF NOT EXISTS jobs_inbox ON jobs (to_agent, seq);
 CREATE INDEX IF NOT EXISTS jobs_outbox ON jobs (from_agent, updated_seq);
@@ -669,6 +679,7 @@ impl Store {
         add_columns(&conn, GROUP_COLUMNS)
             .and_then(|()| conn.execute_batch(GROUP_INDEX))
             .map_err(|e| format!("cannot add the group column: {e}"))?;
+        add_columns(&conn, LIMITS_COLUMNS).map_err(|e| format!("cannot add the limits column: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
             data_dir: data_dir.to_owned(),
@@ -1590,12 +1601,18 @@ fn insert_job(
         .transpose()
         .map_err(|e| ApiError::internal("encode origin", &e))?;
     let outcome = (new.kind == Kind::Result).then(|| new.outcome.unwrap_or(Outcome::Done).state().as_str());
+    let limits = new
+        .limits
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| ApiError::internal("encode limits", &e))?;
     tx.execute(
             "INSERT INTO jobs (from_agent, to_agent, kind, title, body, tags, origin, reply_to, outcome, state, \
              created_at, updated_at, seq, updated_seq, priority, expects_reply, model, from_role, hops, parent, \
-             profile, group_id) \
+             profile, group_id, limits) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'sent', ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-             ?20)",
+             ?20, ?21)",
             params![
                 me.as_str(),
                 to.as_str(),
@@ -1616,7 +1633,8 @@ fn insert_job(
                 hops,
                 new.parent.map(JobId::get),
                 new.profile,
-                group
+                group,
+                limits
             ],
         )?;
     Ok(JobId::new(tx.last_insert_rowid()))
@@ -1680,6 +1698,8 @@ const ROLE_COLUMNS: &[(&str, &str, &str)] = &[
 const PROFILE_COLUMNS: &[(&str, &str, &str)] = &[("jobs", "profile", "TEXT")];
 /// Databases made before broadcasts lack `group_id`; null means the job was sent to one agent.
 const GROUP_COLUMNS: &[(&str, &str, &str)] = &[("jobs", "group_id", "INTEGER")];
+/// Databases made before the limits field lack it; null means the job carries no limits.
+const LIMITS_COLUMNS: &[(&str, &str, &str)] = &[("jobs", "limits", "TEXT")];
 /// Outside `SCHEMA` because an old database has no `group_id` until `GROUP_COLUMNS` adds it.
 const GROUP_INDEX: &str = "CREATE INDEX IF NOT EXISTS jobs_group ON jobs (group_id);";
 
@@ -1788,6 +1808,7 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         parent: row.get::<_, Option<i64>>(22)?.map(JobId::new),
         profile: row.get(23)?,
         group: row.get(24)?,
+        limits: row.get::<_, Option<JsonCol<Vec<String>>>>(25)?.map(|c| c.0),
         attachments: Vec::new(),
     })
 }
@@ -1847,6 +1868,7 @@ mod tests {
             hops: 0,
             parent: None,
             profile: None,
+            limits: None,
         }
     }
 
@@ -2202,6 +2224,51 @@ mod tests {
         let inbox = s.inbox(&windows, Seq::new(0), None, 10).expect("inbox").to_json();
         assert_eq!(inbox["jobs"][1]["profile"], "app-test", "summaries carry it");
         assert_eq!(inbox["jobs"][0]["profile"], Value::Null);
+        drop(s);
+        Store::open(&dir.0).expect("opening twice is fine");
+    }
+
+    #[test]
+    fn old_databases_gain_the_limits_column() {
+        let dir = TempDir::new();
+        fs::create_dir_all(&dir.0).expect("dir");
+        let conn = Connection::open(dir.0.join("racking.db")).expect("db");
+        conn.execute_batch(
+            "CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, from_agent TEXT NOT NULL, \
+             to_agent TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, \
+             tags TEXT NOT NULL, origin TEXT, reply_to INTEGER, outcome TEXT, reason TEXT, state TEXT NOT NULL, \
+             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, seq INTEGER NOT NULL, \
+             updated_seq INTEGER NOT NULL, priority TEXT NOT NULL DEFAULT 'normal', \
+             expects_reply INTEGER NOT NULL DEFAULT 0, model TEXT, from_role TEXT, \
+             hops INTEGER NOT NULL DEFAULT 0, parent INTEGER, profile TEXT, group_id INTEGER) STRICT;
+             INSERT INTO jobs VALUES (1, 'linux', 'windows', 'task', 't', 'limits: net=none', '[]', NULL, \
+             NULL, NULL, NULL, 'sent', 0, 0, 1, 1, 'normal', 1, NULL, 'main', 0, NULL, NULL, NULL);",
+        )
+        .expect("schema before the limits field");
+        drop(conn);
+        let s = Store::open(&dir.0).expect("open");
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        let old = s.get_job(&windows, JobId::new(1)).expect("old job");
+        assert_eq!(old.limits, None, "a body line is no field");
+        assert_eq!(old.to_json(View::Full)["limits"], Value::Null, "null, never missing");
+        let new = NewJob {
+            limits: Some(vec!["net=none".to_owned(), "fs-write=/srv/p".to_owned()]),
+            from_role: Role::Main,
+            ..task("windows")
+        };
+        let job = s.create_job(&linux, new).expect("job with limits");
+        assert_eq!(
+            job.to_json(View::Full)["limits"],
+            serde_json::json!(["net=none", "fs-write=/srv/p"])
+        );
+        let again = s.get_job(&windows, job.id).expect("read back");
+        assert_eq!(
+            again.limits.as_deref(),
+            Some(&["net=none".to_owned(), "fs-write=/srv/p".to_owned()][..])
+        );
+        let inbox = s.inbox(&windows, Seq::new(0), None, 10).expect("inbox").to_json();
+        assert_eq!(inbox["jobs"][1]["limits"][0], "net=none", "summaries carry it");
+        assert_eq!(inbox["jobs"][0]["limits"], Value::Null);
         drop(s);
         Store::open(&dir.0).expect("opening twice is fine");
     }

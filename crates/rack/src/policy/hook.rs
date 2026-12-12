@@ -49,6 +49,7 @@ pub(super) const RACK_PROTOCOL: &[&str] = &[
     "--version",
     "-V",
     "policy",
+    "mode",
 ];
 pub(super) const RACK_POLICY_SUBCOMMANDS: &[&str] = &["decide", "show", "check", "release"];
 /// What `off` still lets a worker run: `rack` commands that only read, so it can see what is
@@ -525,6 +526,11 @@ fn rack(args: &[String], cwd: &str, scope: &Scope) -> Verdict {
     {
         return Verdict::Deny("of rack policy, a worker runs decide, show, check and release only".to_owned());
     }
+    if sub == "mode" && !super::protected::mode_tightens_or_reads(&args[1..]) {
+        return Verdict::Deny(
+            "of rack mode, a worker runs show, list, limit list, limit add and limit apply only".to_owned(),
+        );
+    }
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     let mut positional = Vec::new();
@@ -918,6 +924,10 @@ network = ["example.org:443"]
             "rack send linux x",
             "rack update",
             "rack policy init",
+            "rack mode set open --for 1h",
+            "rack mode limit remove net",
+            "rack mode limit clear",
+            "rack mode off",
             "rack --state /tmp/s inbox",
             "RACK_POLICY=/tmp/p rack policy decide j1",
         ] {
@@ -929,6 +939,13 @@ network = ["example.org:443"]
             json!({"command": "/usr/bin/true --ok --n=1", "run_in_background": true}),
         );
         assert!(matches!(background, Verdict::Deny(_)));
+        for cmd in [
+            "rack mode limit apply j1",
+            "rack mode limit add net=none",
+            "rack mode show",
+        ] {
+            assert!(allowed(&h.bash(Some(&a), cmd)), "only tightens or reads: {cmd}");
+        }
         let elsewhere = h.run_in(
             Some(&a),
             "Bash",

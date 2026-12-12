@@ -53,9 +53,10 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  report: findings to read later, up to 1 MiB
   rack send TO TITLE [--body TEXT|-] [--tag T]... [--origin REPO#ID] [--attach FILE]...
             [--kind task|comment|result] [--reply-to JOB] [--outcome done|failed] [--priority P]
-            [--model M] [--needs NAME,...] [--force] [--profile NAME]
+            [--model M] [--needs NAME,...] [--force] [--profile NAME] [--limit KIND=VALUE]...
                                                  task: work with states (accept, result); main only:
-                                                 --profile asks the worker's policy for that profile
+                                                 --profile asks the worker's policy for that profile,
+                                                 --limit asks the worker to tighten its own limits
   rack inbox [--since N] [--state STATE] [--limit N]
   rack inbox --unread [--count]                  jobs past the saved cursor, without delivering them;
                                                  --count prints only how many (for a stop hook)
@@ -106,7 +107,7 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  a worker's local policy: what it may run on its own
                                                  for a task from main (~/.config/rack/policy.toml)
   rack mode show | list | set NAME [--for DURATION] [--limit KIND=VALUE]... | off
-            | limit add KIND=VALUE... | limit remove KIND[=VALUE] | limit list | limit clear
+            | limit add KIND=VALUE... | limit apply JOB | limit remove KIND[=VALUE] | limit list | limit clear
                                                  the owner's switch for what this worker does on its
                                                  own: off, profile, supervised, auto (default), open,
                                                  a [modes.NAME] recipe, and limits on top of any
@@ -649,6 +650,7 @@ fn send(c: &Client, args: &[String]) -> Result<()> {
         args,
         &[
             "body", "tag", "origin", "attach", "kind", "reply-to", "outcome", "priority", "model", "needs", "profile",
+            "limit",
         ],
         &["force"],
     )?;
@@ -686,6 +688,11 @@ fn send(c: &Client, args: &[String]) -> Result<()> {
         if let Some(v) = opts.value(opt) {
             job[field] = json!(v);
         }
+    }
+    // Sent as written: the worker parses them with its own grammar (its paths may be Windows ones).
+    let limits: Vec<&str> = opts.all("limit").collect();
+    if !limits.is_empty() {
+        job["limits"] = json!(limits);
     }
     let on_missing = if opts.flag("force") {
         rack::needs::OnMissing::SendAnyway
@@ -858,6 +865,9 @@ fn show(c: &Client, args: &[String]) -> Result<()> {
     }
     if let Some(p) = text::requested_profile(&j) {
         println!("{}{p}", text::REQUESTED_PROFILE);
+    }
+    if let Some(l) = j.limits.as_deref().filter(|l| !l.is_empty()) {
+        println!("{}{}", text::REQUESTED_LIMITS, l.join(" "));
     }
     if j.expects_reply && text::is_delivery(&j.kind) {
         println!(
@@ -1394,11 +1404,12 @@ fn mode(args: &[String]) -> Result<()> {
         ["off"] => mode_cmd::set("off", for_, &[]),
         ["limit", "add", specs @ ..] => mode_cmd::limit(&mode_cmd::LimitAction::Add(specs)),
         ["limit", "remove", spec] => mode_cmd::limit(&mode_cmd::LimitAction::Remove(spec)),
+        ["limit", "apply", job] => mode_cmd::limit_apply(job, connect),
         ["limit", "list"] => mode_cmd::limit(&mode_cmd::LimitAction::List),
         ["limit", "clear"] => mode_cmd::limit(&mode_cmd::LimitAction::Clear),
         _ => Err(RackError::Usage(
             "expected one of: show, list, set NAME [--for DURATION] [--limit KIND=VALUE]..., off, \
-             limit add KIND=VALUE..., limit remove KIND[=VALUE], limit list, limit clear"
+             limit add KIND=VALUE..., limit apply JOB, limit remove KIND[=VALUE], limit list, limit clear"
                 .to_owned(),
         )),
     }

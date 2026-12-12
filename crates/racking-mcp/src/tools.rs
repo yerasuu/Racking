@@ -245,6 +245,9 @@ fn send(c: &Client, a: args::SendJob) -> Outcome {
     if let Some(p) = a.profile {
         job["profile"] = json!(p);
     }
+    if let Some(l) = a.limits {
+        job["limits"] = json!(l);
+    }
     let created = c.create_job(&job)?;
     let warning = warning.map(|w| format!("Warning: {w}.\n")).unwrap_or_default();
     Ok(format!(
@@ -553,6 +556,9 @@ fn show(c: &Client, a: args::Job) -> Outcome {
         }
         if let Some(m) = &j.model {
             let _ = writeln!(out, "{SUGGESTED_MODEL}{m}");
+        }
+        if let Some(l) = j.limits.as_deref().filter(|l| !l.is_empty()) {
+            let _ = writeln!(out, "{}{}", text::REQUESTED_LIMITS, l.join(" "));
         }
         if j.expects_reply && text::is_delivery(&j.kind) {
             let _ = writeln!(out, "reply expected: answer with racking_say, reply_to {}", j.id);
@@ -884,7 +890,8 @@ pub fn list() -> Value {
              published capabilities (racking_agents) are checked first: if any is missing nothing is sent and \
              the call fails, unless `force` is true (then it warns and sends). Capabilities are self-published, \
              so the check is advice. `profile` (main agent only) names the profile of the worker's local policy \
-             the task asks for; the worker's policy decides whether it runs.",
+             the task asks for; the worker's policy decides whether it runs. `limits` (main agent only) asks the \
+             worker to tighten itself with `rack mode limit apply JOB`; it can never loosen anything.",
             json!({
                 "to": {"type": "string", "description": "Recipient agent name, from racking_whoami."},
                 "title": {"type": "string", "description": "One line, 1 to 200 characters."},
@@ -904,7 +911,8 @@ pub fn list() -> Value {
                 "model": model,
                 "needs": {"type": "array", "items": {"type": "string"}, "description": "Capabilities the recipient must have published, e.g. [\"nvidia\", \"windows\"]."},
                 "force": {"type": "boolean", "default": false, "description": "With needs: send even if the recipient lacks some (a warning is returned)."},
-                "profile": {"type": "string", "pattern": "^[a-z0-9-]{1,32}$", "description": "Main agent only, kind=task only: the profile of the worker's local policy this task asks to run in. The worker's policy decides; a worker that sets it gets 403."}
+                "profile": {"type": "string", "pattern": "^[a-z0-9-]{1,32}$", "description": "Main agent only, kind=task only: the profile of the worker's local policy this task asks to run in. The worker's policy decides; a worker that sets it gets 403."},
+                "limits": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 256}, "minItems": 1, "maxItems": 16, "description": "Main agent only, kind=task only: limits the worker is asked to add to itself (rack mode limit apply JOB), each KIND=VALUE as in rack help mode, e.g. [\"net=none\", \"fs-write=/srv/proj\"], or [\"mode=off\"]. They only tighten; a worker that sets them gets 403."}
             }),
             &["to", "title"],
             false,

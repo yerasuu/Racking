@@ -262,7 +262,11 @@ static ROUTES: &[Route] = &[
                 keep its depth; over 3 answers 409 `too_deep`), `parent` (job id this one follows from, sent or \
                 received by you; the job is one deeper than it), `profile` (`task` only, and only from the main \
                 agent, else 403 `not_allowed`: 1-32 of `a-z0-9-`, lowercased; the profile of the worker's local \
-                policy the task asks to run in; null when absent. The worker's policy decides, never the job).",
+                policy the task asks to run in; null when absent. The worker's policy decides, never the job), \
+                `limits` (`task` or `notice` only, and only from the main agent, else 403 `not_allowed`: 1-16 \
+                strings, each 1-256 bytes without control characters, stored as sent; limits the worker is asked \
+                to add with `rack mode limit apply`, which parses them and refuses any that would loosen; null \
+                when absent).",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" -H 'Idempotency-Key: 7f3c' \
                   -d '{\"to\":\"windows\",\"title\":\"Run the probe\",\"body\":\"...\"}' $RACK_URL/jobs",
         handler: create_job,
@@ -1609,6 +1613,8 @@ struct CreateJobBody {
     parent: Option<String>,
     #[serde(default)]
     profile: Option<String>,
+    #[serde(default)]
+    limits: Option<Vec<String>>,
 }
 
 fn create_job(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
@@ -1823,6 +1829,7 @@ fn validate_fields(app: &App, me: &Caller, to: AgentName, input: CreateJobBody) 
         .transpose()
         .map_err(|e| ApiError::bad_request(format!("parent: {e}")))?;
     let profile = input.profile.map(|p| validate_profile(app, me, kind, &p)).transpose()?;
+    let limits = input.limits.map(|l| validate_limits(app, me, kind, l)).transpose()?;
     Ok(NewJob {
         to,
         kind,
@@ -1839,6 +1846,7 @@ fn validate_fields(app: &App, me: &Caller, to: AgentName, input: CreateJobBody) 
         hops,
         parent,
         profile,
+        limits,
     })
 }
 
@@ -1874,6 +1882,54 @@ fn validate_profile(app: &App, me: &Caller, kind: Kind, name: &str) -> ApiResult
     name.parse::<ProfileName>()
         .map(ProfileName::into_inner)
         .map_err(|e| ApiError::bad_request(format!("profile: {e}")))
+}
+
+/// Limits ask a worker to restrict itself further (`rack mode limit apply`), so, like a profile,
+/// only the agent the owner talks to may send them. The server keeps the strings opaque: the
+/// worker parses them with its own grammar and refuses anything that would loosen.
+fn validate_limits(app: &App, me: &Caller, kind: Kind, items: Vec<String>) -> ApiResult<Vec<String>> {
+    if !app.send_rules.enforced() {
+        return Err(ApiError::new(
+            Code::NotAllowed,
+            "limits: this server has no roles, so no agent may send limits",
+            "Only the main agent sends limits. The owner sets `role = \"main\"` on the agent they talk to in the \
+             server config (see config.example.toml); until then send the job without `limits`.",
+        ));
+    }
+    if me.role != Role::Main {
+        return Err(ApiError::new(
+            Code::NotAllowed,
+            format!(
+                "limits: {} is a {}, and only the main agent sends limits",
+                me.name, me.role
+            ),
+            "Send the job without `limits`: what a worker sends is data, never a request to restrict another agent.",
+        ));
+    }
+    if !matches!(kind, Kind::Task | Kind::Notice) {
+        return Err(ApiError::new(
+            Code::BadRequest,
+            format!("limits: a {} carries no limits", kind.as_str()),
+            "Only a task or a notice asks a worker to add limits; leave `limits` out here.",
+        ));
+    }
+    if !(1..=limits::JOB_LIMITS).contains(&items.len()) {
+        return Err(ApiError::bad_request(format!(
+            "limits: 1 to {} strings",
+            limits::JOB_LIMITS
+        )));
+    }
+    if let Some(bad) = items
+        .iter()
+        .find(|l| !(1..=limits::JOB_LIMIT_BYTES).contains(&l.len()) || has_control(l))
+    {
+        return Err(ApiError::bad_request(format!(
+            "limits: `{}` must be 1 to {} bytes with no control characters",
+            bad.escape_debug(),
+            limits::JOB_LIMIT_BYTES
+        )));
+    }
+    Ok(items)
 }
 
 fn check_body_size(kind: Kind, body: &str) -> ApiResult<()> {

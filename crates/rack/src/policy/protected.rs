@@ -714,16 +714,20 @@ pub(super) fn program_name(word: &str) -> &str {
     base.strip_suffix(".exe").unwrap_or(base)
 }
 
-/// Whether `rack mode ...` (the words after `rack`) only reads the mode or adds a limit, which only
-/// tightens: `mode show`, `mode list`, `mode limit list`, `mode limit add ...`.
+/// Whether `rack mode ...` (the words after `rack`) only reads the mode or adds limits, which only
+/// tightens: `mode show`, `mode list`, `mode limit list`, `mode limit add ...`, `mode limit apply JOB`.
 fn tightens_or_reads(rest: &[&str]) -> bool {
-    let Some(at) = rest.iter().position(|w| *w == "mode") else {
-        return false;
-    };
+    rest.iter()
+        .position(|w| *w == "mode")
+        .is_some_and(|at| mode_tightens_or_reads(&rest[at + 1..]))
+}
+
+/// The same test on the words after `rack mode`.
+pub(super) fn mode_tightens_or_reads<S: AsRef<str>>(after_mode: &[S]) -> bool {
+    let word = |i: usize| after_mode.get(i).map(AsRef::as_ref);
     matches!(
-        rest.get(at + 1..at + 3)
-            .unwrap_or(rest.get(at + 1..).unwrap_or_default()),
-        ["show" | "list", ..] | ["limit", "list" | "add"]
+        (word(0), word(1)),
+        (Some("show" | "list"), _) | (Some("limit"), Some("list" | "add" | "apply"))
     )
 }
 
@@ -993,6 +997,10 @@ mod tests {
             // Removing a limit loosens; adding one does not hide a second command.
             "rack mode limit remove net".to_owned(),
             "rack mode limit clear".to_owned(),
+            "rack mode limit".to_owned(),
+            "rack mode set auto".to_owned(),
+            "rack mode off".to_owned(),
+            "rack mode limit apply j1; rack mode limit remove net".to_owned(),
             "rack mode limit add net=none; rack mode set open --for 1h".to_owned(),
             "rack mode".to_owned(),
         ] {
@@ -1014,6 +1022,7 @@ mod tests {
             "rack mode list",
             "rack mode limit list",
             "rack mode limit add net=none fs-write=/tmp",
+            "rack mode limit apply j42",
         ] {
             assert_eq!(p.bash(cmd, Some("/opt/rack/rack")), None, "{cmd}");
         }

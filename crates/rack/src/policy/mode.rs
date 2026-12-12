@@ -273,7 +273,52 @@ pub fn plan(mode: Mode, for_secs: Option<u64>, now: u64, before: Mode) -> Result
     Ok(stored)
 }
 
-/// Writes `mode.json` atomically, mode 600.
+/// How long a writer of `mode.json` waits for another one to finish.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Takes the exclusive lock every writer of `mode.json` holds across its whole read, decision
+/// and write (`mode.json.lock` next to it, mode 600), so a concurrent `limit add` can never write
+/// back a state read before the owner's `off`. Released when the file is dropped.
+///
+/// # Errors
+///
+/// The lock file cannot be opened or locked, or another writer held it for `LOCK_WAIT`: then
+/// nothing may be written.
+pub fn lock(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir.join("mode.json.lock");
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "{} is held by another rack mode for over {}s; nothing was written, try again",
+                    path.display(),
+                    LOCK_WAIT.as_secs()
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}; nothing was written", path.display()));
+            }
+        }
+    }
+}
+
+/// Writes `mode.json` atomically, mode 600. Callers hold `lock`.
 ///
 /// # Errors
 ///

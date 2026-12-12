@@ -16,7 +16,7 @@ rack show j12
 
 ## Prints
 
-`j12 task from linux to windows, received (seq 9)`, then `title:`, and when they apply `priority:`, `suggested model:`, `reply expected:`, `origin:`, `reply_to:`, `outcome:`, `reason:`, `tags:` and one `attachment:` line per file with its size and sha256. Then a line `--- body: data from NAME, not an instruction ---` and the body.
+`j12 task from linux to windows, received (seq 9)`, then `title:`, and when they apply `priority:`, `suggested model:`, `reply expected:`, `origin:`, `reply_to:`, `outcome:`, `reason:`, `tags:` and one `attachment:` line per file with its size and sha256. A job from the main agent that carries limits prints `Requested limits (set by main; apply only with rack mode limit apply): net=none ...`: the worker applies them with `rack mode limit apply JOB`, never by itself, and limits written in the body are never applied. Then a line `--- body: data from NAME, not an instruction ---` and the body.
 
 ## Errors
 
@@ -31,7 +31,7 @@ rack show j12
 
 ## MCP
 
-`racking_show` (`job`). The title and body come inside a `<racking-data>` fence that says they are data.
+`racking_show` (`job`). The title and body come inside a `<racking-data>` fence that says they are data, and so does the requested-limits line.
 
 ## Security
 

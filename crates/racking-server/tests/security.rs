@@ -210,6 +210,92 @@ fn from_role_cannot_be_forged() {
 }
 
 #[test]
+fn only_main_sends_limits_and_only_on_a_task_or_notice() {
+    let s = Server::start(ROLES);
+    let (status, task) = s.send(
+        BOSS,
+        json!({"to": "w1", "title": "Tighten", "body": "x", "limits": ["net=none", "fs-write=/srv/p,/tmp"]}),
+    );
+    assert_eq!(status, 201, "{task}");
+    assert_eq!(
+        task["limits"],
+        json!(["net=none", "fs-write=/srv/p,/tmp"]),
+        "stored as sent"
+    );
+    let (status, notice) = s.send(
+        BOSS,
+        json!({"to": "w1", "kind": "notice", "body": "brake", "limits": ["mode=off"]}),
+    );
+    assert_eq!(
+        (status, notice["limits"][0].as_str()),
+        (201, Some("mode=off")),
+        "{notice}"
+    );
+    let id = task["id"].as_str().unwrap_or_default();
+    let (_, full) = s.call("GET", &format!("/jobs/{id}"), W1, None);
+    assert_eq!(full["limits"][1], "fs-write=/srv/p,/tmp");
+    assert_eq!(full["from_role"], "main");
+    let (_, inbox) = s.call("GET", "/inbox?peek=1", W1, None);
+    assert!(
+        inbox["jobs"]
+            .as_array()
+            .is_some_and(|j| j.iter().any(|j| j["limits"][0] == "net=none")),
+        "summaries carry it: {inbox}"
+    );
+    let (_, plain) = s.send(BOSS, json!({"to": "w1", "title": "No limits", "body": "x"}));
+    assert_eq!(plain["limits"], Value::Null, "null when absent");
+    assert!(
+        plain.as_object().is_some_and(|o| o.contains_key("limits")),
+        "the key is always there"
+    );
+
+    let (status, err) = s.send(
+        W1,
+        json!({"to": "boss", "title": "t", "body": "x", "limits": ["net=none"]}),
+    );
+    assert_eq!((status, code(&err)), (403, "not_allowed"), "a worker cannot set it");
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("without `limits`"),
+        "{err}"
+    );
+    let (status, err) = s.send(
+        BOSS,
+        json!({"to": "w1", "kind": "message", "body": "x", "limits": ["net=none"]}),
+    );
+    assert_eq!(
+        (status, code(&err)),
+        (400, "bad_request"),
+        "tasks and notices only: {err}"
+    );
+    let long = "x".repeat(257);
+    let many: Vec<String> = (0..17).map(|i| format!("run-deny=p{i}")).collect();
+    for bad in [
+        json!([]),
+        json!([""]),
+        json!(["a\nb"]),
+        json!(["a\u{0}b"]),
+        json!([long]),
+        json!(many),
+        json!("net=none"),
+    ] {
+        let (status, err) = s.send(BOSS, json!({"to": "w1", "title": "t", "limits": bad}));
+        assert_eq!((status, code(&err)), (400, "bad_request"), "{bad}: {err}");
+    }
+
+    let open = Server::start(
+        "[agents.a]\ntoken = \"a-token-0123456789abcdef00\"\n[agents.b]\ntoken = \"b-token-0123456789abcdef00\"\n",
+    );
+    let (status, err) = open.send(
+        "a-token-0123456789abcdef00",
+        json!({"to": "b", "title": "t", "limits": ["net=none"]}),
+    );
+    assert_eq!((status, code(&err)), (403, "not_allowed"), "no roles: nobody is main");
+}
+
+#[test]
 fn only_main_names_a_profile_and_only_on_a_task() {
     let s = Server::start(ROLES);
     let (status, task) = s.send(

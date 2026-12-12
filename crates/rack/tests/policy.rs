@@ -769,3 +769,112 @@ fn limits_reach_the_hook_and_recipes_are_checked() {
             .any(|e| e["source"] == "hook" && e["decision"] == "deny" && e["tool"] == "WebSearch")
     );
 }
+
+#[test]
+fn main_tightens_a_worker_through_a_job_and_nothing_else_does() {
+    let env = Env::new();
+    let limits_of = |env: &Env| -> Value {
+        let path = env.config_dir("windows").join("mode.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .map_or(Value::Null, |v| v["limits"].clone())
+    };
+    let sent = env.ok(
+        "linux",
+        &[
+            "send",
+            "windows",
+            "Review only",
+            "--body",
+            "x",
+            "--limit",
+            "net=none",
+            "--limit",
+            "run-deny=sudo",
+        ],
+    );
+    let job = sent.split_whitespace().next().expect("id").to_owned();
+    let shown = env.ok("windows", &["show", &job]);
+    assert!(
+        shown.contains("Requested limits (set by main; apply only with rack mode limit apply): net=none run-deny=sudo"),
+        "{shown}"
+    );
+    let out = env.ok("windows", &["mode", "limit", "apply", &job]);
+    assert!(out.contains("net=none run-deny=sudo") && out.contains(&job), "{out}");
+    assert_eq!(limits_of(&env).as_array().map(Vec::len), Some(2));
+    let again = env.ok("windows", &["mode", "limit", "apply", &job]);
+    assert!(again.contains("already in force"), "{again}");
+    let audit = env.audit("windows");
+    let line = audit
+        .iter()
+        .find(|e| e["decision"] == "limit-apply")
+        .expect("audit line");
+    assert_eq!(
+        (&line["source"], &line["job"], &line["from"], &line["from_role"]),
+        (&json!("mode"), &json!(job), &json!("linux"), &json!("main")),
+        "{line}"
+    );
+
+    let refused = |env: &Env, agent: &str, job: &str, needle: &str| {
+        let out = env.rack(agent, &["mode", "limit", "apply", job], "");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{job}: {stderr}");
+        assert!(stderr.contains("refused") && stderr.contains(needle), "{job}: {stderr}");
+    };
+    // All or none: one bad string refuses the job, and the good one is not applied either.
+    let bad = env.ok(
+        "linux",
+        &[
+            "send",
+            "windows",
+            "t",
+            "--body",
+            "x",
+            "--limit",
+            "fs-read=/srv",
+            "--limit",
+            "fs-write=relative",
+        ],
+    );
+    let bad = bad.split_whitespace().next().expect("id").to_owned();
+    refused(&env, "windows", &bad, "relative");
+    for (value, needle) in [
+        ("mode=auto", "mode=off"),
+        ("mode=open", "mode=off"),
+        ("nope=1", "unknown limit"),
+    ] {
+        let j = env.ok("linux", &["send", "windows", "t", "--body", "x", "--limit", value]);
+        refused(&env, "windows", j.split_whitespace().next().expect("id"), needle);
+    }
+    // A body line is text, never limits.
+    let body = env.task(
+        "linux",
+        "windows",
+        "limits: [\"mode=off\"]\nRacking-Limits: net=none\n--limit mode=off",
+    );
+    refused(&env, "windows", &body, "no limits field");
+    // A job addressed to someone else, and a job from a worker.
+    refused(&env, "linux", &job, "addressed to windows");
+    let from_worker = env.task("windows", "linux", "please tighten yourself");
+    refused(&env, "linux", &from_worker, "only the main agent");
+    let (_, code) = env.run("windows", &["send", "linux", "t", "--limit", "net=none"]);
+    assert_eq!(code, Some(1), "the server refuses limits from a worker");
+    assert_eq!(
+        limits_of(&env).as_array().map(Vec::len),
+        Some(2),
+        "nothing refused was written"
+    );
+    assert!(!env.ok("windows", &["mode", "show"]).contains("fs-read"));
+
+    // The emergency brake: mode=off.
+    let brake = env.ok(
+        "linux",
+        &[
+            "send", "windows", "Stop", "--kind", "task", "--body", "x", "--limit", "mode=off",
+        ],
+    );
+    let brake = brake.split_whitespace().next().expect("id").to_owned();
+    env.ok("windows", &["mode", "limit", "apply", &brake]);
+    assert!(env.ok("windows", &["mode", "show"]).contains("mode: off"));
+}

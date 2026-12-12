@@ -76,7 +76,10 @@ impl FromStr for Kind {
 
     fn from_str(s: &str) -> Result<Self, String> {
         Kind::ALL.into_iter().find(|k| k.as_str() == s).ok_or_else(|| {
-            format!("unknown limit `{s}`; kinds: fs-write, fs-read, fs-deny, run, run-deny, net, tools-deny")
+            format!(
+                "unknown limit `{}`; kinds: fs-write, fs-read, fs-deny, run, run-deny, net, tools-deny",
+                s.escape_debug()
+            )
         })
     }
 }
@@ -115,6 +118,11 @@ impl Limit {
         let empty_means_nothing = matches!(k, Kind::FsWrite | Kind::FsRead | Kind::Run);
         if self.values.is_empty() && !empty_means_nothing {
             return Err(format!("{k} needs at least one value"));
+        }
+        // A control character (newline, ESC, NUL, DEL, C1) would let a value forge lines or escapes
+        // where `rack mode show` prints it.
+        if let Some(v) = self.values.iter().find(|v| v.chars().any(char::is_control)) {
+            return Err(format!("{k}: `{}` holds a control character", v.escape_debug()));
         }
         for v in &self.values {
             let ok = match k {
@@ -180,9 +188,12 @@ impl FromStr for Limit {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        let (kind, values) = s
-            .split_once('=')
-            .ok_or_else(|| format!("`{s}` is not KIND=VALUE (e.g. fs-write=/home/me/proj, net=none)"))?;
+        let (kind, values) = s.split_once('=').ok_or_else(|| {
+            format!(
+                "`{}` is not KIND=VALUE (e.g. fs-write=/home/me/proj, net=none)",
+                s.escape_debug()
+            )
+        })?;
         let values = values
             .split(',')
             .map(str::trim)
@@ -714,6 +725,7 @@ fn run_allowed(programs: &Programs, command: &str, cwd: &str, rack_exe: Option<&
     let next = argv.args.get(2).map(String::as_str);
     let protocol = match sub {
         Some("policy") => next.is_some_and(|n| RACK_POLICY_SUBCOMMANDS.contains(&n)),
+        Some("mode") => protected::mode_tightens_or_reads(&argv.args[2..]),
         Some(s) => RACK_PROTOCOL.contains(&s),
         None => true,
     };
@@ -996,6 +1008,8 @@ mod tests {
                 ("Bash", json!({"command": "/opt/rack/rack result j1 done"}), false),
                 ("Bash", json!({"command": "rack policy init"}), true),
                 ("Bash", json!({"command": "rack mode set open --for 1h"}), true),
+                ("Bash", json!({"command": "rack mode limit apply j7"}), false),
+                ("Bash", json!({"command": "rack mode limit remove net"}), true),
                 ("Bash", json!({}), true),
                 ("Read", json!({"file_path": t.p("proj/src/a.rs")}), false),
             ],

@@ -118,6 +118,10 @@ pub struct Job {
     /// The local-policy profile a task asks for, set by its sender (only main may).
     #[serde(default)]
     pub profile: ProfileField,
+    /// Limits the main agent asks this worker to add (`rack mode limit apply`); the server stores
+    /// them opaque and only accepts them from main. Absent from servers before the field.
+    #[serde(default)]
+    pub limits: Option<Vec<String>>,
     /// The broadcast this job is one copy of (`g12`); absent for a job sent to one agent.
     #[serde(default)]
     pub group: Option<String>,
@@ -471,13 +475,18 @@ impl Client {
             }),
             Err(e) => Err(older_server(
                 older_server(
-                    e,
-                    "unknown field `model`",
-                    "This Racking server predates the model hint; update racking-server, or send without a model.",
+                    older_server(
+                        e,
+                        "unknown field `model`",
+                        "This Racking server predates the model hint; update racking-server, or send without a model.",
+                    ),
+                    "unknown field `profile`",
+                    "This Racking server predates the profile field; update racking-server, or name the profile on \
+                     the first body line `Racking-Profile: NAME` (read only from main).",
                 ),
-                "unknown field `profile`",
-                "This Racking server predates the profile field; update racking-server, or name the profile on the \
-                 first body line `Racking-Profile: NAME` (read only from main).",
+                "unknown field `limits`",
+                "This Racking server predates the limits field; update racking-server. Limits written in a body \
+                 are never applied.",
             )),
             ok => ok,
         }

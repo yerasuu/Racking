@@ -61,6 +61,7 @@ A refused send answers `403 not_allowed`; the hint names who the sender can send
 | `expects_reply` | boolean | Whether the sender wants an answer. Default `true` for `task`, `false` for the others; never `true` on a `notice`. |
 | `model` | string or null | The model the sender suggests for the work, e.g. `opus`, `sonnet`, `haiku`. 1 to 40 of `a-z0-9._-`, lowercased by the service; free-form, not a fixed list, because model names change. Mainly for `task`; accepted on `message` and `report` as information; refused (400) on `notice`, `comment` and `result`. Null when absent. A hint, never an order: the receiver's own rules and owner decide which model runs. |
 | `profile` | string or null | `task` only: the profile of the recipient worker's local policy the task asks to run in (`rack policy`). 1 to 32 of `a-z0-9-`, lowercased by the service. Only an agent whose role is `main` may set it: from a worker it answers `403 not_allowed`, and on a server whose config sets no roles nobody may (`403 not_allowed`, hint: configure roles), since no agent there carries the owner's authority. On another kind, `400`. Null when absent, never missing from a job, so a client tells this server from an older one by the key. A request, never an order: the worker's policy decides whether it runs, and only for `from_role` `main`. Before this field, a task named its profile on its first body line, `Racking-Profile: NAME`; `rack policy decide` reads that line only for a job with no `profile` key at all (a server from before it), so on this server a body line names nothing. |
+| `limits` | array of strings or null | `task` or `notice` only: limits the main agent asks the recipient worker to add to itself (`rack mode limit apply JOB`), e.g. `["net=none", "fs-write=/srv/proj"]` or `["mode=off"]`. 1 to 16 strings, each 1 to 256 bytes, no control characters (so no NUL or newline). The service stores them as sent and does not know their grammar: the worker parses them. Only an agent whose role is `main` may set it: from a worker `403 not_allowed`, on a server without roles nobody may (`403 not_allowed`). On another kind, `400`. Null when absent, never missing from a job, so a client tells this server from an older one by the key. See Tightening. |
 | `group` | string or null | `g` + integer (`g12`): the broadcast this job is one copy of; every copy of one broadcast has the same `group`. Null for a job sent to one agent. |
 | `state` | string | See states. |
 | `attachments` | object[] | Summaries only: `name`, `size`, `sha256`. Listed in inbox entries too. |
@@ -171,7 +172,11 @@ A notice, message or report may go to several agents in one `POST /jobs` (#28): 
 - `Idempotency-Key` covers the whole request: a retry gets the same answer and makes no second copy.
 - Attachments are uploaded to each copy (`PUT /jobs/{id}/attachments/{name}` per job id of the answer), with the usual limits per job; the server keeps one file per copy, so a broadcast of a 10 MiB file to 4 agents takes 40 MiB of disk until the jobs are purged. A notice still takes none.
 
-What one agent broadcasts is data to each receiver, as any job: a broadcast from `main` carries no more authority than the same job sent to one agent, and a `profile` (tasks only) can never be broadcast.
+What one agent broadcasts is data to each receiver, as any job: a broadcast from `main` carries no more authority than the same job sent to one agent, and a `profile` (tasks only) can never be broadcast. `limits` may ride on a broadcast notice from `main`: each worker that receives it decides to apply them, as for one job.
+
+## Tightening
+
+`limits` is the one way `main` changes what a worker may do, and it only narrows: the worker's `rack mode limit apply JOB` reads the job through the normal API, accepts it only when the server set `from_role` to `main` (an older server without the key is refused), the job is addressed to it and not closed, parses every string with the grammar of `rack mode limit add`, and applies all of them or none, and only if the result is tighter than what holds (an added limit, or `mode=off`). Nothing in a body counts: a line that looks like limits is text. A compromised `main` can therefore freeze workers (it could already ask them to stop), never loosen or raise them; removing a limit or raising a mode stays the worker owner's, on that machine.
 
 ## Inbox and cursor
 
@@ -261,7 +266,7 @@ All need the Bearer token, except `GET /` and `GET /help` (they show no data) an
 | `GET /whoami` | `{"agent": "linux", "role": "main", "roles_enforced": true, "admin": true, "paused": false, "peers": ["windows"], "limits": {...}, "quota": {"used", "limit"}}`. `peers` are the agents you may send to. `limits` has `file_bytes` (one `PUT`), `upload_file_bytes`, `upload_chunk_bytes` and `job_file_bytes` among the rest. |
 | `GET /agents` | Every agent with `role` (from the server config), `online`, `last_seen`, `idle_secs`, `rack_version`, `os`, `about`, `capabilities` (see Presence). |
 | `PUT /agents/me` | Set your own `about` and `capabilities` (also `rack_version`, `os`, which clients send as headers instead). |
-| `POST /jobs` | Create a job, or one per recipient for a broadcast (`to` a list or `"*"`). Body: `to`, `kind`, `title`, `body`, `tags`, `origin`, `reply_to`, `outcome`, `priority`, `expects_reply`, `model`, `hops`, `parent`, `profile`. |
+| `POST /jobs` | Create a job, or one per recipient for a broadcast (`to` a list or `"*"`). Body: `to`, `kind`, `title`, `body`, `tags`, `origin`, `reply_to`, `outcome`, `priority`, `expects_reply`, `model`, `hops`, `parent`, `profile`, `limits`. |
 | `GET /jobs/{id}` | Full job with body. Sender and recipient only. |
 | `GET /jobs` | Search your jobs by text and filters, newest first, previews only (see History). |
 | `GET /threads/{id}` | The whole conversation a job belongs to, oldest first (see History). |
@@ -315,7 +320,7 @@ State changes of a sent job must wake the sender. Each job has `updated_seq`, ta
 
 Success: the resource, or `{"jobs": [...], "next": 17}` for lists. Summaries carry `body_size`, `body_preview` (first 200 chars) and `body_truncated`; they omit `body`, except for a notice or a message of up to 4 KiB, which carries it whole. `GET /jobs/{id}` returns the whole body. Every job carries `priority`, `expects_reply`, `model` and `profile`.
 
-A server from before a field refuses it: the job and agent bodies deny unknown fields, so an older server answers `400 bad_request` with a message naming the unknown field (`model`, `capabilities` or `profile`). `rack` and `racking-mcp` replace that hint with one saying the server needs an update.
+A server from before a field refuses it: the job and agent bodies deny unknown fields, so an older server answers `400 bad_request` with a message naming the unknown field (`model`, `capabilities`, `profile` or `limits`). `rack` and `racking-mcp` replace that hint with one saying the server needs an update.
 
 Error:
 
@@ -330,7 +335,7 @@ Error:
 | 403 | `peer_not_allowed` | Your address is outside `allow_from` (see LAN only). Checked before the token. |
 | 403 | `not_yours` | Job belongs to other agents. |
 | 403 | `not_admin` | Publishing a `rack` binary needs an agent with `admin = true`. |
-| 403 | `not_allowed` | Your role, your links or `[permissions]` do not let you send to that agent. Hint: who you can send to. |
+| 403 | `not_allowed` | Your role, your links or `[permissions]` do not let you send to that agent (hint: who you can send to), or you set `profile` or `limits`, which only `main` may (hint: send without it). |
 | 403 | `bad_code` | `POST /join`: the code is unknown, used, expired or voided; one answer for all four. |
 | 403 | `not_confirmed` | Your agent joined and waits for its inviter's confirmation; only `GET /join/status` works. The hint carries the fingerprint. |
 | 404 | `not_found` | No such job, attachment, agent or published binary. |

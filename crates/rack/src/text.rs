@@ -47,6 +47,9 @@ pub fn profile_tag(job: &Job) -> String {
 /// How a requested profile is labelled where the job is shown whole.
 pub const REQUESTED_PROFILE: &str = "Requested profile (set by the sender; applies only if the sender role is main): ";
 
+/// How the limits main asks a worker to add are labelled where the job is shown whole.
+pub const REQUESTED_LIMITS: &str = "Requested limits (set by main; apply only with rack mode limit apply): ";
+
 /// ` [g12]` after the recipient of a job that is one copy of a broadcast.
 pub fn group_tag(job: &Job) -> String {
     job.group.as_deref().map(|g| format!(" [{g}]")).unwrap_or_default()

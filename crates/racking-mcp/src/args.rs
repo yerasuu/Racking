@@ -222,6 +222,7 @@ pub struct SendJob {
     #[serde(default)]
     pub force: bool,
     pub profile: Option<String>,
+    pub limits: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]

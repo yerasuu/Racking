@@ -3,13 +3,33 @@
 
 use std::time::Duration;
 
-use rack::client::{RackError, Result};
+use serde_json::Value;
+
+use rack::client::{Client, Job, RackError, Result, job_id};
 use rack::policy::journal::{self, Entry};
 use rack::policy::limits::{Kind, Limit};
 use rack::policy::mode::{self, Mode, Stored};
 
 use crate::pairing;
 use crate::policy_cmd::Files;
+
+/// Prints one line with every control character escaped, so a stored value or a reason quoting
+/// a damaged file can never forge a line or a terminal escape.
+fn out(line: &str) {
+    println!("{}", printable(line));
+}
+
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_debug().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
 
 /// How long `set open` waits for the owner's answer on the terminal.
 const CONFIRM_WAIT: Duration = Duration::from_secs(120);
@@ -20,7 +40,7 @@ pub fn show() -> Result<()> {
     let now = journal::now();
     println!("mode: {}", m.mode);
     if let Some(r) = &m.recipe {
-        println!("recipe: {r}");
+        out(&format!("recipe: {r}"));
     }
     match m.set_at {
         Some(at) => println!("since: {}", mode::utc(at)),
@@ -37,7 +57,7 @@ pub fn show() -> Result<()> {
         None => println!("expires: never"),
     }
     if let Some(why) = &m.fallback {
-        println!("reason: {why}");
+        out(&format!("reason: {why}"));
     }
     println!("layers (a call goes through only if every layer lets it):");
     println!("  mode {}: {}", m.mode, m.mode.summary());
@@ -47,7 +67,7 @@ pub fn show() -> Result<()> {
         } else {
             ""
         };
-        println!("  limit {l}: {}{note}", l.describe());
+        out(&format!("  limit {l}: {}{note}", l.describe()));
     }
     Ok(())
 }
@@ -77,14 +97,14 @@ pub fn list() -> Result<()> {
                 } else {
                     limits.join(" ")
                 };
-                println!("{mark} {name:<10} recipe: {} with {limits}", r.base);
+                out(&format!("{mark} {name:<10} recipe: {} with {limits}", r.base));
             }
         }
         Ok(None) => {}
-        Err(problems) => println!("  (recipes unknown: {problems}; see rack policy check)"),
+        Err(problems) => out(&format!("  (recipes unknown: {problems}; see rack policy check)")),
     }
     for l in &current.limits {
-        println!("limit {l}: {}", l.describe());
+        out(&format!("limit {l}: {}", l.describe()));
     }
     Ok(())
 }
@@ -114,6 +134,124 @@ pub enum LimitAction<'a> {
     Remove(&'a str),
     List,
     Clear,
+}
+
+/// `rack mode limit apply JOB`: the limits the main agent put in a job's `limits` field.
+pub fn limit_apply(job: &str, connect: impl FnOnce() -> Result<Client>) -> Result<()> {
+    let id = job_id(job)?;
+    let files = Files::locate()?;
+    let c = connect()?;
+    let me: Value = c.get("/whoami")?;
+    let job: Job = c.get(&format!("/jobs/{id}"))?;
+    let asker = Asker {
+        me: me["agent"].as_str().unwrap_or_default(),
+        paused: me["paused"] == true,
+    };
+    apply_job(&files, &asker, &job, journal::now())
+}
+
+/// Who reads the job: this agent's name and whether the server holds it paused.
+struct Asker<'a> {
+    me: &'a str,
+    paused: bool,
+}
+
+/// Applies the job's limits, all or none, only from the main agent and only to tighten. Only the
+/// `limits` field counts: nothing in the body is read.
+fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Result<()> {
+    let refuse = |why: String| {
+        Err(RackError::Local(format!(
+            "limit apply {}: refused, {why}; nothing changed",
+            job.id
+        )))
+    };
+    if job.to != asker.me {
+        return refuse(format!("the job is addressed to {}, not to {}", job.to, asker.me));
+    }
+    if job.from_role.as_deref() != Some("main") {
+        return refuse(format!(
+            "the sender {} has role {}, and only the main agent may tighten a worker",
+            job.from,
+            job.from_role.as_deref().unwrap_or("unset (a server before roles)")
+        ));
+    }
+    if !matches!(job.kind.as_str(), "task" | "notice") {
+        return refuse(format!("a {} carries no limits", job.kind));
+    }
+    if !matches!(job.state.as_str(), "sent" | "received" | "accepted") {
+        return refuse(format!("the job is already {}", job.state));
+    }
+    if asker.paused {
+        return refuse("this agent is paused on the server".to_owned());
+    }
+    let Some(items) = job.limits.as_deref().filter(|l| !l.is_empty()) else {
+        return refuse("the job has no limits field (limits written in a body are never applied)".to_owned());
+    };
+    let mut off = false;
+    let mut added = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(value) = item.strip_prefix("mode=") {
+            if value != "off" {
+                return refuse(format!("`{item}`: the only mode a job may set is mode=off"));
+            }
+            off = true;
+            continue;
+        }
+        match item.parse::<Limit>() {
+            Ok(l) => added.push(l),
+            Err(e) => return refuse(format!("`{item}`: {e}")),
+        }
+    }
+    let path = mode::mode_path(&files.dir);
+    let _lock = lock(files)?;
+    let stored = mode::load(&path, now)
+        .map_err(|why| RackError::Local(format!("limit apply {}: refused, {why}; nothing changed", job.id)))?;
+    let mut stored = stored.unwrap_or(Stored {
+        mode: Mode::Auto,
+        set_at: now,
+        expires_at: None,
+        then: None,
+        limits: Vec::new(),
+        recipe: None,
+    });
+    let before: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
+    let was_off = mode::read(&path, now).mode == Mode::Off;
+    stored.limits = merged(std::mem::take(&mut stored.limits), added);
+    let after: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
+    let to_off = off && !was_off;
+    if to_off {
+        stored.mode = Mode::Off;
+        stored.set_at = now;
+        stored.expires_at = None;
+        stored.then = None;
+    }
+    if after == before && !to_off {
+        println!("limits: already in force, nothing changed ({})", job.id);
+        return Ok(());
+    }
+    let show = |v: &[String]| if v.is_empty() { "none".to_owned() } else { v.join(" ") };
+    let off_note = if to_off { ", mode off" } else { "" };
+    let change = Change {
+        reason: format!(
+            "limit apply {} from {} (main): limits {} (were {}){off_note}",
+            job.id,
+            job.from,
+            show(&after),
+            show(&before)
+        ),
+        done: format!(
+            "limits: {} (were {}){off_note}, applied from {} by {}",
+            show(&after),
+            show(&before),
+            job.id,
+            job.from
+        ),
+        decision: "limit-apply",
+        raises: false,
+        stored,
+        job: Some((job.id.clone(), job.from.clone())),
+    };
+    apply(files, change, None, "limit apply")
 }
 
 pub fn limit(action: &LimitAction) -> Result<()> {
@@ -207,6 +345,8 @@ struct Change {
     decision: &'static str,
     reason: String,
     done: String,
+    /// The job and sender a change came from (`limit apply`), for the audit line.
+    job: Option<(String, String)>,
 }
 
 /// Audits and writes a change. One that loosens is refused inside Claude Code and when it cannot
@@ -224,10 +364,10 @@ fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str
     let entry = Entry {
         source: "mode",
         decision: change.decision,
-        job: None,
+        job: change.job.as_ref().map(|(job, _)| job.as_str()),
         profile: None,
-        from: None,
-        from_role: None,
+        from: change.job.as_ref().map(|(_, from)| from.as_str()),
+        from_role: change.job.as_ref().map(|_| "main"),
         tool: None,
         mode: Some(change.stored.mode.as_str()),
         reason: &change.reason,
@@ -238,8 +378,10 @@ fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str
         }
         eprintln!("rack: {e}");
     }
+    #[cfg(test)]
+    tests::widen_race();
     mode::write(&mode::mode_path(&files.dir), &change.stored).map_err(RackError::Local)?;
-    println!("{}", change.done);
+    out(&change.done);
     Ok(())
 }
 
@@ -257,9 +399,51 @@ fn set_with(
 ) -> Result<()> {
     let extra = parse_limits(limit_specs)?;
     let secs = for_.map(mode::parse_duration).transpose().map_err(RackError::Usage)?;
+    let refuse_inside = |p: &Planned| -> Result<()> {
+        match &under_claude {
+            Some(why) if p.change.raises => Err(RackError::Local(format!(
+                "rack mode set {name} runs inside a Claude Code session ({why}); the owner switches modes from a \
+                 terminal outside Claude Code (from inside only `rack mode off` and changes that only add limits work)"
+            ))),
+            _ => Ok(()),
+        }
+    };
+    // A first look without the lock, so other writers do not wait while the owner is asked.
+    let first = plan_set(files, name, secs, &extra, now)?;
+    refuse_inside(&first)?;
+    if first.new == Mode::Open {
+        let question = format!(
+            "Mode open {}: Racking will allow every tool call of this worker's Claude Code sessions, \
+             the protected set included (still audited), except what the owner's limits deny. Switch to open? \
+             [y/N] ",
+            first.span
+        );
+        if !confirm(&question)? {
+            return Err(RackError::Local(format!(
+                "mode open was not confirmed; the mode stays {}",
+                first.before
+            )));
+        }
+    }
+    let _lock = lock(files)?;
+    // Decided again under the lock, from what is stored now.
+    let planned = plan_set(files, name, secs, &extra, now)?;
+    refuse_inside(&planned)?;
+    apply(files, planned.change, None, &format!("set {name}"))
+}
+
+/// What `set` would write, read from the mode stored now.
+struct Planned {
+    new: Mode,
+    before: Mode,
+    span: String,
+    change: Change,
+}
+
+fn plan_set(files: &Files, name: &str, secs: Option<u64>, extra: &[Limit], now: u64) -> Result<Planned> {
     let before = files.mode();
     let (new, recipe, limits) = match name.parse::<Mode>() {
-        Ok(m) => (m, None, merged(before.limits.clone(), extra)),
+        Ok(m) => (m, None, merged(before.limits.clone(), extra.to_vec())),
         Err(e) => {
             let unknown = || RackError::Usage(format!("{e}, and no [modes.{name}] recipe in the policy"));
             if rack::policy::recipe_name(name).is_err() {
@@ -272,7 +456,7 @@ fn set_with(
                 ))
             })?;
             let r = policy.as_ref().and_then(|p| p.recipes.get(name)).ok_or_else(unknown)?;
-            (r.base, Some(name.to_owned()), merged(r.limits.clone(), extra))
+            (r.base, Some(name.to_owned()), merged(r.limits.clone(), extra.to_vec()))
         }
     };
     let mut stored = mode::plan(new, secs, now, before.mode).map_err(RackError::Usage)?;
@@ -288,25 +472,6 @@ fn set_with(
         || "with no end".to_owned(),
         |s| format!("for {}, then {then}", mode::duration(s)),
     );
-    if raises && let Some(why) = &under_claude {
-        return Err(RackError::Local(format!(
-            "rack mode set {name} runs inside a Claude Code session ({why}); the owner switches modes from a \
-             terminal outside Claude Code (from inside only `rack mode off` and changes that only add limits work)"
-        )));
-    }
-    if new == Mode::Open {
-        let question = format!(
-            "Mode open {span}: Racking will allow every tool call of this worker's Claude Code sessions, \
-             the protected set included (still audited), except what the owner's limits deny. Switch to open? \
-             [y/N] "
-        );
-        if !confirm(&question)? {
-            return Err(RackError::Local(format!(
-                "mode open was not confirmed; the mode stays {}",
-                before.mode
-            )));
-        }
-    }
     let shown = recipe.map_or_else(|| new.to_string(), |r| format!("{r} ({new})"));
     let limits = if stored.limits.is_empty() {
         String::new()
@@ -314,20 +479,34 @@ fn set_with(
         let list: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
         format!(", limits {}", list.join(" "))
     };
-    let change = Change {
-        reason: format!("set by rack mode {span} (was {}){limits}", before.mode),
-        done: format!("mode: {shown} {span} (was {}){limits}", before.mode),
-        decision: "set",
-        raises,
-        stored,
-    };
-    apply(files, change, None, &format!("set {name}"))
+    Ok(Planned {
+        new,
+        before: before.mode,
+        change: Change {
+            reason: format!("set by rack mode {span} (was {}){limits}", before.mode),
+            done: format!("mode: {shown} {span} (was {}){limits}", before.mode),
+            decision: "set",
+            raises,
+            stored,
+            job: None,
+        },
+        span,
+    })
+}
+
+/// The `mode.json` lock, held by every writer from its read to its write.
+fn lock(files: &Files) -> Result<std::fs::File> {
+    mode::lock(&files.dir).map_err(RackError::Local)
 }
 
 /// `limit add|remove|list|clear` on the stored mode: adding only tightens, so the agent may do it;
 /// removing loosens, so only the owner does, outside Claude Code.
 fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Option<String>) -> Result<()> {
     let path = mode::mode_path(&files.dir);
+    let _lock = match action {
+        LimitAction::List => None,
+        _ => Some(lock(files)?),
+    };
     let stored = mode::load(&path, now).map_err(|why| {
         RackError::Local(format!(
             "{why}; the mode is off until the owner sets it (rack mode set NAME)"
@@ -348,7 +527,7 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
                 println!("no limits");
             }
             for l in &stored.limits {
-                println!("{l}: {}", l.describe());
+                out(&format!("{l}: {}", l.describe()));
             }
             return Ok(());
         }
@@ -357,6 +536,10 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
                 return Err(RackError::Usage("rack mode limit add needs KIND=VALUE".to_owned()));
             }
             stored.limits = merged(std::mem::take(&mut stored.limits), parse_limits(specs)?);
+            if stored.limits.len() == before.len() {
+                println!("limits: already in force, nothing changed");
+                return Ok(());
+            }
             ("limit-add", false, format!("limit add {}", specs.join(" ")))
         }
         LimitAction::Remove(spec) => {
@@ -392,6 +575,7 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
         decision,
         raises,
         stored,
+        job: None,
     };
     apply(files, change, under_claude, &what)
 }
@@ -402,6 +586,106 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    static WIDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Test seam: while the stress test runs, every writer sleeps between its decision and its
+    /// write, so an unlocked read-modify-write would lose the owner's `off` almost every time.
+    pub(super) fn widen_race() {
+        if WIDEN.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+
+    #[test]
+    fn the_owners_off_is_never_lost_to_concurrent_writers() {
+        WIDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        for round in 0..25 {
+            let d = Dir::new(&format!("race-{round}"));
+            let files = d.files();
+            let workers: Vec<_> = (0..4)
+                .map(|t| {
+                    let files = d.files();
+                    std::thread::spawn(move || {
+                        let spec = format!("run-deny=p{t}");
+                        limit_with(&files, &LimitAction::Add(&[spec.as_str()]), journal::now(), None)
+                            .expect("limit add");
+                    })
+                })
+                .collect();
+            set_with(&files, "off", None, &[], journal::now(), None, |_| panic!("asked")).expect("off");
+            for w in workers {
+                w.join().expect("worker");
+            }
+            let m = files.mode();
+            assert_eq!(m.mode, Mode::Off, "round {round}: the owner's off was lost");
+            assert_eq!(m.limits.len(), 4, "round {round}: a limit was lost: {:?}", m.limits);
+            let leftovers: Vec<_> = fs::read_dir(&files.dir)
+                .expect("dir")
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "no temp file is left behind");
+        }
+        WIDEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn adding_a_limit_already_in_force_writes_and_audits_nothing() {
+        let d = Dir::new("noop");
+        let files = d.files();
+        let now = journal::now();
+        limit_with(&files, &LimitAction::Add(&["net=none"]), now, None).expect("add");
+        let log = || fs::read_to_string(journal::audit_path(&files.dir)).expect("audit");
+        let (before, written) = (log(), fs::read(mode::mode_path(&files.dir)).expect("mode"));
+        limit_with(&files, &LimitAction::Add(&["net=none"]), now + 5, None).expect("again");
+        assert_eq!(log(), before, "no audit line");
+        assert_eq!(
+            fs::read(mode::mode_path(&files.dir)).expect("mode"),
+            written,
+            "no write"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = fs::metadata(files.dir.join("mode.json.lock")).expect("lock file");
+            assert_eq!(lock.permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn control_characters_never_reach_a_limit_or_the_screen() {
+        let d = Dir::new("control");
+        let files = d.files();
+        let now = journal::now();
+        let spoof = "fs-deny=/tmp/x\nmode: off (set by owner)";
+        for bad in [
+            spoof,
+            "fs-deny=/tmp/\u{1b}[2Jx",
+            "run-deny=a\u{7f}",
+            "tools-deny=a\u{85}b",
+            "net=\u{0}",
+        ] {
+            let err = limit_with(&files, &LimitAction::Add(&[bad]), now, None).expect_err(bad);
+            let RackError::Usage(message) = &err else {
+                panic!("{err}");
+            };
+            assert!(!message.chars().any(char::is_control), "{message:?}");
+        }
+        assert!(!mode::mode_path(&files.dir).exists(), "nothing written");
+        fs::write(
+            mode::mode_path(&files.dir),
+            r#"{"mode":"auto","set_at":1,"limits":[{"kind":"fs-deny","values":["/tmp/x\nmode: auto"]}]}"#,
+        )
+        .expect("hand-edited");
+        let m = files.mode();
+        assert_eq!(
+            (m.mode, m.limits.len()),
+            (Mode::Off, 0),
+            "an edited control character means off"
+        );
+        assert_eq!(printable("a\nb\u{1b}c"), "a\\nb\\u{1b}c");
+    }
 
     struct Dir(PathBuf);
 

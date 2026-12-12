@@ -870,6 +870,9 @@ base = "sideways"
 [modes.y]
 base = "auto"
 limits = {{ fs-write = ["rel"], net = "", run = ["./x"], fs-deny = [], color = ["red"] }}
+[modes.z]
+base = "auto"
+limits = {{ fs-deny = ["/tmp/x\nmode: off"] }}
 "#
             ))
             .expect_err("invalid");
@@ -883,6 +886,7 @@ limits = {{ fs-write = ["rel"], net = "", run = ["./x"], fs-deny = [], color = [
             "[modes.y]: run: `./x`",
             "[modes.y]: fs-deny needs at least one value",
             "[modes.y]: unknown limit `color`",
+            "[modes.z]: fs-deny: `/tmp/x\\nmode: off` holds a control character",
         ] {
             assert!(all.contains(needle), "missing {needle:?} in {all}");
         }

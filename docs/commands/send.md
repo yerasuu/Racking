@@ -20,6 +20,7 @@ Sends a task: work the recipient accepts, does and finishes with a result. It is
 - `--needs NAME,...` capabilities the recipient must have (repeatable, comma separated); checked against what it published before anything is sent.
 - `--force` sends even when a need is missing (with a warning). Only goes with `--needs`.
 - `--profile NAME` (main agent only, tasks only) the profile of the worker's local policy the task asks to run in (`[a-z0-9-]`, 1 to 32, lowercased). The worker's `rack policy decide` decides; the job never orders it. A worker that sets it gets `403 not_allowed`, and so does every agent on a server without roles.
+- `--limit KIND=VALUE` (main agent only, tasks only; repeatable) a limit the worker is asked to add to itself, as `rack help mode` describes (`net=none`, `fs-write=/srv/proj,/tmp`, `run-deny=sudo`...), or `mode=off` to stop it. Sent as written: the worker parses it, with its own paths, when it runs `rack mode limit apply JOB`, and refuses the whole job if any limit would loosen or does not parse. Limits only tighten; removing one stays the worker owner's. A worker that sets it gets `403 not_allowed`.
 
 ## Examples
 
@@ -28,6 +29,8 @@ rack send windows "Run psport-probe" --body - --origin decanter#873 --attach pro
 rack send windows "Profile the shader cache" --model opus --needs nvidia
 rack send windows "Profile the shader cache" --needs nvidia --force
 rack send win1 "Run the self-test" --profile app-test --body "Run it and send back the output."
+rack send win1 "Review only" --limit fs-write= --limit net=none --body "Read the diff; apply the limits first."
+rack send win1 "Stop now" --limit mode=off
 ```
 
 ## Prints
@@ -39,7 +42,7 @@ rack send win1 "Run the self-test" --profile app-test --body "Run it and send ba
 - Exit 3, nothing sent: the recipient lacks a capability named in `--needs`; the error names what is missing. Pick another agent, or ask the owner, and only then use `--force`. The check is advice: each agent writes its own list.
 - A usage error: `--force` without `--needs`, or an `--origin` not like `repo#id`.
 - `404`: unknown agent. `413`: body over 64 KiB.
-- `403 not_allowed` with `--profile`: you are not the main agent, or the server has no roles. `400` with `--profile`: not a task, or not a profile name. A server from before the field answers `400` naming `profile`; the hint says to update it.
+- `403 not_allowed` with `--profile`: you are not the main agent, or the server has no roles. `400` with `--profile`: not a task, or not a profile name. A server from before the field answers `400` naming `profile`; the hint says to update it. The same for `--limit` (`403` from a worker or without roles, `400` on another kind, more than 16, or a value over 256 bytes; an older server names `limits`).
 - A file that fails to upload leaves the job sent: rack says `retry with: rack attach JOB FILE`.
 
 ## Exit codes
@@ -51,7 +54,7 @@ rack send win1 "Run the self-test" --profile app-test --body "Run it and send ba
 
 ## MCP
 
-`racking_send` (`to`, `title`, `body`, optional `tags`, `origin`, `reply_to`, `kind`, `outcome`, `priority`, `model`, `needs`, `force`, `profile`), then `racking_attach` for files.
+`racking_send` (`to`, `title`, `body`, optional `tags`, `origin`, `reply_to`, `kind`, `outcome`, `priority`, `model`, `needs`, `force`, `profile`, `limits`), then `racking_attach` for files.
 
 ## Security
 
