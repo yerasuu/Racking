@@ -517,14 +517,7 @@ fn judge_hook(stdin: &str) -> Verdict {
     }
 }
 
-pub fn settings(bypass: bool) -> Result<()> {
-    if bypass {
-        // The owner's choice of full autonomy: no policy file and no hook (a hook's deny would still hold in
-        // bypass mode), so nothing is asked and nothing is refused by Racking.
-        let json = serde_json::to_string_pretty(&hook::bypass_settings()).map_err(|e| local("print settings", e))?;
-        println!("{json}");
-        return Ok(());
-    }
+pub fn settings() -> Result<()> {
     let files = Files::locate()?;
     // No policy is fine: the hook works in auto, open and off without one. A broken one is not.
     let p = match files.load_optional() {

@@ -393,15 +393,9 @@ fn settings_carry_the_hook_and_the_inbound_choice() {
 }
 
 #[test]
-fn bypass_settings_need_no_policy_and_carry_no_hook() {
+fn the_bypass_option_is_gone() {
     let env = Env::new();
-    // No policy file exists here: the owner's bypass choice does not read one.
-    let s: Value = serde_json::from_str(&env.ok("windows", &["policy", "settings", "--bypass"])).expect("json");
-    assert_eq!(s["permissions"]["defaultMode"], "bypassPermissions");
-    assert_eq!(s["skipDangerousModePermissionPrompt"], true);
-    assert_eq!(s["crossSessionInbound"], "accept");
-    assert!(s.get("hooks").is_none(), "a hook would still deny: {s}");
-    let (_, code) = env.run("windows", &["policy", "check", "--bypass"]);
+    let (_, code) = env.run("windows", &["policy", "settings", "--bypass"]);
     assert_eq!(code, Some(2));
 }
 

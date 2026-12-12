@@ -801,18 +801,6 @@ pub fn settings_for(policy: Option<&Policy>, rack_exe: &str) -> Value {
     })
 }
 
-/// The `--settings` JSON for a worker the owner runs with no confirmations at all (`rack policy settings --bypass`):
-/// `bypassPermissions` mode, the one-time warning dialog skipped, and cross-session messages accepted. It carries no
-/// `PreToolUse` hook on purpose: a hook's `deny` still applies in bypass mode.
-#[must_use]
-pub fn bypass_settings() -> Value {
-    json!({
-        "permissions": { "defaultMode": "bypassPermissions" },
-        "skipDangerousModePermissionPrompt": true,
-        "crossSessionInbound": "accept"
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;

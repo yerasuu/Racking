@@ -26,7 +26,6 @@ Subcommands:
 - `release` ends the active profile when the task is finished (send the result first).
 - `hook` is a Claude Code `PreToolUse` command hook for the worker's session: it reads the hook's JSON on stdin and prints a decision (`permissionDecision` `allow`, `deny` or `ask`) as the [hooks reference](https://code.claude.com/docs/en/hooks.md#pretooluse-decision-control) defines it, exit 0. It reads the mode on every call: `off` allows only the read-only `rack` commands, `auto` allows everything but the protected set, `open` allows everything, and `profile` and `supervised` hold the session to the active profile as follows (`rack help mode`). In `profile` and `supervised`, Bash commands are read as a plain argv (any `;`, `|`, `&`, redirection, `$`, backquote, glob or `~` outside single quotes is denied, since commands never go through a shell) and must match an `allow_run` rule of the active profile exactly, from a working directory inside the workdir; leading `NAME=value` words only for names in `env_allow`; the profile's `timeout_secs` caps the call's `timeout` (`updatedInput`), and background runs are denied. `Read`, `Glob` and `Grep` must stay in `read` or `write` paths, `Edit`, `Write` and `NotebookEdit` in `write` paths, `WebFetch` on a `network` host. `rack` itself (by name or this binary's path) may run the worker's protocol (`whoami`, `inbox`, `wait`, `show`, `accept`, `reject`, `result`, `attach`, `get-attachment`, `say`, `notify`, `report`, `links`, `guide`, and `policy decide`, `show`, `check`, `release`) even with no profile, but files it would send or save must be inside the active profile, and `--state` is refused. `AskUserQuestion`, `ExitPlanMode` and `TodoWrite` are left to Claude Code. Anything else is denied; with no active profile, `[worker] no_profile = "ask"` asks the owner instead. Unreadable input, an unusable policy or a damaged active file deny.
 - `settings` prints a `--settings` JSON for the worker's Claude Code session, the same for every mode (the hook reads the mode itself, so switching needs no restart): the hook on every tool (`"matcher": "*"`, run as this binary with `args` `["policy", "hook"]`, no shell), `permissions.defaultMode` `default`, `permissions.allow` for the exact commands of enabled profiles, `permissions.deny` for `sudo` and, when a policy file exists, `WebSearch` and, when no enabled profile has a network host, `WebFetch` (settings are read once when the session starts, so with a policy file those stay denied in every mode, `auto` and `open` included), and `"crossSessionInbound": "accept"`. It needs no policy file; one that exists but does not validate makes it fail. `default` rather than `bypassPermissions` because a hook that crashes or times out is a non-blocking error in Claude Code: with `bypassPermissions` the call would run unchecked, with `default` Claude Code asks instead (checked against Claude Code 2.1.337 on Linux with `claude -p`: a missing or crashing hook fell back to Claude Code's own check, which refused a write it could not ask about; not checked interactively or on Windows). Keys from the [settings reference](https://code.claude.com/docs/en/settings-reference.md) (`hooks`, `permissions`, `crossSessionInbound`) and [permissions](https://code.claude.com/docs/en/permissions.md). Use it only in the worker's own `claude --settings FILE`, never in user settings.
-- `settings --bypass` prints the static, hookless `--settings` JSON for a worker the **owner** wants fully autonomous without any mode (`permissions.defaultMode` `bypassPermissions`, `skipDangerousModePermissionPrompt`, `crossSessionInbound: accept`). It needs no policy file and carries **no hook**, because a hook's `deny` would still hold in bypass mode: nothing is asked and Racking refuses nothing, so the policy, profiles and `decide` do not apply to that session. Run the worker with `claude --dangerously-skip-permissions --settings FILE` (the flag makes the mode explicit; Claude Code refuses it as root on Linux). Only for a machine and a LAN the owner trusts (decision #57), never in user settings.
 
 Every decision of `decide`, `release` and `hook` is appended to `~/.config/rack/policy-audit.log`: one JSON line with time, source, decision, job, profile, sender, `from_role`, tool, the effective `mode` and reason (the hook's lines take the sender and its role from the active profile, where `decide --accept` stored them; `from_role` is `null` when the server sent none, or for a state file written by an older `rack`), never a body, command line or token; mode 600, rotated at 1 MiB keeping three old files. An allow that cannot be logged becomes a deny.
 
@@ -37,7 +36,6 @@ What the hook cannot see: what an allowed program does once it runs (its own fil
 ## Options
 
 - `--workdir DIR` (`init` only) the workdir to write into the template, an absolute path. Default `~/rack-work` (`%USERPROFILE%\rack-work`).
-- `--bypass` (`settings` only) the no-confirmation settings above, instead of the policy-bound ones.
 - `--accept` (`decide` only) when allowed, accept the task and activate its profile.
 
 Environment: `RACK_POLICY=FILE` reads another policy file; set it only as the owner, never from a job. The active profile and audit log stay in the config directory.
@@ -55,18 +53,6 @@ rack policy release
 rack policy settings > ~/.config/rack/worker-settings.json
 claude --settings ~/.config/rack/worker-settings.json
 rack mode set profile                  # hold the worker to its profiles (the default is auto)
-```
-
-A fully autonomous worker, chosen by the owner (Linux, `~/.config/rack/`; Windows PowerShell, `$env:APPDATA\rack\`):
-
-```sh
-rack policy settings --bypass > ~/.config/rack/worker-bypass.json
-claude --dangerously-skip-permissions --settings ~/.config/rack/worker-bypass.json
-```
-
-```powershell
-rack policy settings --bypass | Set-Content -Encoding utf8 $env:APPDATA\rack\worker-bypass.json
-claude --dangerously-skip-permissions --settings $env:APPDATA\rack\worker-bypass.json
 ```
 
 A task from main that asks for a profile:

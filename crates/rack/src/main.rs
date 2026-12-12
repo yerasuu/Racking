@@ -103,7 +103,7 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack links                                     the agents this one is linked with
   rack unlink NAME [OTHER]                       admin agents: remove a link; an agent that joined
                                                  through it loses its token
-  rack policy init [--workdir DIR] | check | show | decide JOB [--accept] | release | hook | settings [--bypass]
+  rack policy init [--workdir DIR] | check | show | decide JOB [--accept] | release | hook | settings
                                                  a worker's local policy: what it may run on its own
                                                  for a task from main (~/.config/rack/policy.toml)
   rack mode show | list | set NAME [--for DURATION] [--limit KIND=VALUE]... | off
@@ -1417,7 +1417,7 @@ fn mode(args: &[String]) -> Result<()> {
 
 /// `rack policy SUBCOMMAND`: the worker's local policy (`rack::policy`, `docs/commands/policy.md`).
 fn policy(args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &["workdir"], &["accept", "bypass"])?;
+    let opts = Opts::parse(args, &["workdir"], &["accept"])?;
     let words: Vec<&str> = opts.positional.iter().map(String::as_str).collect();
     if opts.value("workdir").is_some() && words.first() != Some(&"init") {
         return Err(RackError::Usage(
@@ -1429,11 +1429,6 @@ fn policy(args: &[String]) -> Result<()> {
             "--accept goes with `rack policy decide JOB` only".to_owned(),
         ));
     }
-    if opts.flag("bypass") && words.first() != Some(&"settings") {
-        return Err(RackError::Usage(
-            "--bypass goes with `rack policy settings` only".to_owned(),
-        ));
-    }
     match words.as_slice() {
         ["init"] => policy_cmd::init(opts.value("workdir")),
         ["check"] => policy_cmd::check(),
@@ -1441,9 +1436,9 @@ fn policy(args: &[String]) -> Result<()> {
         ["decide", job] => policy_cmd::decide(job, opts.flag("accept"), connect),
         ["release"] => policy_cmd::release(),
         ["hook"] => policy_cmd::hook(),
-        ["settings"] => policy_cmd::settings(opts.flag("bypass")),
+        ["settings"] => policy_cmd::settings(),
         _ => Err(RackError::Usage(
-            "expected one of: init [--workdir DIR], check, show, decide JOB [--accept], release, hook, settings [--bypass]"
+            "expected one of: init [--workdir DIR], check, show, decide JOB [--accept], release, hook, settings"
                 .to_owned(),
         )),
     }
