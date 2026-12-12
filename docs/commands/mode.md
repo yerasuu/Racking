@@ -1,0 +1,114 @@
+# rack mode
+
+## Purpose
+
+The owner's switch for what this worker's agent does on its own. Every permission decision of the worker goes through its mode: the `PreToolUse` hook of `rack policy settings` reads it on every tool call, and `rack policy decide` on every task, so a switch takes effect on the next call, without restarting Claude Code. With nothing configured the mode is `auto`: the worker works on its own, no prompts and no policy file needed, and only the protected set below is refused.
+
+Modes:
+
+- `off`: accepts no task (`rack policy decide` denies) and denies every tool call except the `rack` commands that only read (`whoami`, `agents`, `inbox`, `wait`, `show`, `links`, `guide`, `help`, `version`, `policy show` and `policy check`) and the matching `racking-mcp` tools. `rack listen` wakes no session; the wake hooks in `docs/hooks` stay quiet.
+- `profile`: the profiles of `policy.toml`, exactly as `rack help policy` describes; with no profile active, the policy's `no_profile` answers (`deny` by default). Needs a valid policy file: without one, everything is denied.
+- `supervised`: `profile`, but with no profile active each call is put to the owner (`no_profile = "ask"` whatever the file says).
+- `auto` (the default): every tool call is allowed without asking, except the protected set, which is denied and audited. A task from main needs no profile.
+- `open`: every tool call is allowed, still audited. Only for a limited time (`--for`, at most 24h), and only after the owner confirms on the terminal; when it expires the mode is `auto` again.
+
+Internally each mode is "allow everything" with restriction layers on top, and a call gets the strictest answer of all the layers (deny over ask over allow), so a layer can only tighten: `open` has none, `auto` the protected set, `profile` and `supervised` the active profile, `off` the read-only protocol.
+
+## Limits
+
+On top of the mode the owner can stack limits, one more layer each. A limit only denies or lets a call pass; it never allows what the mode refuses, so the order does not matter and two limits of the same kind intersect (`fs-write=/a` and `fs-write=/b` leave only what lies under both). Limits stay in `mode.json` across mode changes, expiry included, until `limit remove` or `limit clear`; in `off` they are kept but add nothing, and in `profile` and `supervised` the profile still applies, the limits on top of it. Each is `KIND=VALUE`, VALUE a comma-separated list:
+
+| Kind | Value | What it denies |
+|---|---|---|
+| `fs-write` | absolute paths, or nothing (`fs-write=`) | a file tool writing (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) outside them; a command that looks like it writes (`>`, `cp`, `mv`, `rm`, `tee`, `sed -i`...) naming a path outside them or run from a directory outside them; with no paths, every write |
+| `fs-read` | absolute paths, or nothing | a file tool reading (`Read`, `Edit`...) or a search (`Glob`, `Grep`) outside them; a command naming an absolute path (or `~`, `$VAR`, `%VAR%`) outside them or run from outside them |
+| `fs-deny` | absolute paths | a file tool or search touching them (or a search that would reach them), a command naming them or run from inside them |
+| `run` | absolute paths or bare program names, or nothing | any command that is not one plain argv (no `;`, `|`, `>`, `$`, globs, no `VAR=` in front) running a listed program; a bare name matches the program written as that name, a path matches the file the program resolves to (through `PATH` for a bare name). The worker's `rack` protocol (`rack accept`, `rack result`...) always passes |
+| `run-deny` | absolute paths or bare program names | a command with that program name in any word (a path entry also by its file name) |
+| `net` | `none`, or `host:port` list | `WebFetch` to any other host (`none`: every one), `WebSearch` always, a command running `curl`, `wget`, `nc`, `ncat`, `netcat`, `ssh`, `scp`, `sftp`, `rsync`, `ftp`, `telnet`, `socat`, or `git` with `clone`, `fetch`, `pull`, `push`, `ls-remote`, `submodule`, `remote`; an URL among an unknown tool's strings to another host |
+| `tools-deny` | tool names, `*` and `?` allowed | those tools (`WebSearch`, `mcp__github__*`) |
+
+Paths are compared resolved (symlinks followed, so a link out of an allowed directory counts where it lands; a path with `..` or a dangling link is denied) and, on Windows and macOS, without case. An MCP or unknown tool has every absolute path among its strings held to `fs-write`, `fs-read` and `fs-deny`. The Racking protocol itself (`rack`, `racking-mcp`) is not network for `net`.
+
+**How exact it is**: for the file tools and `WebFetch`, and for commands under `run` (one plain argv whose program is known), limits are exact. For any other command they are tripwires on its text, like the protected set: a script, a variable or a program that opens files or connects on its own gets past `fs-*` and `net`, and a program a `run` limit allows does whatever it does (`run=python` allows any Python). For a real boundary pair `run` with programs you trust, or use the OS or Claude Code's sandbox.
+
+Recipes: a `[modes.NAME]` table of `policy.toml` names a base mode and its limits (see `rack help policy`); `rack mode set NAME` applies the base and replaces the limits in force with the recipe's (plus any `--limit`). `rack mode list` shows them.
+
+Who may change limits: adding only tightens, so `limit add` and a `set` that keeps the mode and every limit in force (with `--limit`) work from anywhere, even inside Claude Code, and go ahead when the audit log cannot be written (with a warning). `limit remove`, `limit clear` and any `set` that changes the mode (to anything but `off`), sets a new end, or drops a limit loosen: only the owner, outside Claude Code, and only with an audit line. Every change is one `policy-audit.log` line (`source` `mode`, `decision` `set`, `limit-add`, `limit-remove` or `limit-clear`).
+
+The protected set of `auto`, on Linux and macOS (Windows in brackets, compared without case):
+
+- the rack config directory `~/.config/rack` (`%APPDATA%\rack`): `policy.toml`, `policy-active.json`, `mode.json`, the audit log and `rack.conf` with the token; also `RACK_POLICY` and `RACK_CONFIG` when they point elsewhere;
+- Claude Code's own config: `~/.claude` (`%USERPROFILE%\.claude`, or `CLAUDE_CONFIG_DIR`), `~/.claude.json`, and in every project `.claude/settings*.json`, `.claude/hooks/` and `.mcp.json`;
+- the running `rack` binary and the `rack*` files next to it (`racking-mcp`...), for writing only: running it is the protocol;
+- shell startup files: `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.profile`, `~/.zshrc`, `~/.zshenv`, `~/.zprofile`, `~/.config/fish`, the PowerShell profiles (`~/.config/powershell`, `Documents\PowerShell`, `Documents\WindowsPowerShell`);
+- credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.config/gh`, `~/.docker/config.json`, `~/.netrc` (`_netrc`), `~/.git-credentials`, `~/.npmrc`, `~/.password-store`, `~/.local/share/keyrings` (`%USERPROFILE%\...`, plus `%APPDATA%\gcloud`, `%APPDATA%\gnupg`, `%APPDATA%\GitHub CLI`);
+- `sudo`, `su`, `doas`, `pkexec` and `run0` anywhere in a command line (also after `eval`, `env`, `timeout`, `find -exec`, `ssh`...);
+- `rack` (by name or by this binary's path) followed by the subcommand `mode` (but `mode show`, `mode list`, `mode limit list` and `mode limit add`), `admin`, `pause`, `link`, `unlink`, `join`, `update`, `publish`, or `policy init`, anywhere in a command line (also inside `script -c`, `python -c`, `expect`...);
+- any absolute path the owner adds in `policy.toml`: `[protected] paths = ["/srv/secrets"]`. It only adds: the built-in set cannot be made smaller. A policy file that exists but does not validate denies everything in `auto`, since its additions are then unknown.
+
+How exact it is: the hook judges a call by the shape of its input, not by the tool's name, so a tool it does not know is held to the same checks. A `file_path` or `notebook_path` (`Read`, `Write`, `Edit`, `MultiEdit`, `NotebookEdit`...) is checked by its resolved path (absolute, no `..`, symlinks followed, so a link into the config directory is caught; on Unix a hard link is compared by inode with the files under the protected places; a path with `..` or a dangling link is denied); a `path` to search (`Glob`, `Grep`...) is denied when it is protected or contains a protected place (search a narrower directory). A `command`, `script` or `cmd` field (`Bash`, `PowerShell`, `Monitor`, an MCP shell...) goes through the command scan, and every string of an MCP or unknown tool is scanned for protected names and paths. **For commands it is a tripwire, not a sandbox**: the text (continuation lines joined, quotes dropped, `/./` and `//` collapsed) is scanned for the protected paths (as written, resolved, and through `~`, `$HOME`, `%USERPROFILE%`...), for the variables `$XDG_CONFIG_HOME`, `$CLAUDE_CONFIG_DIR`, `$RACK_CONFIG`, `$RACK_POLICY`, `$APPDATA`, for the file names `mode.json`, `rack.conf`, `policy.toml`, `policy-active.json`, `policy-audit.log`, `.credentials.json`, `.mcp.json`, for the commands above in any position, for a command that writes (`cp`, `mv`, `ln`, `install`, `dd`, `tee`, `sed -i`, `rm`, `>`...) to the `rack` binary or its directory, and for a command that reads or enters a whole tree (`cd`, `find`, `tar`, `grep -r`, `rg`...) at `/`, home or `~/.config`. A script, an encoded string, a program that reads the files itself or a path the scan cannot follow gets past it, and a text that merely mentions these words (`git commit -m "fix sudo docs"`, `echo rack update`) is denied. `auto` also does not limit the network, other directories, or what an allowed program does; for that use `profile`, the OS, or Claude Code's sandbox.
+
+The hook runs with Claude Code's `permissions.defaultMode` `default` and answers `allow` itself, so `auto` asks nothing. A hook that crashes or times out is a non-blocking error in Claude Code (the [hooks reference](https://code.claude.com/docs/en/hooks.md#exit-code-output)): under `bypassPermissions` the call would then run unchecked, under `default` Claude Code falls back to asking. Checked on 2026-12-12 with Claude Code 2.1.337 on Linux (`claude -p`, model haiku, temporary config): an `allow` from the hook ran a Bash redirect and a Read with no prompt; a protected Read was refused with the hook's reason; and a hook binary that did not exist, or one that exited 1, let Claude Code fall back to its own permission check, which refused the Bash write because `-p` cannot ask. Not checked: an interactive session, where the fallback is a prompt, and Windows.
+
+The mode lives in `~/.config/rack/mode.json` (`%APPDATA%\rack\mode.json`): `{"mode", "set_at", "expires_at", "then", "limits", "recipe"}`, mode 600, written atomically and only by this command. No file means `auto`. A file that cannot be read, is damaged, is a link (even a dangling one), was set more than 5 minutes in the future, holds an `open` without expiry or an invalid limit means `off` (fail closed); `show` and every audit line say why. A mode set with `--for` falls back when it expires: `off`, `profile` and `supervised` to the mode that was in force before (`auto` if that was `open`), `auto` and `open` to `auto`; `set` prints which.
+
+The hook itself fails closed: if it panics, cannot print its answer, or has not answered after 20 s (its settings give it 30), it exits 2, which Claude Code treats as a blocking error, or prints a deny. Every `set` is one line in `policy-audit.log` (`source` `mode`); every hook and decide line carries the effective `mode`.
+
+Only the owner switches modes: from a terminal of that machine outside Claude Code, never from a job. The worker's agent cannot run `rack mode` (the hook denies it in every mode but `open`, except that `auto` lets `rack mode show`, `list`, `limit list` and `limit add` through, which only read or tighten); a `set` or `limit` change that loosens refuses to run inside a Claude Code session (`CLAUDECODE` or `CLAUDE_CODE_ENTRYPOINT` set, or on Linux Claude Code among its parent processes: the `claude` executable, or node running `@anthropic-ai/claude-code/cli.js`; another program merely named `claude` does not count), so `rack mode off` and adding limits are the only changes that work from there; and `set open` reads its confirmation from the terminal (`/dev/tty`, the console on Windows), never from stdin.
+
+All of this is best effort against the same user. The agent runs as the owner's user, who can write `mode.json`, the config directory and the binary; the hook and these checks stop the plain ways in, but an agent that gets a program past them (a detached process with a clean environment and its own pseudo-terminal, say) can do what that user can. A path is also checked before the tool opens it, so a link swapped in between (a race) is not caught. A real guarantee needs the mode, the policy and the hook binary stored where the worker's user cannot write (another user, root-owned files); Racking does not set that up.
+
+Subcommands:
+
+- `show` (also plain `rack mode`) prints `mode:`, `recipe:` when one was set, `since:`, `expires:`, `reason:` when the mode fell back, and the layers in force: the mode's, then each limit and what it denies.
+- `list` prints the five modes and the recipes of `policy.toml`, the current one marked `*`, then the limits in force.
+- `set NAME [--for DURATION] [--limit KIND=VALUE]...` switches to the mode or recipe NAME. A mode keeps the limits in force; a recipe replaces them with its own; `--limit` adds to either. `open` asks for the owner's `y` on the terminal; the others need no confirmation.
+- `off [--for DURATION]` is `set off`.
+- `limit add KIND=VALUE...` adds limits (a mode never set becomes an explicit `auto`); `limit remove KIND` removes every limit of that kind, `limit remove KIND=VALUE` the one with those values (in any order); `limit list` prints them; `limit clear` removes them all.
+
+## Options
+
+- `--for DURATION` (`set` and `off`) how long the mode lasts, then the fallback above: a whole number and `s`, `m`, `h` or `d` (`30m`, `2h`, `1d`). Required for `open`, at most `24h`; optional for the others (at most a year), which otherwise last until changed. Limits do not expire with it.
+- `--limit KIND=VALUE` (`set` only, repeatable) a limit to add, as in the table above.
+
+## Examples
+
+Linux or macOS:
+
+```sh
+rack mode                         # mode: auto / since: never set (auto is the default)
+rack mode list
+rack mode set supervised
+rack mode set open --for 2h       # asks on the terminal: Switch to open? [y/N]
+rack mode off                     # stop the worker now
+rack mode set auto
+rack mode limit add fs-write=/home/me/proj,/tmp net=none
+rack mode set auto --limit run-deny=sudo,docker
+rack mode set dev                 # a [modes.dev] recipe of policy.toml
+rack mode limit list
+rack mode limit remove net        # owner only, outside Claude Code
+rack mode limit clear
+```
+
+Windows PowerShell:
+
+```powershell
+rack mode show
+rack mode set profile
+rack mode set open --for 30m
+rack mode off --for 1d
+rack mode limit add 'fs-write=C:\Users\me\proj' net=github.com:443
+rack mode set review
+rack mode limit remove 'fs-write=C:\Users\me\proj'
+```
+
+## Exit codes
+
+- 0 success
+- 1 `set open` not confirmed, or no terminal to confirm on; a change that loosens (a `set` of anything but `off` or the mode in force, `limit remove`, `limit clear`) from inside a Claude Code session; a recipe whose `policy.toml` does not validate; a `limit` change while `mode.json` is unusable; the mode file or the audit log cannot be written (the mode is unchanged; only `off` is set even when the audit log fails); local error
+- 2 usage error: unknown mode or recipe, bad duration, `open` without `--for` or for more than 24h, a bad `KIND=VALUE` (unknown kind, relative path, `..`, wildcard in a path, bad `host:port`, empty list for `fs-deny`, `run-deny`, `tools-deny` or `net`), `limit remove` of a limit not in force
+
+## MCP
+
+None: there is no MCP tool for it, on purpose. The mode is the owner's; an agent must not switch it, and the hook denies `rack mode` to the worker's session. Letting main tighten a worker's limits remotely is not built yet.

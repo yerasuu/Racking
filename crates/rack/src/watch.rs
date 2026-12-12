@@ -139,6 +139,12 @@ impl Watch<'_> {
                 }
                 Ok(true)
             }
+            // The owner may switch the worker off while it listens: then nothing wakes the session,
+            // and the cursor stays, so the jobs are still there when the mode allows work again.
+            Sink::Session(_) if mode_is_off() => {
+                eprintln!("rack: listen: this worker's mode is off, so no session is woken (rack mode show)");
+                Ok(false)
+            }
             Sink::Session(inbox) => match inbox.send(&lines.collect::<Vec<_>>())? {
                 Sent::Delivered => Ok(true),
                 Sent::SessionGone => {
@@ -198,6 +204,14 @@ impl Watch<'_> {
             Err(TryLockError::Error(e)) => Err(local(&format!("lock {}", path.display()), e)),
         }
     }
+}
+
+/// Whether this machine's worker is in mode `off` (`rack mode`); a config directory that cannot be
+/// found counts as not off, since then no mode was ever set.
+pub fn mode_is_off() -> bool {
+    use rack::policy::{journal, mode};
+    rack::config::default_dir()
+        .is_ok_and(|dir| mode::read(&mode::mode_path(&dir), journal::now()).mode == mode::Mode::Off)
 }
 
 /// Reloads the state before writing so links that `rack pull` saved meanwhile survive.

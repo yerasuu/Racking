@@ -1,0 +1,646 @@
+//! `rack mode`: the owner's switch for how much this worker does on its own (`rack::policy::mode`,
+//! `docs/commands/mode.md`). Only this command writes `mode.json`; the hook denies it to the agent.
+
+use std::time::Duration;
+
+use rack::client::{RackError, Result};
+use rack::policy::journal::{self, Entry};
+use rack::policy::limits::{Kind, Limit};
+use rack::policy::mode::{self, Mode, Stored};
+
+use crate::pairing;
+use crate::policy_cmd::Files;
+
+/// How long `set open` waits for the owner's answer on the terminal.
+const CONFIRM_WAIT: Duration = Duration::from_secs(120);
+
+pub fn show() -> Result<()> {
+    let files = Files::locate()?;
+    let m = files.mode();
+    let now = journal::now();
+    println!("mode: {}", m.mode);
+    if let Some(r) = &m.recipe {
+        println!("recipe: {r}");
+    }
+    match m.set_at {
+        Some(at) => println!("since: {}", mode::utc(at)),
+        None if m.fallback.is_none() => println!("since: never set (auto is the default)"),
+        None => println!("since: -"),
+    }
+    match m.expires_at {
+        Some(at) => println!(
+            "expires: {} (in {}), then {}",
+            mode::utc(at),
+            mode::duration(at.saturating_sub(now)),
+            m.then.unwrap_or(Mode::Auto)
+        ),
+        None => println!("expires: never"),
+    }
+    if let Some(why) = &m.fallback {
+        println!("reason: {why}");
+    }
+    println!("layers (a call goes through only if every layer lets it):");
+    println!("  mode {}: {}", m.mode, m.mode.summary());
+    for l in &m.limits {
+        let note = if m.mode == Mode::Off {
+            " (kept; off denies more)"
+        } else {
+            ""
+        };
+        println!("  limit {l}: {}{note}", l.describe());
+    }
+    Ok(())
+}
+
+pub fn list() -> Result<()> {
+    let files = Files::locate()?;
+    let current = files.mode();
+    for m in Mode::ALL {
+        let mark = if m == current.mode && current.recipe.is_none() {
+            "*"
+        } else {
+            " "
+        };
+        println!("{mark} {:<10} {}", m.as_str(), m.summary());
+    }
+    match files.load_optional() {
+        Ok(Some(p)) => {
+            for (name, r) in &p.recipes {
+                let mark = if current.recipe.as_deref() == Some(name.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                let limits: Vec<String> = r.limits.iter().map(ToString::to_string).collect();
+                let limits = if limits.is_empty() {
+                    "no limits".to_owned()
+                } else {
+                    limits.join(" ")
+                };
+                println!("{mark} {name:<10} recipe: {} with {limits}", r.base);
+            }
+        }
+        Ok(None) => {}
+        Err(problems) => println!("  (recipes unknown: {problems}; see rack policy check)"),
+    }
+    for l in &current.limits {
+        println!("limit {l}: {}", l.describe());
+    }
+    Ok(())
+}
+
+pub fn set(name: &str, for_: Option<&str>, limits: &[&str]) -> Result<()> {
+    let files = Files::locate()?;
+    set_with(
+        &files,
+        name,
+        for_,
+        limits,
+        journal::now(),
+        claude_session(),
+        |question| {
+            pairing::ask_on_terminal(
+                question,
+                CONFIRM_WAIT,
+                "no terminal to confirm mode open on, so the mode is unchanged; run rack mode from a terminal",
+            )
+        },
+    )
+}
+
+/// `rack mode limit ...`.
+pub enum LimitAction<'a> {
+    Add(&'a [&'a str]),
+    Remove(&'a str),
+    List,
+    Clear,
+}
+
+pub fn limit(action: &LimitAction) -> Result<()> {
+    let files = Files::locate()?;
+    limit_with(&files, action, journal::now(), claude_session())
+}
+
+/// Why this process runs inside a Claude Code session, if it does: the variables Claude Code sets
+/// for its tools, or (Linux) a `claude` process among its ancestors. Best effort: a process the
+/// agent detaches with a clean environment passes, which is why SECURITY.md asks for the mode to
+/// live where the worker's user cannot write for a real guarantee.
+fn claude_session() -> Option<String> {
+    for var in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {
+        if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
+            return Some(format!("{var} is set"));
+        }
+    }
+    claude_ancestor()
+}
+
+#[cfg(target_os = "linux")]
+fn claude_ancestor() -> Option<String> {
+    let mut pid = std::process::id();
+    for _ in 0..64 {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // `pid (comm) state ppid ...`: comm may hold spaces and parentheses, so read after the last `)`.
+        let ppid: u32 = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+        if ppid <= 1 {
+            return None;
+        }
+        let cmdline = std::fs::read(format!("/proc/{ppid}/cmdline")).unwrap_or_default();
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        if is_claude_code(&args) {
+            return Some(format!("process {ppid} ({}) is Claude Code", args.join(" ")));
+        }
+        pid = ppid;
+    }
+    None
+}
+
+/// Claude Code's own command line: the `claude` executable (also as the native installer's
+/// `claude/versions/X.Y.Z`), or node running the package's `cli.js`. A comm name alone, or `claude`
+/// as some other program's argument, is not enough, so an unrelated program does not lock the owner
+/// out of `rack mode`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_claude_code(args: &[String]) -> bool {
+    let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_owned();
+    let Some(argv0) = args.first().map(|a| base(a)) else {
+        return false;
+    };
+    let versioned = args
+        .first()
+        .is_some_and(|a| a.replace('\\', "/").contains("/claude/versions/"));
+    if argv0 == "claude" || argv0 == "claude.exe" || versioned {
+        return true;
+    }
+    argv0.starts_with("node")
+        && args.iter().skip(1).any(|a| {
+            let a = a.replace('\\', "/");
+            a.contains("@anthropic-ai/claude-code/") && a.ends_with("cli.js")
+        })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn claude_ancestor() -> Option<String> {
+    None
+}
+
+fn parse_limits(specs: &[&str]) -> Result<Vec<Limit>> {
+    specs.iter().map(|s| s.parse().map_err(RackError::Usage)).collect()
+}
+
+/// `list` plus `more`, without repeating a limit already there.
+fn merged(mut list: Vec<Limit>, more: Vec<Limit>) -> Vec<Limit> {
+    for l in more {
+        if !list.iter().any(|old| old.same(&l)) {
+            list.push(l);
+        }
+    }
+    list
+}
+
+/// What a change writes, and whether it loosens anything (which the agent may not do).
+struct Change {
+    stored: Stored,
+    raises: bool,
+    decision: &'static str,
+    reason: String,
+    done: String,
+}
+
+/// Audits and writes a change. One that loosens is refused inside Claude Code and when it cannot
+/// be audited; one that only tightens goes ahead in both cases, since it only narrows the worker.
+fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str) -> Result<()> {
+    if change.raises
+        && let Some(why) = under_claude
+    {
+        return Err(RackError::Local(format!(
+            "rack mode {what} runs inside a Claude Code session ({why}); the owner loosens the mode or removes \
+             limits from a terminal outside Claude Code (from inside only `rack mode off` and changes that only \
+             add limits work)"
+        )));
+    }
+    let entry = Entry {
+        source: "mode",
+        decision: change.decision,
+        job: None,
+        profile: None,
+        from: None,
+        from_role: None,
+        tool: None,
+        mode: Some(change.stored.mode.as_str()),
+        reason: &change.reason,
+    };
+    if let Err(e) = files.audit(&entry) {
+        if change.raises {
+            return Err(RackError::Local(format!("the mode is unchanged: {e}")));
+        }
+        eprintln!("rack: {e}");
+    }
+    mode::write(&mode::mode_path(&files.dir), &change.stored).map_err(RackError::Local)?;
+    println!("{}", change.done);
+    Ok(())
+}
+
+/// `set`, with the Claude Code check and the owner's confirmation of `open` passed in so tests
+/// can answer them. NAME is a mode, or a `[modes.NAME]` recipe of `policy.toml` whose limits replace
+/// the ones in force; a plain mode keeps them. `--limit` adds to either.
+fn set_with(
+    files: &Files,
+    name: &str,
+    for_: Option<&str>,
+    limit_specs: &[&str],
+    now: u64,
+    under_claude: Option<String>,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<()> {
+    let extra = parse_limits(limit_specs)?;
+    let secs = for_.map(mode::parse_duration).transpose().map_err(RackError::Usage)?;
+    let before = files.mode();
+    let (new, recipe, limits) = match name.parse::<Mode>() {
+        Ok(m) => (m, None, merged(before.limits.clone(), extra)),
+        Err(e) => {
+            let unknown = || RackError::Usage(format!("{e}, and no [modes.{name}] recipe in the policy"));
+            if rack::policy::recipe_name(name).is_err() {
+                return Err(unknown());
+            }
+            let policy = files.load_optional().map_err(|problems| {
+                RackError::Local(format!(
+                    "recipe {name}: {} has problems ({problems}); see rack policy check",
+                    files.policy.display()
+                ))
+            })?;
+            let r = policy.as_ref().and_then(|p| p.recipes.get(name)).ok_or_else(unknown)?;
+            (r.base, Some(name.to_owned()), merged(r.limits.clone(), extra))
+        }
+    };
+    let mut stored = mode::plan(new, secs, now, before.mode).map_err(RackError::Usage)?;
+    stored.limits = limits;
+    stored.recipe.clone_from(&recipe);
+    // Only `off`, or the mode in force with no new end, keeps the mode as tight; and every limit
+    // in force must still be there.
+    let same_mode = new != Mode::Open && new == before.mode && before.expires_at.is_none() && secs.is_none();
+    let keeps_limits = before.limits.iter().all(|l| stored.limits.iter().any(|n| n.same(l)));
+    let raises = !((new == Mode::Off || same_mode) && keeps_limits);
+    let then = stored.then.unwrap_or(Mode::Auto);
+    let span = secs.map_or_else(
+        || "with no end".to_owned(),
+        |s| format!("for {}, then {then}", mode::duration(s)),
+    );
+    if raises && let Some(why) = &under_claude {
+        return Err(RackError::Local(format!(
+            "rack mode set {name} runs inside a Claude Code session ({why}); the owner switches modes from a \
+             terminal outside Claude Code (from inside only `rack mode off` and changes that only add limits work)"
+        )));
+    }
+    if new == Mode::Open {
+        let question = format!(
+            "Mode open {span}: Racking will allow every tool call of this worker's Claude Code sessions, \
+             the protected set included (still audited), except what the owner's limits deny. Switch to open? \
+             [y/N] "
+        );
+        if !confirm(&question)? {
+            return Err(RackError::Local(format!(
+                "mode open was not confirmed; the mode stays {}",
+                before.mode
+            )));
+        }
+    }
+    let shown = recipe.map_or_else(|| new.to_string(), |r| format!("{r} ({new})"));
+    let limits = if stored.limits.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
+        format!(", limits {}", list.join(" "))
+    };
+    let change = Change {
+        reason: format!("set by rack mode {span} (was {}){limits}", before.mode),
+        done: format!("mode: {shown} {span} (was {}){limits}", before.mode),
+        decision: "set",
+        raises,
+        stored,
+    };
+    apply(files, change, None, &format!("set {name}"))
+}
+
+/// `limit add|remove|list|clear` on the stored mode: adding only tightens, so the agent may do it;
+/// removing loosens, so only the owner does, outside Claude Code.
+fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Option<String>) -> Result<()> {
+    let path = mode::mode_path(&files.dir);
+    let stored = mode::load(&path, now).map_err(|why| {
+        RackError::Local(format!(
+            "{why}; the mode is off until the owner sets it (rack mode set NAME)"
+        ))
+    })?;
+    let mut stored = stored.unwrap_or(Stored {
+        mode: Mode::Auto,
+        set_at: now,
+        expires_at: None,
+        then: None,
+        limits: Vec::new(),
+        recipe: None,
+    });
+    let before: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
+    let (decision, raises, what) = match action {
+        LimitAction::List => {
+            if stored.limits.is_empty() {
+                println!("no limits");
+            }
+            for l in &stored.limits {
+                println!("{l}: {}", l.describe());
+            }
+            return Ok(());
+        }
+        LimitAction::Add(specs) => {
+            if specs.is_empty() {
+                return Err(RackError::Usage("rack mode limit add needs KIND=VALUE".to_owned()));
+            }
+            stored.limits = merged(std::mem::take(&mut stored.limits), parse_limits(specs)?);
+            ("limit-add", false, format!("limit add {}", specs.join(" ")))
+        }
+        LimitAction::Remove(spec) => {
+            let count = stored.limits.len();
+            if spec.contains('=') {
+                let gone: Limit = spec.parse().map_err(RackError::Usage)?;
+                stored.limits.retain(|l| !l.same(&gone));
+            } else {
+                let kind: Kind = spec.parse().map_err(RackError::Usage)?;
+                stored.limits.retain(|l| l.kind != kind);
+            }
+            if stored.limits.len() == count {
+                return Err(RackError::Usage(format!(
+                    "no limit {spec} is in force (rack mode limit list)"
+                )));
+            }
+            ("limit-remove", true, format!("limit remove {spec}"))
+        }
+        LimitAction::Clear => {
+            if stored.limits.is_empty() {
+                println!("no limits");
+                return Ok(());
+            }
+            stored.limits.clear();
+            ("limit-clear", true, "limit clear".to_owned())
+        }
+    };
+    let after: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
+    let show = |v: &[String]| if v.is_empty() { "none".to_owned() } else { v.join(" ") };
+    let change = Change {
+        reason: format!("{what}: limits {} (were {})", show(&after), show(&before)),
+        done: format!("limits: {} (were {})", show(&after), show(&before)),
+        decision,
+        raises,
+        stored,
+    };
+    apply(files, change, under_claude, &what)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("rack-mode-cmd-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("dir");
+            Self(dir)
+        }
+
+        fn files(&self) -> Files {
+            Files {
+                policy: self.0.join("policy.toml"),
+                dir: self.0.clone(),
+            }
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn open_needs_the_owner_and_a_ttl() {
+        let d = Dir::new("open");
+        let files = d.files();
+        let now = journal::now();
+        let err = set_with(&files, "open", None, &[], now, None, |_| Ok(true)).expect_err("no ttl");
+        assert!(matches!(err, RackError::Usage(_)), "{err}");
+        let err = set_with(&files, "open", Some("25h"), &[], now, None, |_| Ok(true)).expect_err("too long");
+        assert!(matches!(err, RackError::Usage(_)), "{err}");
+        let err = set_with(&files, "open", Some("2h"), &[], now, None, |_| Ok(false)).expect_err("refused");
+        assert!(err.to_string().contains("not confirmed"), "{err}");
+        assert_eq!(files.mode().mode, Mode::Auto, "nothing written");
+        let err = set_with(&files, "open", Some("2h"), &[], now, None, |_| {
+            Err(RackError::Local("no terminal".to_owned()))
+        })
+        .expect_err("no terminal");
+        assert!(err.to_string().contains("no terminal"), "{err}");
+        assert_eq!(files.mode().mode, Mode::Auto);
+
+        let mut asked = String::new();
+        set_with(&files, "open", Some("2h"), &[], now, None, |q| {
+            asked = q.to_owned();
+            Ok(true)
+        })
+        .expect("confirmed");
+        assert!(asked.contains("for 2h, then auto"), "{asked}");
+        let m = files.mode();
+        assert_eq!((m.mode, m.expires_at), (Mode::Open, Some(now + 7200)));
+        let log = fs::read_to_string(journal::audit_path(&files.dir)).expect("audit");
+        assert!(
+            log.contains(r#""source":"mode""#) && log.contains(r#""mode":"open""#),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn claude_code_is_known_by_its_command_line() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(is_claude_code(&args(&["claude", "--resume"])));
+        assert!(is_claude_code(&args(&["/home/me/.local/bin/claude"])));
+        assert!(is_claude_code(&args(&[
+            "/home/me/.local/share/claude/versions/2.1.266"
+        ])));
+        assert!(is_claude_code(&args(&[
+            "node",
+            "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            "-p"
+        ])));
+        assert!(is_claude_code(&args(&[
+            "/usr/bin/node-22",
+            r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js"
+        ])));
+        for other in [
+            &["claude-monitor"][..],
+            &["python3", "claude"],
+            &["vim", "/tmp/claude"],
+            &["node", "/srv/app/claude/cli.js"],
+            &["node", "/x/@anthropic-ai/claude-code/other.js"],
+            &[],
+        ] {
+            assert!(!is_claude_code(&args(other)), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn inside_claude_code_only_tightening_changes_may_be_made() {
+        let d = Dir::new("claude");
+        let files = d.files();
+        let inside = || Some("CLAUDECODE is set".to_owned());
+        for name in ["profile", "supervised"] {
+            let err = set_with(&files, name, None, &[], journal::now(), inside(), |_| Ok(true)).expect_err(name);
+            assert!(err.to_string().contains("Claude Code session"), "{err}");
+        }
+        let err = set_with(&files, "open", Some("1h"), &[], journal::now(), inside(), |_| Ok(true)).expect_err("open");
+        assert!(err.to_string().contains("Claude Code session"), "{err}");
+        let err = set_with(&files, "auto", Some("1h"), &[], journal::now(), inside(), |_| Ok(true)).expect_err("end");
+        assert!(err.to_string().contains("Claude Code session"), "{err}");
+        assert!(!mode::mode_path(&files.dir).exists(), "nothing written");
+        // The mode in force, with a limit more, only tightens.
+        set_with(&files, "auto", None, &["net=none"], journal::now(), inside(), |_| {
+            panic!("asked")
+        })
+        .expect("same mode with a limit");
+        assert_eq!(files.mode().limits.len(), 1);
+        set_with(&files, "off", None, &[], journal::now(), inside(), |_| panic!("asked")).expect("off narrows");
+        assert_eq!(files.mode().mode, Mode::Off);
+        assert_eq!(files.mode().limits.len(), 1, "off keeps the limits");
+        let err = set_with(&files, "auto", None, &[], journal::now(), inside(), |_| Ok(true)).expect_err("back");
+        assert!(err.to_string().contains("Claude Code session"), "{err}");
+    }
+
+    fn limits(files: &Files) -> Vec<String> {
+        files.mode().limits.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn limits_survive_mode_changes_until_the_owner_removes_them() {
+        let d = Dir::new("limits");
+        let files = d.files();
+        let now = journal::now();
+        let inside = || Some("CLAUDECODE is set".to_owned());
+        set_with(&files, "auto", None, &[], now, None, |_| panic!("asked")).expect("auto");
+        limit_with(
+            &files,
+            &LimitAction::Add(&["fs-write=/srv/a,/tmp", "net=none"]),
+            now,
+            inside(),
+        )
+        .expect("add");
+        limit_with(&files, &LimitAction::Add(&["net=none"]), now, inside()).expect("again");
+        assert_eq!(limits(&files), ["fs-write=/srv/a,/tmp", "net=none"], "no duplicate");
+        set_with(&files, "open", Some("1h"), &[], now, None, |_| Ok(true)).expect("open");
+        let m = files.mode();
+        assert_eq!(m.mode, Mode::Open);
+        assert_eq!(limits(&files), ["fs-write=/srv/a,/tmp", "net=none"], "open keeps them");
+        let after = mode::read(&mode::mode_path(&files.dir), now + 7200);
+        assert_eq!((after.mode, after.limits.len()), (Mode::Auto, 2), "expiry keeps them");
+        set_with(&files, "supervised", None, &["run-deny=sudo"], now, None, |_| {
+            panic!("asked")
+        })
+        .expect("more");
+        assert_eq!(limits(&files).len(), 3);
+
+        for action in [LimitAction::Remove("net"), LimitAction::Clear] {
+            let err = limit_with(&files, &action, now, inside()).expect_err("inside");
+            assert!(err.to_string().contains("Claude Code session"), "{err}");
+        }
+        assert_eq!(limits(&files).len(), 3);
+        let err = limit_with(&files, &LimitAction::Remove("fs-read"), now, None).expect_err("absent");
+        assert!(matches!(err, RackError::Usage(_)), "{err}");
+        limit_with(&files, &LimitAction::Remove("fs-write=/tmp,/srv/a"), now, None).expect("by value");
+        assert_eq!(limits(&files), ["net=none", "run-deny=sudo"]);
+        limit_with(&files, &LimitAction::Remove("net"), now, None).expect("by kind");
+        limit_with(&files, &LimitAction::Clear, now, None).expect("clear");
+        assert!(limits(&files).is_empty());
+        assert_eq!(files.mode().mode, Mode::Supervised, "the mode is untouched");
+        assert!(matches!(
+            limit_with(&files, &LimitAction::Add(&["fs-write=rel"]), now, None),
+            Err(RackError::Usage(_))
+        ));
+        let log = fs::read_to_string(journal::audit_path(&files.dir)).expect("audit");
+        for decision in ["limit-add", "limit-remove", "limit-clear"] {
+            assert!(
+                log.contains(&format!(r#""decision":"{decision}""#)),
+                "{decision}: {log}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_limit_on_a_damaged_mode_file_is_refused() {
+        let d = Dir::new("damaged");
+        let files = d.files();
+        fs::write(mode::mode_path(&files.dir), "{").expect("damage");
+        let err = limit_with(&files, &LimitAction::Add(&["net=none"]), journal::now(), None).expect_err("damaged");
+        assert!(err.to_string().contains("damaged"), "{err}");
+        assert_eq!(files.mode().mode, Mode::Off);
+    }
+
+    #[test]
+    fn a_recipe_sets_its_base_and_replaces_the_limits() {
+        let d = Dir::new("recipe");
+        let files = d.files();
+        let work = d.0.join("work");
+        fs::create_dir_all(&work).expect("work");
+        let policy = format!(
+            "version = 1\n[worker]\nworkdir = '{}'\n\n[modes.review]\nbase = \"supervised\"\n\
+             limits = {{ fs-write = [], net = \"none\" }}\n",
+            work.display()
+        );
+        fs::write(&files.policy, policy).expect("policy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&files.policy, fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        let now = journal::now();
+        limit_with(&files, &LimitAction::Add(&["run-deny=sudo"]), now, None).expect("add");
+        set_with(&files, "review", None, &["tools-deny=WebSearch"], now, None, |_| {
+            panic!("asked")
+        })
+        .expect("set");
+        let m = files.mode();
+        assert_eq!((m.mode, m.recipe.as_deref()), (Mode::Supervised, Some("review")));
+        assert_eq!(limits(&files), ["fs-write=", "net=none", "tools-deny=WebSearch"]);
+        // Replacing drops run-deny, so it loosens: not from inside Claude Code.
+        limit_with(&files, &LimitAction::Add(&["run-deny=sudo"]), now, None).expect("add");
+        let err = set_with(&files, "review", None, &[], now, Some("x".to_owned()), |_| Ok(true)).expect_err("drop");
+        assert!(err.to_string().contains("Claude Code session"), "{err}");
+        let err = set_with(&files, "nope", None, &[], now, None, |_| Ok(true)).expect_err("unknown");
+        assert!(matches!(err, RackError::Usage(_)), "{err}");
+    }
+
+    #[test]
+    fn other_modes_need_no_confirmation() {
+        let d = Dir::new("plain");
+        let files = d.files();
+        for (name, mode) in [("off", Mode::Off), ("profile", Mode::Profile), ("auto", Mode::Auto)] {
+            set_with(&files, name, None, &[], journal::now(), None, |_| {
+                panic!("asked for {name}")
+            })
+            .expect(name);
+            assert_eq!(files.mode().mode, mode);
+        }
+        set_with(&files, "supervised", Some("30m"), &[], journal::now(), None, |_| {
+            panic!("asked")
+        })
+        .expect("supervised");
+        assert_eq!(files.mode().mode, Mode::Supervised);
+        assert!(matches!(
+            set_with(&files, "sideways", None, &[], 0, None, |_| Ok(true)),
+            Err(RackError::Usage(_))
+        ));
+        let lines = fs::read_to_string(journal::audit_path(&files.dir)).expect("audit");
+        assert_eq!(lines.lines().count(), 4, "every set is audited");
+    }
+}

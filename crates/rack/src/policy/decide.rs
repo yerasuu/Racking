@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use super::mode::Mode;
 use super::{Policy, Problems, ProfileName};
 use crate::client::ProfileField;
 
@@ -36,8 +37,49 @@ pub enum Decision {
     Deny(Deny),
 }
 
+/// What a mode-aware decision lets a task run under.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Grant {
+    /// `profile` and `supervised`: this enabled profile.
+    Profile(ProfileName),
+    /// `auto` and `open`: no profile; the mode's own layers hold the work.
+    Mode(Mode),
+}
+
+/// The worker limits every mode that takes tasks honours: from `policy.toml` when there is one,
+/// else its defaults.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub accept_main: bool,
+    pub max_hops: i64,
+    pub max_open_jobs: u32,
+    pub max_runtime_secs: u64,
+}
+
+impl Limits {
+    /// `policy.toml`'s defaults, for a worker without one.
+    pub const DEFAULT: Limits = Limits {
+        accept_main: true,
+        max_hops: 1,
+        max_open_jobs: 1,
+        max_runtime_secs: 3600,
+    };
+
+    #[must_use]
+    pub fn of(policy: Option<&Policy>) -> Self {
+        policy.map_or(Self::DEFAULT, |p| Limits {
+            accept_main: p.accept_main,
+            max_hops: p.max_hops,
+            max_open_jobs: p.max_open_jobs,
+            max_runtime_secs: p.max_runtime_secs,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Deny {
+    /// The worker's mode is `off`; the text says why when it fell back there.
+    Off(Option<String>),
     Policy(String),
     Paused,
     NotAddressed,
@@ -64,6 +106,11 @@ pub enum Deny {
 impl fmt::Display for Deny {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Deny::Off(why) => write!(
+                f,
+                "this worker's mode is off{}: it accepts no task until the owner switches it (rack mode)",
+                why.as_deref().map(|w| format!(" ({w})")).unwrap_or_default()
+            ),
             Deny::Policy(p) => write!(f, "the local policy is unusable ({p}); fix it with rack policy check"),
             Deny::Paused => f.write_str("the server is paused: the owner pulled the emergency brake"),
             Deny::NotAddressed => f.write_str("the job was not sent to this agent"),
@@ -113,15 +160,37 @@ pub fn decide(facts: &JobFacts, policy: Result<&Policy, &Problems>) -> Decision 
     }
 }
 
-fn check(facts: &JobFacts, policy: Result<&Policy, &Problems>) -> Result<ProfileName, Deny> {
+/// The decision in `mode`. `policy` is `Ok(None)` when no policy file exists: `auto` and `open`
+/// then use the default limits, `profile` and `supervised` deny. A policy file that exists but
+/// does not validate denies in every mode, since the owner's limits cannot be read.
+pub fn decide_in(mode: Mode, facts: &JobFacts, policy: Result<Option<&Policy>, &Problems>) -> Result<Grant, Deny> {
+    if mode == Mode::Off {
+        return Err(Deny::Off(None));
+    }
     let policy = policy.map_err(|p| Deny::Policy(p.to_string()))?;
+    if mode.uses_profiles() {
+        let policy = policy.ok_or_else(|| {
+            Deny::Policy(format!(
+                "there is no policy file, and mode {mode} works from its profiles"
+            ))
+        })?;
+        return check(facts, Ok(policy)).map(Grant::Profile);
+    }
+    let limits = Limits::of(policy);
+    common(facts, &limits)?;
+    capacity(facts, &limits)?;
+    Ok(Grant::Mode(mode))
+}
+
+/// Who sent what, and how deep in a chain: the same in every mode.
+fn common(facts: &JobFacts, limits: &Limits) -> Result<(), Deny> {
     if facts.paused {
         return Err(Deny::Paused);
     }
     if !facts.addressed_to_me {
         return Err(Deny::NotAddressed);
     }
-    if !(policy.accept_main && facts.from_role == Some("main")) {
+    if !(limits.accept_main && facts.from_role == Some("main")) {
         return Err(Deny::Role(facts.from_role.map(str::to_owned)));
     }
     if facts.kind != "task" {
@@ -130,12 +199,32 @@ fn check(facts: &JobFacts, policy: Result<&Policy, &Problems>) -> Result<Profile
     if !matches!(facts.state, "sent" | "received" | "accepted") {
         return Err(Deny::Closed(facts.state.to_owned()));
     }
-    if facts.hops > policy.max_hops {
+    if facts.hops > limits.max_hops {
         return Err(Deny::Hops {
             hops: facts.hops,
-            max: policy.max_hops,
+            max: limits.max_hops,
         });
     }
+    Ok(())
+}
+
+fn capacity(facts: &JobFacts, limits: &Limits) -> Result<(), Deny> {
+    if let Some(job) = facts.busy_with {
+        return Err(Deny::Busy(job.to_owned()));
+    }
+    if facts.open_tasks >= limits.max_open_jobs as usize {
+        return Err(Deny::TooManyOpen {
+            open: facts.open_tasks,
+            max: limits.max_open_jobs,
+        });
+    }
+    Ok(())
+}
+
+fn check(facts: &JobFacts, policy: Result<&Policy, &Problems>) -> Result<ProfileName, Deny> {
+    let policy = policy.map_err(|p| Deny::Policy(p.to_string()))?;
+    let limits = Limits::of(Some(policy));
+    common(facts, &limits)?;
     // The body line counts only where the field cannot exist; on a current server a body line is
     // just text, so a job relayed from elsewhere cannot smuggle a profile in through its body.
     let name = match facts.profile {
@@ -152,15 +241,7 @@ fn check(facts: &JobFacts, policy: Result<&Policy, &Problems>) -> Result<Profile
     if !profile.enabled {
         return Err(Deny::Disabled(name));
     }
-    if let Some(job) = facts.busy_with {
-        return Err(Deny::Busy(job.to_owned()));
-    }
-    if facts.open_tasks >= policy.max_open_jobs as usize {
-        return Err(Deny::TooManyOpen {
-            open: facts.open_tasks,
-            max: policy.max_open_jobs,
-        });
-    }
+    capacity(facts, &limits)?;
     Ok(name)
 }
 
@@ -360,6 +441,63 @@ mod tests {
         let problems = Problems(vec!["cannot read policy.toml".to_owned()]);
         let d = deny(decide(&facts(BODY), Err(&problems)));
         assert!(d.to_string().contains("cannot read policy.toml"), "{d}");
+    }
+
+    #[test]
+    fn decide_in_each_mode() {
+        let f = Fixture::new("decide-modes");
+        let p = f.load(BASIC).expect("policy");
+        let absent = ProfileField::Absent;
+        let plain = JobFacts {
+            profile: &absent,
+            ..facts("Run the tests.")
+        };
+        assert_eq!(decide_in(Mode::Off, &facts(BODY), Ok(Some(&p))), Err(Deny::Off(None)));
+        for mode in [Mode::Auto, Mode::Open] {
+            assert_eq!(
+                decide_in(mode, &plain, Ok(None)),
+                Ok(Grant::Mode(mode)),
+                "no profile needed"
+            );
+            assert_eq!(decide_in(mode, &plain, Ok(Some(&p))), Ok(Grant::Mode(mode)));
+            let worker = JobFacts {
+                from_role: Some("worker"),
+                ..facts("x")
+            };
+            assert!(matches!(decide_in(mode, &worker, Ok(None)), Err(Deny::Role(_))));
+            let deep = JobFacts { hops: 2, ..facts("x") };
+            assert_eq!(decide_in(mode, &deep, Ok(None)), Err(Deny::Hops { hops: 2, max: 1 }));
+            let busy = JobFacts {
+                open_tasks: 1,
+                ..facts("x")
+            };
+            assert_eq!(
+                decide_in(mode, &busy, Ok(None)),
+                Err(Deny::TooManyOpen { open: 1, max: 1 })
+            );
+            let paused = JobFacts {
+                paused: true,
+                ..facts("x")
+            };
+            assert_eq!(decide_in(mode, &paused, Ok(None)), Err(Deny::Paused));
+            let problems = Problems(vec!["bad".to_owned()]);
+            assert!(matches!(decide_in(mode, &plain, Err(&problems)), Err(Deny::Policy(_))));
+        }
+        let nobody = f
+            .load(&BASIC.replace("[worker]\n", "[worker]\naccept_from = []\n"))
+            .expect("policy");
+        assert!(matches!(
+            decide_in(Mode::Auto, &plain, Ok(Some(&nobody))),
+            Err(Deny::Role(_))
+        ));
+        for mode in [Mode::Profile, Mode::Supervised] {
+            assert_eq!(
+                decide_in(mode, &facts(BODY), Ok(Some(&p))),
+                Ok(Grant::Profile("workdir".parse().expect("name")))
+            );
+            assert!(matches!(decide_in(mode, &facts(BODY), Ok(None)), Err(Deny::Policy(_))));
+            assert_eq!(decide_in(mode, &plain, Ok(Some(&p))), Err(Deny::NoProfile));
+        }
     }
 
     #[test]

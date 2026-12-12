@@ -151,6 +151,11 @@ pub const COMMANDS: &[Command] = &[
         None
     ),
     command!(
+        "mode",
+        "the owner's switch for what this worker does on its own: off, profile, supervised, auto (default), open",
+        None
+    ),
+    command!(
         "guide",
         "how to use Racking, in general or for one command",
         Some("racking_guide")

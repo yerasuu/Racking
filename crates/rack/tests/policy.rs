@@ -117,6 +117,20 @@ impl Env {
         line.split_whitespace().next().expect("id").to_owned()
     }
 
+    /// Sets the mode as `rack mode set` would store it. Tests write the file because `rack mode set`
+    /// refuses to raise a mode from inside a Claude Code session, which is where they may run.
+    fn set_mode(&self, agent: &str, mode: &str) {
+        let dir = self.config_dir(agent);
+        fs::create_dir_all(&dir).expect("config dir");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let path = dir.join("mode.json");
+        fs::write(&path, format!(r#"{{"mode":"{mode}","set_at":{now}}}"#)).expect("mode.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
     fn hook(&self, agent: &str, input: &Value) -> Value {
         let out = self.rack(agent, &["policy", "hook"], &input.to_string());
         assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
@@ -193,6 +207,8 @@ fn init_check_and_show() {
 fn decide_accept_hook_and_release() {
     let env = Env::new();
     env.init("windows");
+    // Since modes, profiles hold only in mode profile; the default is auto.
+    env.set_mode("windows", "profile");
     let work = env.work("windows");
     let inside = work.join("notes.txt");
     let outside = env.root.join("secret.txt");
@@ -290,6 +306,7 @@ fn decide_accept_hook_and_release() {
 fn deny_reasons_from_the_server() {
     let env = Env::new();
     env.init("windows");
+    env.set_mode("windows", "profile");
     for (profile, needle) in [("diagnostics", "disabled"), ("nope", "does not exist")] {
         let job = env.task_for("linux", "windows", profile, "x");
         let (out, code) = env.run("windows", &["policy", "decide", &job]);
@@ -339,6 +356,8 @@ fn a_profile_line_from_a_worker_is_data() {
 #[test]
 fn a_broken_policy_denies_everything() {
     let env = Env::new();
+    // Mode profile, so the missing policy itself is what denies (in auto none is needed).
+    env.set_mode("windows", "profile");
     let (out, code) = env.run("windows", &["policy", "decide", "j1"]);
     assert_eq!(code, Some(1), "no policy file: {out}");
     assert!(out.contains("cannot read"), "{out}");
@@ -370,5 +389,383 @@ fn settings_carry_the_hook_and_the_inbound_choice() {
             .as_array()
             .expect("deny")
             .contains(&json!("WebFetch"))
+    );
+}
+
+#[test]
+fn bypass_settings_need_no_policy_and_carry_no_hook() {
+    let env = Env::new();
+    // No policy file exists here: the owner's bypass choice does not read one.
+    let s: Value = serde_json::from_str(&env.ok("windows", &["policy", "settings", "--bypass"])).expect("json");
+    assert_eq!(s["permissions"]["defaultMode"], "bypassPermissions");
+    assert_eq!(s["skipDangerousModePermissionPrompt"], true);
+    assert_eq!(s["crossSessionInbound"], "accept");
+    assert!(s.get("hooks").is_none(), "a hook would still deny: {s}");
+    let (_, code) = env.run("windows", &["policy", "check", "--bypass"]);
+    assert_eq!(code, Some(2));
+}
+
+fn reason(v: &Value) -> &str {
+    v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap_or("?")
+}
+
+#[test]
+fn auto_is_the_default_and_needs_no_policy() {
+    let env = Env::new();
+    let work = env.work("windows");
+    fs::create_dir_all(&work).expect("work");
+    let show = env.ok("windows", &["mode"]);
+    assert!(show.starts_with("mode: auto\nsince: never set"), "{show}");
+    assert!(env.ok("windows", &["mode", "list"]).contains("* auto"));
+
+    // No policy file: settings still print, with the hook and no bypass.
+    let s: Value = serde_json::from_str(&env.ok("windows", &["policy", "settings"])).expect("json");
+    assert_eq!(s["permissions"]["defaultMode"], "default");
+    assert_eq!(
+        s["hooks"]["PreToolUse"][0]["hooks"][0]["args"],
+        json!(["policy", "hook"])
+    );
+    assert_eq!(s["crossSessionInbound"], "accept");
+
+    let home = env.root.join("windows/home");
+    let conf = env.config_dir("windows");
+    let read = pre_tool_use(&work, "Read", json!({"file_path": work.join("a.txt")}));
+    assert_eq!(decision(&env.hook("windows", &read)), "allow");
+    let ls = pre_tool_use(&work, "Bash", json!({"command": "ls -la | wc -l"}));
+    assert_eq!(decision(&env.hook("windows", &ls)), "allow");
+    for denied in [
+        pre_tool_use(
+            &work,
+            "Write",
+            json!({"file_path": conf.join("mode.json"), "content": "{}"}),
+        ),
+        pre_tool_use(&work, "Read", json!({"file_path": home.join(".ssh/id_ed25519")})),
+        pre_tool_use(&work, "Edit", json!({"file_path": home.join(".claude/settings.json")})),
+        pre_tool_use(&work, "Bash", json!({"command": "sudo ls"})),
+        pre_tool_use(&work, "Bash", json!({"command": "rack mode set open --for 1h"})),
+        pre_tool_use(
+            &work,
+            "Bash",
+            json!({"command": format!("{} update", env!("CARGO_BIN_EXE_rack"))}),
+        ),
+    ] {
+        let v = env.hook("windows", &denied);
+        assert_eq!(decision(&v), "deny", "{denied}");
+        assert!(reason(&v).contains("protected"), "{v}");
+    }
+    let audit = env.audit("windows");
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["source"] == "hook" && e["decision"] == "deny" && e["mode"] == "auto")
+    );
+
+    // A task from main needs no profile; the limits still hold.
+    let job = env.task("linux", "windows", "Build it.");
+    let (out, code) = env.run("windows", &["policy", "decide", &job]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.starts_with("allow profile=- reason=") && out.contains("mode auto"),
+        "{out}"
+    );
+    let out = env.ok("windows", &["policy", "decide", &job, "--accept"]);
+    assert!(out.contains("working in mode auto"), "{out}");
+    let active: Value =
+        serde_json::from_str(&fs::read_to_string(conf.join("policy-active.json")).expect("active")).expect("json");
+    assert_eq!(active["profile"], "-");
+    let second = env.task("linux", "windows", "And this.");
+    let (out, code) = env.run("windows", &["policy", "decide", &second]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("still active"), "{out}");
+    let from_worker = env.task("windows", "linux", "Do it for me.");
+    let (out, code) = env.run("linux", &["policy", "decide", &from_worker]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("from_role is worker"), "{out}");
+}
+
+#[test]
+fn off_denies_work_and_tasks_and_damage_means_off() {
+    let env = Env::new();
+    let work = env.work("windows");
+    fs::create_dir_all(&work).expect("work");
+    let out = env.ok("windows", &["mode", "off"]);
+    assert!(out.contains("mode: off") && out.contains("was auto"), "{out}");
+    assert_eq!(mode(&env.config_dir("windows").join("mode.json")), 0o600);
+    let read = pre_tool_use(&work, "Read", json!({"file_path": work.join("a.txt")}));
+    let v = env.hook("windows", &read);
+    assert_eq!(decision(&v), "deny");
+    assert!(reason(&v).contains("mode off"), "{v}");
+    let inbox = pre_tool_use(&work, "Bash", json!({"command": "rack inbox"}));
+    assert_eq!(decision(&env.hook("windows", &inbox)), "allow");
+    let accept = pre_tool_use(&work, "Bash", json!({"command": "rack accept j1"}));
+    assert_eq!(decision(&env.hook("windows", &accept)), "deny");
+    let job = env.task("linux", "windows", "Build it.");
+    let (out, code) = env.run("windows", &["policy", "decide", &job, "--accept"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("mode is off"), "{out}");
+    assert!(env.ok("windows", &["show", &job]).contains("received"), "not accepted");
+
+    fs::write(env.config_dir("windows").join("mode.json"), "{broken").expect("damage");
+    let show = env.ok("windows", &["mode", "show"]);
+    assert!(
+        show.starts_with("mode: off") && show.contains("reason: ") && show.contains("damaged"),
+        "{show}"
+    );
+    let v = env.hook("windows", &read);
+    assert_eq!(decision(&v), "deny");
+    assert!(reason(&v).contains("damaged"), "{v}");
+    let audit = env.audit("windows");
+    assert!(audit.iter().any(|e| e["source"] == "hook"
+        && e["mode"] == "off"
+        && e["reason"].as_str().is_some_and(|r| r.contains("damaged"))));
+    assert!(audit.iter().any(|e| e["source"] == "mode" && e["decision"] == "set"));
+
+    env.set_mode("windows", "auto");
+    assert_eq!(decision(&env.hook("windows", &read)), "allow");
+}
+
+#[test]
+fn expired_open_is_auto_and_supervised_asks() {
+    let env = Env::new();
+    let work = env.work("windows");
+    fs::create_dir_all(&work).expect("work");
+    let conf = env.config_dir("windows");
+    fs::create_dir_all(&conf).expect("conf");
+    let sudo = pre_tool_use(&work, "Bash", json!({"command": "sudo ls"}));
+    fs::write(
+        conf.join("mode.json"),
+        r#"{"mode":"open","set_at":1,"expires_at":3600}"#,
+    )
+    .expect("expired");
+    assert!(env.ok("windows", &["mode"]).contains("reason: mode open expired"));
+    assert_eq!(decision(&env.hook("windows", &sudo)), "deny", "expired open is auto");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    fs::write(
+        conf.join("mode.json"),
+        format!(r#"{{"mode":"open","set_at":{now},"expires_at":{}}}"#, now + 600),
+    )
+    .expect("open");
+    assert_eq!(decision(&env.hook("windows", &sudo)), "allow");
+    fs::write(conf.join("mode.json"), format!(r#"{{"mode":"open","set_at":{now}}}"#)).expect("no ttl");
+    assert_eq!(
+        decision(&env.hook("windows", &sudo)),
+        "deny",
+        "open without expiry reads as off"
+    );
+
+    env.set_mode("windows", "supervised");
+    let read = pre_tool_use(&work, "Read", json!({"file_path": work.join("a.txt")}));
+    let v = env.hook("windows", &read);
+    assert_eq!(decision(&v), "deny", "no policy file: supervised fails closed");
+    env.init("windows");
+    assert_eq!(decision(&env.hook("windows", &read)), "ask");
+}
+
+#[test]
+fn mode_usage_and_open_without_a_terminal() {
+    let env = Env::new();
+    for args in [
+        &["mode", "set", "open"][..],
+        &["mode", "set", "open", "--for", "25h"],
+        &["mode", "set", "sideways"],
+        &["mode", "set", "auto", "--for", "2w"],
+        &["mode", "list", "--for", "1h"],
+        &["mode", "nope"],
+    ] {
+        let (out, code) = env.run("windows", args);
+        assert_eq!(code, Some(2), "{args:?}: {out}");
+    }
+    assert!(!env.config_dir("windows").join("mode.json").exists());
+    // `setsid` leaves the child without a controlling terminal, as an agent's Bash has none.
+    let Ok(out) = Command::new("setsid")
+        .args(["-w", env!("CARGO_BIN_EXE_rack"), "mode", "set", "open", "--for", "1h"])
+        .env("HOME", env.root.join("windows/home"))
+        .env("XDG_CONFIG_HOME", env.root.join("windows/config"))
+        .env_remove("RACK_CONFIG")
+        .env_remove("RACK_POLICY")
+        .stdin(Stdio::piped())
+        .output()
+    else {
+        eprintln!("setsid is not installed: skipping the no-terminal check");
+        return;
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    // Run from a terminal, there is none to ask on; run under Claude Code (a `claude` parent), the
+    // raise is refused before asking. Either way nothing is written.
+    assert!(
+        stderr.contains("no terminal") || stderr.contains("Claude Code"),
+        "{stderr}"
+    );
+    assert!(!env.config_dir("windows").join("mode.json").exists(), "nothing written");
+}
+
+#[test]
+fn raising_the_mode_from_inside_claude_code_is_refused() {
+    let env = Env::new();
+    for (var, args) in [
+        ("CLAUDECODE", &["mode", "set", "supervised"][..]),
+        ("CLAUDE_CODE_ENTRYPOINT", &["mode", "set", "profile"]),
+        ("CLAUDECODE", &["mode", "set", "open", "--for", "1h"]),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rack"))
+            .args(args)
+            .env(var, "1")
+            .env("HOME", env.root.join("windows/home"))
+            .env("XDG_CONFIG_HOME", env.root.join("windows/config"))
+            .env_remove("RACK_POLICY")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rack");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains("inside a Claude Code session"), "{stderr}");
+    }
+    assert!(!env.config_dir("windows").join("mode.json").exists());
+    let out = Command::new(env!("CARGO_BIN_EXE_rack"))
+        .args(["mode", "off"])
+        .env("CLAUDECODE", "1")
+        .env("HOME", env.root.join("windows/home"))
+        .env("XDG_CONFIG_HOME", env.root.join("windows/config"))
+        .output()
+        .expect("run rack");
+    assert!(out.status.success(), "off narrows, so it works from inside");
+    let inside = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rack"))
+            .args(args)
+            .env("CLAUDECODE", "1")
+            .env("HOME", env.root.join("windows/home"))
+            .env("XDG_CONFIG_HOME", env.root.join("windows/config"))
+            .env_remove("RACK_POLICY")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run rack")
+    };
+    let out = inside(&["mode", "limit", "add", "net=none", "run-deny=sudo"]);
+    assert!(
+        out.status.success(),
+        "adding a limit tightens: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for args in [
+        &["mode", "limit", "remove", "net"][..],
+        &["mode", "limit", "clear"],
+        &["mode", "set", "auto"],
+    ] {
+        let out = inside(args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("inside a Claude Code session"));
+    }
+    let out = inside(&["mode", "show"]);
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        shown.contains("mode: off") && shown.contains("limit net=none:"),
+        "{shown}"
+    );
+    let out = inside(&["mode", "limit", "add", "net=bogus"]);
+    assert_eq!(out.status.code(), Some(2), "a bad limit is a usage error");
+}
+
+#[test]
+fn the_hook_fails_closed_when_it_cannot_answer() {
+    let env = Env::new();
+    let work = env.work("windows");
+    fs::create_dir_all(&work).expect("work");
+    let input = pre_tool_use(&work, "Bash", json!({"command": "ls"}));
+    let Ok(full) = fs::OpenOptions::new().write(true).open("/dev/full") else {
+        eprintln!("no /dev/full here: skipping");
+        return;
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rack"))
+        .args(["policy", "hook"])
+        .env("HOME", env.root.join("windows/home"))
+        .env("XDG_CONFIG_HOME", env.root.join("windows/config"))
+        .env_remove("RACK_POLICY")
+        .stdin(Stdio::piped())
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run rack");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(input.to_string().as_bytes())
+        .expect("stdin");
+    let out = child.wait_with_output().expect("output");
+    assert_eq!(out.status.code(), Some(2), "a blocking error, never a silent allow");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refused"));
+}
+
+#[test]
+fn limits_reach_the_hook_and_recipes_are_checked() {
+    let env = Env::new();
+    env.init("windows");
+    let policy = env.config_dir("windows").join("policy.toml");
+    let text = fs::read_to_string(&policy).expect("policy");
+    fs::write(
+        &policy,
+        format!("{text}\n[modes.x]\nbase = \"auto\"\nlimits = {{ net = [\"nowhere\"] }}\n"),
+    )
+    .expect("bad");
+    let (out, code) = env.run("windows", &["policy", "check"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("problem: [modes.x]: net: `nowhere`"), "{out}");
+    fs::write(
+        &policy,
+        format!("{text}\n[modes.review]\nbase = \"auto\"\nlimits = {{ fs-write = [], net = \"none\" }}\n"),
+    )
+    .expect("good");
+    let out = env.ok("windows", &["policy", "check"]);
+    assert!(out.contains("1 mode recipe(s)"), "{out}");
+    let show = env.ok("windows", &["policy", "show"]);
+    assert!(
+        show.contains("mode recipe review: base auto") && show.contains("net=none:"),
+        "{show}"
+    );
+    let list = env.ok("windows", &["mode", "list"]);
+    assert!(
+        list.contains("review") && list.contains("recipe: auto with fs-write= net=none"),
+        "{list}"
+    );
+
+    let work = env.work("windows");
+    let write_limit = format!("fs-write={}", work.display());
+    env.ok("windows", &["mode", "limit", "add", "net=none", &write_limit]);
+    let show = env.ok("windows", &["mode", "show"]);
+    assert!(
+        show.contains("mode: auto") && show.contains("limit net=none: no network"),
+        "{show}"
+    );
+    let v = env.hook("windows", &pre_tool_use(&work, "WebSearch", json!({"query": "rust"})));
+    assert_eq!(decision(&v), "deny", "{v}");
+    assert!(reason(&v).contains("limit net"), "{v}");
+    let outside = env.root.join("elsewhere.txt");
+    let v = env.hook(
+        "windows",
+        &pre_tool_use(&work, "Write", json!({"file_path": outside, "content": "x"})),
+    );
+    assert_eq!(decision(&v), "deny", "{v}");
+    assert!(reason(&v).contains("limit fs-write"), "{v}");
+    let v = env.hook(
+        "windows",
+        &pre_tool_use(&work, "Write", json!({"file_path": work.join("a.txt"), "content": "x"})),
+    );
+    assert_eq!(decision(&v), "allow", "{v}");
+    let audit = env.audit("windows");
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["source"] == "mode" && e["decision"] == "limit-add")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|e| e["source"] == "hook" && e["decision"] == "deny" && e["tool"] == "WebSearch")
     );
 }

@@ -4,14 +4,18 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use rack::client::{Client, Job, Listing, RackError, Result, job_id, local};
 use rack::config;
-use rack::policy::decide::{self, Decision, Deny, JobFacts};
-use rack::policy::hook::{self, Context, Verdict};
+use rack::policy::decide::{self, Deny, Grant, JobFacts, Limits};
+use rack::policy::hook::{self, Context, Layers, Verdict};
 use rack::policy::journal::{self, Active, Entry};
+use rack::policy::mode::{self, Effective, Mode};
+use rack::policy::protected::{FLAVOR, Protected, Sources};
 use rack::policy::{self, Policy, Problems};
 
 /// The denial `rack policy decide` exits with: 1, after the `deny` line on stdout.
@@ -19,13 +23,13 @@ fn denied() -> RackError {
     RackError::Local("denied by the local policy".to_owned())
 }
 
-struct Files {
-    policy: PathBuf,
-    dir: PathBuf,
+pub(crate) struct Files {
+    pub(crate) policy: PathBuf,
+    pub(crate) dir: PathBuf,
 }
 
 impl Files {
-    fn locate() -> Result<Self> {
+    pub(crate) fn locate() -> Result<Self> {
         Ok(Self {
             policy: policy::policy_path()?,
             dir: config::default_dir()?,
@@ -36,8 +40,23 @@ impl Files {
         policy::load(&self.policy, &self.dir)
     }
 
-    fn audit(&self, entry: &Entry) -> std::result::Result<(), String> {
+    /// The policy when its file exists; since modes, none is needed outside `profile` and `supervised`.
+    pub(crate) fn load_optional(&self) -> std::result::Result<Option<Policy>, Problems> {
+        policy::load_optional(&self.policy, &self.dir)
+    }
+
+    pub(crate) fn audit(&self, entry: &Entry) -> std::result::Result<(), String> {
         journal::audit(&journal::audit_path(&self.dir), entry)
+    }
+
+    pub(crate) fn mode(&self) -> Effective {
+        mode::read(&mode::mode_path(&self.dir), journal::now())
+    }
+
+    /// The protected set of `auto`, with the owner's `[protected]` additions when the policy has any.
+    fn protected(&self, policy: Option<&Policy>) -> Protected {
+        let extra = policy.map(|p| p.protected.clone()).unwrap_or_default();
+        Protected::new(&Sources::from_env(&self.dir, &self.policy, extra))
     }
 }
 
@@ -112,9 +131,10 @@ pub fn check() -> Result<()> {
     let p = require(&files)?;
     let enabled = p.profiles.values().filter(|p| p.enabled).count();
     println!(
-        "ok: {} is valid, {} profile(s), {enabled} enabled",
+        "ok: {} is valid, {} profile(s), {enabled} enabled, {} mode recipe(s)",
         files.policy.display(),
-        p.profiles.len()
+        p.profiles.len(),
+        p.recipes.len()
     );
     Ok(())
 }
@@ -123,6 +143,16 @@ pub fn show() -> Result<()> {
     let files = Files::locate()?;
     let p = require(&files)?;
     println!("policy: {}", files.policy.display());
+    let m = files.mode();
+    println!(
+        "mode: {}{} (rack mode show)",
+        m.mode,
+        if m.mode.uses_profiles() {
+            ""
+        } else {
+            ": the profiles below apply only in profile and supervised"
+        }
+    );
     println!("workdir: {}", p.workdir.as_str());
     println!(
         "worker: max_open_jobs {}, max_runtime_secs {}, max_output_bytes {}, max_hops {}, accept_from {}, no_profile {}",
@@ -160,6 +190,12 @@ pub fn show() -> Result<()> {
         }
         println!("  max output: {} bytes", prof.max_output_bytes);
         println!("  returns: {}", list(prof.returns.iter().map(String::as_str).collect()));
+    }
+    for (name, r) in &p.recipes {
+        println!("\nmode recipe {name}: base {}", r.base);
+        for l in &r.limits {
+            println!("  {l}: {}", l.describe());
+        }
     }
     match journal::read_active(&journal::active_path(&files.dir), journal::now()) {
         Ok(Some(a)) => println!(
@@ -199,8 +235,8 @@ fn gather(c: &Client, id: &str) -> Result<Seen> {
 pub fn decide(job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>) -> Result<()> {
     let id = job_id(job)?;
     let files = Files::locate()?;
-    let loaded = files.load();
     let now = journal::now();
+    let effective = files.mode();
     let active_path = journal::active_path(&files.dir);
     let mut entry = Entry {
         source: "decide",
@@ -210,6 +246,7 @@ pub fn decide(job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>)
         from: None,
         from_role: None,
         tool: None,
+        mode: Some(effective.mode.as_str()),
         reason: "",
     };
     let deny = |entry: &Entry, reason: &str| -> Result<()> {
@@ -224,8 +261,17 @@ pub fn decide(job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>)
         }
         Err(denied())
     };
+    if effective.mode == Mode::Off {
+        return deny(&entry, &Deny::Off(effective.fallback.clone()).to_string());
+    }
+    // `profile` and `supervised` read the policy as before, so a missing file says `cannot read`.
+    let loaded = if effective.mode.uses_profiles() {
+        files.load().map(Some)
+    } else {
+        files.load_optional()
+    };
     let policy = match &loaded {
-        Ok(p) => p,
+        Ok(p) => p.as_ref(),
         Err(problems) => return deny(&entry, &Deny::Policy(problems.to_string()).to_string()),
     };
     let active = match journal::read_active(&active_path, now) {
@@ -254,32 +300,49 @@ pub fn decide(job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>)
     };
     entry.from = Some(&seen.job.from);
     entry.from_role = seen.job.from_role.as_deref();
-    let name = match decide::decide(&facts, Ok(policy)) {
-        Decision::Allow(name) => name,
-        Decision::Deny(d) => return deny(&entry, &d.to_string()),
+    let grant = match decide::decide_in(effective.mode, &facts, Ok(policy)) {
+        Ok(g) => g,
+        Err(d) => return deny(&entry, &d.to_string()),
     };
-    let reason = format!(
-        "task from {} [main], hops {}, profile {name} is enabled",
-        seen.job.from, seen.job.hops
-    );
+    let (profile, reason) = match &grant {
+        Grant::Profile(name) => (
+            name.as_str(),
+            format!(
+                "task from {} [main], hops {}, profile {name} is enabled",
+                seen.job.from, seen.job.hops
+            ),
+        ),
+        Grant::Mode(m) => (
+            "-",
+            format!(
+                "task from {} [main], hops {}; mode {m} needs no profile (the mode's own limits hold the work)",
+                seen.job.from, seen.job.hops
+            ),
+        ),
+    };
     entry.decision = "allow";
-    entry.profile = Some(name.as_str());
+    entry.profile = Some(profile);
     entry.reason = &reason;
     if let Err(e) = files.audit(&entry) {
         return deny(&entry, &format!("nothing is allowed without an audit line: {e}"));
     }
-    println!("allow profile={name} reason={reason}");
+    println!("allow profile={profile} reason={reason}");
     if !accept {
         return Ok(());
+    }
+    let runtime = Limits::of(policy).max_runtime_secs;
+    let mut expires_at = now + runtime;
+    if let (Grant::Mode(_), Some(end)) = (&grant, effective.expires_at) {
+        expires_at = expires_at.min(end);
     }
     let accepted = c.accept(id)?;
     let active = Active {
         job: accepted.id,
-        profile: name.as_str().to_owned(),
+        profile: profile.to_owned(),
         from: seen.job.from.clone(),
         from_role: seen.job.from_role.clone(),
         accepted_at: now,
-        expires_at: now + policy.max_runtime_secs,
+        expires_at,
     };
     journal::write_active(&active_path, &active).map_err(|e| {
         RackError::Local(format!(
@@ -287,10 +350,17 @@ pub fn decide(job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>)
             active.job
         ))
     })?;
-    println!(
-        "accepted {}: profile {name} is active for {} s, until rack policy release or expiry",
-        active.job, policy.max_runtime_secs
-    );
+    match grant {
+        Grant::Profile(name) => println!(
+            "accepted {}: profile {name} is active for {} s, until rack policy release or expiry",
+            active.job, runtime
+        ),
+        Grant::Mode(m) => println!(
+            "accepted {}: working in mode {m} for {} s, until rack policy release or expiry",
+            active.job,
+            expires_at - now
+        ),
+    }
     Ok(())
 }
 
@@ -312,6 +382,7 @@ pub fn release() -> Result<()> {
         from: Some(&a.from),
         from_role: a.from_role.as_deref(),
         tool: None,
+        mode: None,
         reason: "released by rack policy release",
     };
     if let Err(e) = files.audit(&entry) {
@@ -321,33 +392,110 @@ pub fn release() -> Result<()> {
     Ok(())
 }
 
+/// How long the hook may take before it denies on its own: below the 30 s `timeout` of its
+/// settings, since a hook Claude Code kills is a non-blocking error, not a deny.
+const HOOK_DEADLINE: Duration = Duration::from_secs(20);
+
+/// Exit code 2 is a blocking error for a `PreToolUse` hook: Claude Code refuses the call and shows
+/// stderr. Every way the hook can fail ends here, so none of them lets a call through.
+fn fail_closed(why: &str) -> ! {
+    eprintln!("rack policy hook: {why}; the call is refused");
+    std::process::exit(2)
+}
+
+/// A panic anywhere in the hook, any thread, ends the process with a blocking error.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| fail_closed(&format!("internal error: {info}"))));
+}
+
+/// `judge`'s verdict, or a deny once `deadline` passes without one. Only the caller prints, so
+/// exactly one verdict ever reaches stdout; a judge still running is ended by the caller's exit.
+fn answer_within(deadline: Duration, judge: impl FnOnce() -> Verdict + Send + 'static) -> Verdict {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // The receiver is gone only after a timeout, when this verdict no longer matters.
+        let _ = tx.send(judge());
+    });
+    rx.recv_timeout(deadline).unwrap_or_else(|_| {
+        Verdict::Deny(format!(
+            "the hook took longer than {} s; denied",
+            deadline.as_secs_f32()
+        ))
+    })
+}
+
 pub fn hook() -> Result<()> {
-    let mut stdin = String::new();
-    // An unreadable stdin is judged like any unreadable input: denied, below.
-    let _ = std::io::stdin().take(4 << 20).read_to_string(&mut stdin);
+    install_panic_hook();
+    let verdict = answer_within(HOOK_DEADLINE, || {
+        let mut stdin = String::new();
+        // An unreadable stdin is judged like any unreadable input: denied.
+        let _ = std::io::stdin().take(4 << 20).read_to_string(&mut stdin);
+        judge_hook(&stdin)
+    });
+    if let Some(json) = verdict.render() {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = writeln!(out, "{json}").and_then(|()| out.flush()) {
+            fail_closed(&format!("cannot print the decision ({e})"));
+        }
+    }
+    // Ends a judge thread that may still hang on the file system.
+    std::process::exit(0)
+}
+
+/// The hook's verdict for one input, audited: an allow that cannot be logged is a deny.
+fn judge_hook(stdin: &str) -> Verdict {
     let located = Files::locate();
     let exe = std::env::current_exe().ok();
     let exe = exe.as_deref().and_then(Path::to_str);
-    let (verdict, tool, active, files) = match &located {
+    let (verdict, tool, active, files, mode) = match &located {
         Ok(f) => {
-            let loaded = f.load();
+            // Read on every call, so `rack mode set` takes effect without restarting Claude Code.
+            let effective = f.mode();
+            let loaded = f.load_optional();
+            let missing = Problems(vec![format!(
+                "cannot read {}: there is no policy file, and mode {} works from its profiles",
+                f.policy.display(),
+                effective.mode
+            )]);
+            let policy = match &loaded {
+                Ok(Some(p)) => Ok(p),
+                Ok(None) => Err(&missing),
+                Err(problems) => Err(problems),
+            };
+            let problem = loaded.as_ref().err().map(ToString::to_string);
+            let protected = f.protected(loaded.as_ref().ok().and_then(Option::as_ref));
             let active = journal::read_active(&journal::active_path(&f.dir), journal::now());
             let ctx = Context {
-                policy: loaded.as_ref(),
+                policy,
                 active: active.as_ref().map(Option::as_ref).map_err(String::as_str),
                 rack_exe: exe,
             };
-            let judged = hook::evaluate(&stdin, &ctx);
-            (judged.verdict, judged.tool, active.ok().flatten(), Some(f))
+            let layers = Layers::for_mode(
+                effective.mode,
+                effective.fallback.as_deref(),
+                &ctx,
+                &protected,
+                problem.as_deref(),
+            )
+            .with_limits(effective.mode, &effective.limits, FLAVOR);
+            let judged = hook::evaluate_layers(stdin, &layers, exe);
+            (
+                judged.verdict,
+                judged.tool,
+                active.ok().flatten(),
+                Some(f),
+                Some(effective.mode),
+            )
         }
         Err(e) => (
             Verdict::Deny(format!("cannot locate the policy: {e}")),
             None,
             None,
             None,
+            None,
         ),
     };
-    let verdict = match (files, &verdict) {
+    match (files, &verdict) {
         (_, Verdict::Abstain) | (None, _) => verdict,
         (Some(f), _) => {
             let entry = Entry {
@@ -358,6 +506,7 @@ pub fn hook() -> Result<()> {
                 from: active.as_ref().map(|a| a.from.as_str()),
                 from_role: active.as_ref().and_then(|a| a.from_role.as_deref()),
                 tool: tool.as_deref(),
+                mode: mode.map(Mode::as_str),
                 reason: verdict.reason(),
             };
             match f.audit(&entry) {
@@ -365,21 +514,77 @@ pub fn hook() -> Result<()> {
                 Err(e) => Verdict::Deny(format!("nothing is allowed without an audit line: {e}")),
             }
         }
-    };
-    if let Some(json) = verdict.render() {
-        println!("{json}");
     }
-    Ok(())
 }
 
-pub fn settings() -> Result<()> {
+pub fn settings(bypass: bool) -> Result<()> {
+    if bypass {
+        // The owner's choice of full autonomy: no policy file and no hook (a hook's deny would still hold in
+        // bypass mode), so nothing is asked and nothing is refused by Racking.
+        let json = serde_json::to_string_pretty(&hook::bypass_settings()).map_err(|e| local("print settings", e))?;
+        println!("{json}");
+        return Ok(());
+    }
     let files = Files::locate()?;
-    let p = require(&files)?;
+    // No policy is fine: the hook works in auto, open and off without one. A broken one is not.
+    let p = match files.load_optional() {
+        Ok(p) => p,
+        Err(_) => Some(require(&files)?),
+    };
     let exe = std::env::current_exe().map_err(|e| local("find the rack binary", e))?;
     let exe = exe
         .to_str()
         .ok_or_else(|| RackError::Local("the path of the rack binary is not UTF-8".to_owned()))?;
-    let json = serde_json::to_string_pretty(&hook::settings(&p, exe)).map_err(|e| local("print settings", e))?;
+    let json =
+        serde_json::to_string_pretty(&hook::settings_for(p.as_ref(), exe)).map_err(|e| local("print settings", e))?;
     println!("{json}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hanging_judge_is_denied_at_the_deadline() {
+        let started = std::time::Instant::now();
+        let v = answer_within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(30));
+            Verdict::Abstain
+        });
+        assert!(matches!(&v, Verdict::Deny(r) if r.contains("took longer")), "{v:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let quick = answer_within(Duration::from_secs(5), || Verdict::Deny("judged".to_owned()));
+        assert_eq!(quick, Verdict::Deny("judged".to_owned()));
+    }
+
+    /// Run only as a child of `a_panic_ends_the_hook_with_exit_2`, which sets the variable; on its
+    /// own it does nothing, so a plain `cargo test -- --ignored` stays green.
+    #[test]
+    #[ignore = "a child process of a_panic_ends_the_hook_with_exit_2"]
+    fn panic_hook_child() {
+        if std::env::var_os("RACK_TEST_PANIC_CHILD").is_none() {
+            return;
+        }
+        install_panic_hook();
+        // A judge thread that panics, as a bug in evaluation would.
+        let _ = answer_within(Duration::from_secs(5), || panic!("forced by the test"));
+        std::process::exit(0)
+    }
+
+    #[test]
+    fn a_panic_ends_the_hook_with_exit_2() {
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "policy_cmd::tests::panic_hook_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("RACK_TEST_PANIC_CHILD", "1")
+            .output()
+            .expect("run the child");
+        assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("internal error"));
+    }
 }

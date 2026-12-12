@@ -16,8 +16,10 @@ fn default_dir_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
     let base = if cfg!(windows) {
         env("APPDATA").map(PathBuf::from)
     } else {
+        // A relative value is ignored, as the XDG Base Directory spec asks.
         env("XDG_CONFIG_HOME")
             .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
             .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config")))
     };
     base.map(|b| b.join("rack"))

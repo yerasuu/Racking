@@ -96,7 +96,11 @@ pub fn wait_and_decide(c: &Client, id: i64, yes_if: Option<&str>) -> Result<()> 
     );
     let yes = match yes_if {
         Some(words) => same_words(words, fingerprint),
-        None => match ask_on_terminal("Does the other screen show the same words? [y/N] ") {
+        None => match ask_on_terminal(
+            "Does the other screen show the same words? [y/N] ",
+            CONFIRM_WAIT,
+            "no terminal to ask on, so the joiner is denied; run rack link from a terminal",
+        ) {
             Ok(yes) => yes,
             Err(e) => {
                 eprintln!("rack: {e}");
@@ -129,14 +133,10 @@ pub fn same_words(typed: &str, fingerprint: &str) -> bool {
 }
 
 /// The answer comes from the terminal, never from stdin, so a script or an agent
-/// piping `y` cannot confirm in the owner's place.
-fn ask_on_terminal(question: &str) -> Result<bool> {
-    let (input, mut output) = open_terminal().map_err(|e| {
-        local(
-            "no terminal to ask on, so the joiner is denied; run rack link from a terminal",
-            e,
-        )
-    })?;
+/// piping `y` cannot confirm in the owner's place. No answer within `wait` is a no;
+/// `no_terminal` is the error when there is no terminal to ask on.
+pub fn ask_on_terminal(question: &str, wait: Duration, no_terminal: &str) -> Result<bool> {
+    let (input, mut output) = open_terminal().map_err(|e| local(no_terminal, e))?;
     output
         .write_all(question.as_bytes())
         .and_then(|()| output.flush())
@@ -147,8 +147,7 @@ fn ask_on_terminal(question: &str) -> Result<bool> {
         let _ = BufReader::new(input).read_line(&mut line);
         let _ = tx.send(line);
     });
-    // No answer before the server's own deadline is a no.
-    let answer = rx.recv_timeout(CONFIRM_WAIT).unwrap_or_default();
+    let answer = rx.recv_timeout(wait).unwrap_or_default();
     Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
 }
 

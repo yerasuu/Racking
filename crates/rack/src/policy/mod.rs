@@ -8,7 +8,10 @@ pub mod decide;
 pub mod glob;
 pub mod hook;
 pub mod journal;
+pub mod limits;
+pub mod mode;
 pub mod paths;
+pub mod protected;
 pub mod shell;
 
 use std::collections::BTreeMap;
@@ -97,6 +100,36 @@ pub struct Policy {
     pub accept_main: bool,
     pub no_profile: NoProfile,
     pub profiles: BTreeMap<ProfileName, Profile>,
+    /// `[protected] paths`: what the owner adds to the protected set of `auto` (never removes).
+    pub protected: Vec<PathBuf>,
+    /// `[modes.NAME]`: named recipes for `rack mode set NAME`.
+    pub recipes: BTreeMap<String, Recipe>,
+}
+
+/// A `[modes.NAME]` recipe: a base mode and the limits `rack mode set NAME` puts on it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Recipe {
+    pub base: mode::Mode,
+    pub limits: Vec<limits::Limit>,
+}
+
+/// Checks a recipe name: `[a-z0-9-]{1,32}`, and not one of the five modes it would hide.
+///
+/// # Errors
+///
+/// Any other name.
+pub fn recipe_name(name: &str) -> std::result::Result<(), String> {
+    let shape = (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !shape {
+        return Err(format!("recipe name `{name}` must be 1 to 32 of a-z, 0-9 and -"));
+    }
+    if name.parse::<mode::Mode>().is_ok() {
+        return Err(format!("recipe name `{name}` is a mode; pick another name"));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -176,10 +209,10 @@ impl fmt::Display for Problems {
     }
 }
 
-/// `RACK_POLICY` when the owner set it, else `policy.toml` in the config directory. Never a path
-/// from a job or the current directory.
+/// `RACK_POLICY` when the owner set it to an absolute path, else `policy.toml` in the config
+/// directory. Never a path from a job or the current directory (a relative one would be).
 pub fn policy_path() -> Result<PathBuf> {
-    match std::env::var_os("RACK_POLICY").filter(|v| !v.is_empty()) {
+    match std::env::var_os("RACK_POLICY").filter(|v| !v.is_empty() && Path::new(v).is_absolute()) {
         Some(p) => Ok(PathBuf::from(p)),
         None => Ok(crate::config::default_dir()?.join("policy.toml")),
     }
@@ -213,6 +246,19 @@ pub fn load(path: &Path, state_dir: &Path) -> std::result::Result<Policy, Proble
     }
 }
 
+/// `load`, but a file that does not exist is `Ok(None)`: since modes, a worker needs no policy
+/// unless it runs in `profile` or `supervised`.
+///
+/// # Errors
+///
+/// As `load`, for a file that exists.
+pub fn load_optional(path: &Path, state_dir: &Path) -> std::result::Result<Option<Policy>, Problems> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => load(path, state_dir).map(Some),
+    }
+}
+
 /// On Unix the file must be readable and writable by its owner only, since whoever can write it
 /// decides what the worker runs. Windows ACLs are not checked (see SECURITY.md).
 fn loose_permissions(path: &Path) -> Option<String> {
@@ -241,6 +287,33 @@ struct RawPolicy {
     worker: RawWorker,
     #[serde(default)]
     profiles: BTreeMap<String, RawProfile>,
+    #[serde(default)]
+    protected: RawProtected,
+    #[serde(default)]
+    modes: BTreeMap<String, RawRecipe>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRecipe {
+    base: String,
+    #[serde(default)]
+    limits: BTreeMap<String, RawValues>,
+}
+
+/// A limit's values: a list, or one string (`net = "none"`).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawValues {
+    One(String),
+    Many(Vec<String>),
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawProtected {
+    #[serde(default)]
+    paths: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -381,6 +454,50 @@ fn validate(raw: RawPolicy, path: &Path, state_dir: &Path, problems: &mut Vec<St
             NoProfile::Deny
         }
     };
+    let mut protected = Vec::with_capacity(raw.protected.paths.len());
+    for entry in raw.protected.paths {
+        let path = Path::new(&entry);
+        if !path.is_absolute() || entry.contains(['{', '*', '?']) {
+            problems.push(format!(
+                "[protected] paths: `{entry}` must be an absolute path without placeholders or wildcards"
+            ));
+        } else if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            problems.push(format!("[protected] paths: `{entry}` contains `..`"));
+        } else {
+            protected.push(path.to_path_buf());
+        }
+    }
+    let mut recipes = BTreeMap::new();
+    for (name, r) in raw.modes {
+        let label = format!("[modes.{name}]");
+        let mut ok = true;
+        if let Err(e) = recipe_name(&name) {
+            problems.push(format!("{label}: {e}"));
+            ok = false;
+        }
+        let base = r.base.parse::<mode::Mode>().unwrap_or_else(|e| {
+            problems.push(format!("{label}: base: {e}"));
+            ok = false;
+            mode::Mode::Off
+        });
+        let mut list = Vec::with_capacity(r.limits.len());
+        for (kind, values) in r.limits {
+            let values = match values {
+                RawValues::One(v) => vec![v],
+                RawValues::Many(v) => v,
+            };
+            match kind.parse().and_then(|k| limits::Limit::new(k, values)) {
+                Ok(l) => list.push(l),
+                Err(e) => {
+                    problems.push(format!("{label}: {e}"));
+                    ok = false;
+                }
+            }
+        }
+        if ok {
+            recipes.insert(name, Recipe { base, limits: list });
+        }
+    }
     let mut profiles = BTreeMap::new();
     for (name, mut p) in raw.profiles {
         let label = format!("[profiles.{name}]");
@@ -411,6 +528,8 @@ fn validate(raw: RawPolicy, path: &Path, state_dir: &Path, problems: &mut Vec<St
         accept_main,
         no_profile,
         profiles,
+        protected,
+        recipes,
     }
 }
 
@@ -602,7 +721,7 @@ fn shell_name_any_case(s: &str) -> bool {
     c.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && c.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn host_port(s: &str) -> bool {
+pub(crate) fn host_port(s: &str) -> bool {
     s.rsplit_once(':').is_some_and(|(host, port)| {
         !host.is_empty()
             && host
@@ -708,6 +827,73 @@ description = "disabled"
     }
 
     #[test]
+    fn the_commented_recipes_of_the_template_validate() {
+        let f = Fixture::new("recipes-template");
+        let text = TEMPLATE.replace(TEMPLATE_WORKDIR, &format!("workdir = '{}'", f.work.display()));
+        let start = text.find("# [modes.dev]").expect("recipes");
+        let (head, tail) = text.split_at(start);
+        let tail: String = tail
+            .lines()
+            .map(|l| {
+                l.strip_prefix("# [")
+                    .map_or_else(|| l.strip_prefix("# ").unwrap_or(l).to_owned(), |r| format!("[{r}"))
+            })
+            .filter(|l| l.starts_with('[') || l.starts_with("base") || l.starts_with("limits"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let p = load(&f.write(&format!("{head}\n{tail}\n")), &f.conf).expect("recipes validate");
+        let names: Vec<&str> = p.recipes.keys().map(String::as_str).collect();
+        assert_eq!(names, ["dev", "quarantine", "review", "test-unit"]);
+        assert_eq!(p.recipes["quarantine"].base, mode::Mode::Off);
+        let review: Vec<String> = p.recipes["review"].limits.iter().map(ToString::to_string).collect();
+        assert_eq!(review, ["fs-write=", "net=none"]);
+    }
+
+    #[test]
+    fn recipe_problems_are_listed() {
+        let f = Fixture::new("recipes");
+        let ok = f
+            .load(&format!(
+                "{BASIC}\n[modes.dev]\nbase = \"auto\"\nlimits = {{ fs-write = [\"/srv/p\", \"/tmp\"], net = \"none\" }}\n"
+            ))
+            .expect("valid");
+        assert_eq!(ok.recipes["dev"].limits.len(), 2);
+        let err = f
+            .load(&format!(
+                r#"{BASIC}
+[modes.auto]
+base = "auto"
+[modes.Bad_Name]
+base = "auto"
+[modes.x]
+base = "sideways"
+[modes.y]
+base = "auto"
+limits = {{ fs-write = ["rel"], net = "", run = ["./x"], fs-deny = [], color = ["red"] }}
+"#
+            ))
+            .expect_err("invalid");
+        let all = err.to_string();
+        for needle in [
+            "[modes.auto]: recipe name `auto` is a mode",
+            "[modes.Bad_Name]: recipe name",
+            "[modes.x]: base: unknown mode `sideways`",
+            "[modes.y]: fs-write: `rel` must be an absolute path",
+            "[modes.y]: net: `` must be `none` alone",
+            "[modes.y]: run: `./x`",
+            "[modes.y]: fs-deny needs at least one value",
+            "[modes.y]: unknown limit `color`",
+        ] {
+            assert!(all.contains(needle), "missing {needle:?} in {all}");
+        }
+        assert!(
+            f.load(&format!("{BASIC}\n[modes.z]\nbase = \"auto\"\nextra = 1\n"))
+                .is_err(),
+            "unknown key in a recipe"
+        );
+    }
+
+    #[test]
     fn every_problem_is_listed() {
         let f = Fixture::new("problems");
         let err = f
@@ -750,6 +936,34 @@ returns = ["files:../x", "stdout"]
             assert!(all.contains(needle), "missing {needle:?} in {all}");
         }
         assert!(!all.contains("WINEPREFIX"), "{all}");
+    }
+
+    #[test]
+    fn protected_paths_are_absolute_extras() {
+        let f = Fixture::new("protected-paths");
+        let p = f
+            .load(&format!("{BASIC}\n[protected]\npaths = [\"/srv/secrets\"]\n"))
+            .expect("valid");
+        assert_eq!(p.protected, [PathBuf::from("/srv/secrets")]);
+        let err = f
+            .load(&format!(
+                "{BASIC}\n[protected]\npaths = [\"rel\", \"/a/../b\", \"/x/*\"]\n"
+            ))
+            .expect_err("bad paths");
+        let all = err.to_string();
+        assert!(
+            all.contains("`rel`") && all.contains("`/a/../b`") && all.contains("`/x/*`"),
+            "{all}"
+        );
+        assert!(
+            f.load(&format!("{BASIC}\n[protected]\nexcept = []\n")).is_err(),
+            "only additions"
+        );
+        assert!(
+            load_optional(&f.conf.join("absent.toml"), &f.conf)
+                .expect("absent")
+                .is_none()
+        );
     }
 
     #[test]

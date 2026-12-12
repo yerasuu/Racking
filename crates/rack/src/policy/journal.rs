@@ -66,8 +66,17 @@ pub fn read_active(path: &Path, now: u64) -> Result<Option<Active>, String> {
 ///
 /// The file could not be written.
 pub fn write_active(path: &Path, active: &Active) -> Result<(), String> {
-    let tmp = path.with_extension("json.tmp");
     let text = serde_json::to_string(active).map_err(|e| e.to_string())?;
+    write_private(path, &text)
+}
+
+/// Replaces `path` with `text` atomically (a private temp file renamed over it), mode 600 on Unix.
+///
+/// # Errors
+///
+/// The file could not be written.
+pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = path.with_extension("json.tmp");
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -114,6 +123,9 @@ pub struct Entry<'a> {
     pub from: Option<&'a str>,
     pub from_role: Option<&'a str>,
     pub tool: Option<&'a str>,
+    /// The worker's effective mode when the line was written (`rack mode`); `None` for lines that
+    /// do not depend on it.
+    pub mode: Option<&'a str>,
     pub reason: &'a str,
 }
 
@@ -129,6 +141,7 @@ impl Entry<'_> {
             "from": self.from,
             "from_role": self.from_role,
             "tool": self.tool,
+            "mode": self.mode,
             "reason": reason,
         })
     }
@@ -185,6 +198,7 @@ mod tests {
             from: Some("linux"),
             from_role: Some("worker"),
             tool: None,
+            mode: None,
             reason,
         }
     }

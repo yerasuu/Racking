@@ -1,5 +1,10 @@
 # Local policy of a Racking worker (`rack policy init` writes this file; `rack help policy`).
 #
+# This file is optional. The worker's mode (`rack mode`, `rack help mode`) decides what it does on
+# its own: in the default mode `auto` no policy is needed; the profiles below apply only in modes
+# `profile` and `supervised`. When the file exists, its [worker] limits and [protected] paths hold in
+# every mode, and a file that does not validate denies.
+#
 # What this machine's agent may do on its own for a task from the main agent, and nothing else.
 # Only this machine's owner edits it. Keep it at ~/.config/rack/policy.toml (%APPDATA%\rack\policy.toml),
 # mode 600; RACK_POLICY=FILE, set by the owner, points elsewhere. rack never reads a policy from a
@@ -95,3 +100,36 @@ read = ["/var/log/*.log", "{workdir}"]
 write = []
 timeout_secs = 30
 returns = ["stdout", "exit_code"]
+
+# Paths the default mode `auto` must never let the worker touch, on top of the built-in protected set
+# (the rack config directory, Claude Code's config, the rack binary, shell startup files, ~/.ssh,
+# ~/.aws and the other credentials listed in `rack help mode`). Absolute, no wildcards; it can only add. The file tools are checked by
+# resolved path; for Bash it is only a scan of the command text (a tripwire, not a sandbox).
+# [protected]
+# paths = ['/srv/secrets']
+
+# Mode recipes: `rack mode set NAME` switches to `base` (off, profile, supervised, auto or open) and
+# replaces the limits in force with these (see `rack help mode`: fs-write, fs-read, fs-deny, run,
+# run-deny, net, tools-deny). NAME is 1 to 32 of a-z, 0-9 and -, never a mode's name. Limits only
+# tighten; for Bash the fs and net limits are a scan of the command text, exact only for file tools,
+# WebFetch and commands under `run`.
+#
+# Everyday development: writes only in the repository and /tmp, no sudo, the web only to the
+# Racking server, crates.io and GitHub.
+# [modes.dev]
+# base = "auto"
+# limits = { fs-write = ['/home/you/proj', '/tmp'], run-deny = ["sudo"], net = ["192.168.1.10:8080", "crates.io:443", "github.com:443"] }
+#
+# Reading and reviewing only: no writes at all, no network.
+# [modes.review]
+# base = "auto"
+# limits = { fs-write = [], net = "none" }
+#
+# Unit tests: writes only to the build output and /tmp, no network.
+# [modes.test-unit]
+# base = "auto"
+# limits = { fs-write = ['/home/you/proj/target', '/tmp'], net = "none" }
+#
+# Quarantine: take no task and run nothing until the owner looks.
+# [modes.quarantine]
+# base = "off"

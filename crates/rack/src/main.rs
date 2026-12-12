@@ -2,6 +2,7 @@
 //! per job, so agents can read it cheaply.
 
 mod listen;
+mod mode_cmd;
 mod pairing;
 mod policy_cmd;
 mod pull;
@@ -101,9 +102,14 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack links                                     the agents this one is linked with
   rack unlink NAME [OTHER]                       admin agents: remove a link; an agent that joined
                                                  through it loses its token
-  rack policy init [--workdir DIR] | check | show | decide JOB [--accept] | release | hook | settings
+  rack policy init [--workdir DIR] | check | show | decide JOB [--accept] | release | hook | settings [--bypass]
                                                  a worker's local policy: what it may run on its own
                                                  for a task from main (~/.config/rack/policy.toml)
+  rack mode show | list | set NAME [--for DURATION] [--limit KIND=VALUE]... | off
+            | limit add KIND=VALUE... | limit remove KIND[=VALUE] | limit list | limit clear
+                                                 the owner's switch for what this worker does on its
+                                                 own: off, profile, supervised, auto (default), open,
+                                                 a [modes.NAME] recipe, and limits on top of any
   rack version                                   (also --version, -V)
   rack help [COMMAND]                            this text, or the help of one command (same as `rack COMMAND --help`)
 
@@ -321,6 +327,8 @@ fn run(all_args: &[String]) -> Result<()> {
         "unlink" => unlink(&connect()?, rest),
         // Before `connect()`: only `decide` talks to the server, and a hook must answer even offline.
         "policy" => policy(rest),
+        // Before `connect()`: the mode is local to this machine.
+        "mode" => mode(rest),
         other => Err(RackError::Usage(format!("unknown command `{other}`"))),
     }
 }
@@ -793,6 +801,10 @@ fn watch(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
 fn listen(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
     let opts = Opts::parse(args, &["socket", "timeout"], &["once"])?;
     opts.positionals(0, "no arguments besides options")?;
+    if watch::mode_is_off() {
+        eprintln!("rack: listen: this worker's mode is off, so no session is woken (rack mode show)");
+        return Ok(());
+    }
     let inbox = listen::Inbox::from_env(opts.value("socket"))?;
     watch_with(c, &opts, state_path, None, watch::Sink::Session(inbox))
 }
@@ -1358,9 +1370,43 @@ fn unlink(c: &Client, args: &[String]) -> Result<()> {
     }
 }
 
+/// `rack mode SUBCOMMAND`: the worker's mode (`rack::policy::mode`, `docs/commands/mode.md`).
+fn mode(args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &["for", "limit"], &[])?;
+    let words: Vec<&str> = opts.positional.iter().map(String::as_str).collect();
+    let for_ = opts.value("for");
+    let limits: Vec<&str> = opts.all("limit").collect();
+    let sets = matches!(words.as_slice(), ["set", _] | ["off"]);
+    if for_.is_some() && !sets {
+        return Err(RackError::Usage(
+            "--for goes with `rack mode set NAME` or `rack mode off` only".to_owned(),
+        ));
+    }
+    if !limits.is_empty() && !matches!(words.as_slice(), ["set", _]) {
+        return Err(RackError::Usage(
+            "--limit goes with `rack mode set NAME` only; see also rack mode limit add".to_owned(),
+        ));
+    }
+    match words.as_slice() {
+        ["show"] | [] => mode_cmd::show(),
+        ["list"] => mode_cmd::list(),
+        ["set", name] => mode_cmd::set(name, for_, &limits),
+        ["off"] => mode_cmd::set("off", for_, &[]),
+        ["limit", "add", specs @ ..] => mode_cmd::limit(&mode_cmd::LimitAction::Add(specs)),
+        ["limit", "remove", spec] => mode_cmd::limit(&mode_cmd::LimitAction::Remove(spec)),
+        ["limit", "list"] => mode_cmd::limit(&mode_cmd::LimitAction::List),
+        ["limit", "clear"] => mode_cmd::limit(&mode_cmd::LimitAction::Clear),
+        _ => Err(RackError::Usage(
+            "expected one of: show, list, set NAME [--for DURATION] [--limit KIND=VALUE]..., off, \
+             limit add KIND=VALUE..., limit remove KIND[=VALUE], limit list, limit clear"
+                .to_owned(),
+        )),
+    }
+}
+
 /// `rack policy SUBCOMMAND`: the worker's local policy (`rack::policy`, `docs/commands/policy.md`).
 fn policy(args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &["workdir"], &["accept"])?;
+    let opts = Opts::parse(args, &["workdir"], &["accept", "bypass"])?;
     let words: Vec<&str> = opts.positional.iter().map(String::as_str).collect();
     if opts.value("workdir").is_some() && words.first() != Some(&"init") {
         return Err(RackError::Usage(
@@ -1372,6 +1418,11 @@ fn policy(args: &[String]) -> Result<()> {
             "--accept goes with `rack policy decide JOB` only".to_owned(),
         ));
     }
+    if opts.flag("bypass") && words.first() != Some(&"settings") {
+        return Err(RackError::Usage(
+            "--bypass goes with `rack policy settings` only".to_owned(),
+        ));
+    }
     match words.as_slice() {
         ["init"] => policy_cmd::init(opts.value("workdir")),
         ["check"] => policy_cmd::check(),
@@ -1379,9 +1430,9 @@ fn policy(args: &[String]) -> Result<()> {
         ["decide", job] => policy_cmd::decide(job, opts.flag("accept"), connect),
         ["release"] => policy_cmd::release(),
         ["hook"] => policy_cmd::hook(),
-        ["settings"] => policy_cmd::settings(),
+        ["settings"] => policy_cmd::settings(opts.flag("bypass")),
         _ => Err(RackError::Usage(
-            "expected one of: init [--workdir DIR], check, show, decide JOB [--accept], release, hook, settings"
+            "expected one of: init [--workdir DIR], check, show, decide JOB [--accept], release, hook, settings [--bypass]"
                 .to_owned(),
         )),
     }

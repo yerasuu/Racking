@@ -5,13 +5,21 @@
 //! <https://code.claude.com/docs/en/hooks.md#pretooluse-decision-control>.
 //!
 //! It only answers; it never runs what it judges. Anything it cannot read is denied.
+//!
+//! Every mode (`super::mode`) is "allow everything" with restriction layers on top: the verdict
+//! for a call is the strictest of what each layer says (deny over ask over allow), so the order
+//! of the layers does not matter and adding one can only tighten. `open` has no layer, `auto` the
+//! protected set, `profile` and `supervised` the active profile, `off` the read-only protocol.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
 use super::journal::Active;
+use super::limits::{Layer, Limit};
+use super::mode::Mode;
 use super::paths;
+use super::protected::{Access, Flavor, Protected};
 use super::{NoProfile, Policy, Problems, Profile, shell};
 
 /// Tools that act only inside the session (questions to the owner, plans, the to-do list): the
@@ -20,7 +28,7 @@ const SESSION_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode", "TodoWrite"]
 
 /// `rack` subcommands a worker needs to take, do and answer a task. Everything else (`send`,
 /// `update`, `admin`, `link`, `policy init`...) is the owner's.
-const RACK_PROTOCOL: &[&str] = &[
+pub(super) const RACK_PROTOCOL: &[&str] = &[
     "whoami",
     "agents",
     "inbox",
@@ -42,7 +50,32 @@ const RACK_PROTOCOL: &[&str] = &[
     "-V",
     "policy",
 ];
-const RACK_POLICY_SUBCOMMANDS: &[&str] = &["decide", "show", "check", "release"];
+pub(super) const RACK_POLICY_SUBCOMMANDS: &[&str] = &["decide", "show", "check", "release"];
+/// What `off` still lets a worker run: `rack` commands that only read, so it can see what is
+/// waiting and tell the owner, but accepts and answers nothing.
+const RACK_READ_ONLY: &[&str] = &[
+    "whoami",
+    "agents",
+    "inbox",
+    "wait",
+    "show",
+    "links",
+    "guide",
+    "help",
+    "version",
+    "--version",
+    "-V",
+    "policy",
+];
+const RACK_POLICY_READ_ONLY: &[&str] = &["show", "check"];
+const RACKING_MCP_READ_ONLY: &[&str] = &[
+    "racking_whoami",
+    "racking_agents",
+    "racking_inbox",
+    "racking_wait",
+    "racking_show",
+    "racking_guide",
+];
 /// `racking-mcp` tools with the same scope, minus those that move files.
 const RACKING_MCP_TOOLS: &[&str] = &[
     "racking_whoami",
@@ -63,7 +96,7 @@ pub enum Verdict {
     },
     Deny(String),
     Ask(String),
-    /// No opinion: Claude Code's own permissions decide.
+    /// No opinion: Claude Code's own permissions decide. From a layer: it lets the call pass.
     Abstain,
 }
 
@@ -72,6 +105,15 @@ impl Verdict {
         Verdict::Allow {
             reason: reason.into(),
             updated_input: None,
+        }
+    }
+
+    /// How much a verdict holds a call back: what makes stacking layers tighten only.
+    fn strictness(&self) -> u8 {
+        match self {
+            Verdict::Allow { .. } | Verdict::Abstain => 0,
+            Verdict::Ask(_) => 1,
+            Verdict::Deny(_) => 2,
         }
     }
 
@@ -130,10 +172,10 @@ pub struct Judged {
 }
 
 /// The tool call as the hooks reference documents it.
-struct Call<'a> {
-    tool: &'a str,
-    input: &'a serde_json::Map<String, Value>,
-    cwd: &'a str,
+pub(super) struct Call<'a> {
+    pub(super) tool: &'a str,
+    pub(super) input: &'a serde_json::Map<String, Value>,
+    pub(super) cwd: &'a str,
 }
 
 fn call(input: &Value) -> Result<Call<'_>, String> {
@@ -150,9 +192,143 @@ fn call(input: &Value) -> Result<Call<'_>, String> {
     })
 }
 
-/// Judges one hook input (the JSON Claude Code writes on stdin).
+/// Judges one hook input (the JSON Claude Code writes on stdin) in mode `profile`, as the hook
+/// did before modes existed.
 #[must_use]
 pub fn evaluate(stdin: &str, ctx: &Context) -> Judged {
+    let layers = Layers::allow_all("no restriction").with(Restriction::Profile { ctx, no_profile: None });
+    evaluate_layers(stdin, &layers, ctx.rack_exe)
+}
+
+/// One restriction on top of "allow everything". Each looks at a call and lets it pass, allows it
+/// (with its reason and an optional `updatedInput`), asks, or denies.
+pub enum Restriction<'a> {
+    /// Denies every call, with the reason: something the mode depends on cannot be read.
+    DenyAll(String),
+    /// `off`: only `rack` commands and `racking-mcp` tools that read; the text says why.
+    ReadOnlyRack(String),
+    /// `auto`: the protected set (`super::protected`).
+    Protected(&'a Protected),
+    /// `profile` and `supervised`: fs only in the active profile's read and write paths, run only
+    /// its `allow_run` rules (Bash read as a plain argv, so shell syntax is denied), net only its
+    /// hosts, plus the worker's `rack` protocol. `no_profile` overrides the policy's answer for a
+    /// call while no profile is active (`supervised` asks).
+    Profile {
+        ctx: &'a Context<'a>,
+        no_profile: Option<NoProfile>,
+    },
+    /// An owner's limit (`super::limits`): denies or lets pass, never allows.
+    Limit(Layer),
+}
+
+impl Restriction<'_> {
+    fn check(&self, c: &Call, rack_exe: Option<&str>) -> Verdict {
+        match self {
+            Restriction::DenyAll(why) => Verdict::Deny(why.clone()),
+            Restriction::ReadOnlyRack(why) => read_only(c, why, rack_exe),
+            Restriction::Protected(p) => protected(c, p, rack_exe),
+            Restriction::Profile { ctx, no_profile } => judge(c, ctx, *no_profile),
+            Restriction::Limit(layer) => match layer.deny(c, rack_exe) {
+                Some(why) => Verdict::Deny(format!("limit {}: {why}", layer.limit().kind)),
+                None => Verdict::Abstain,
+            },
+        }
+    }
+}
+
+/// "Allow everything" and the restrictions on it. Layers are only ever added, and the verdict is
+/// the strictest of theirs, so a layer can tighten what the others allow but never loosen it.
+pub struct Layers<'a> {
+    allow_reason: String,
+    list: Vec<Restriction<'a>>,
+}
+
+impl<'a> Layers<'a> {
+    /// No restriction yet: every call is allowed with `reason`.
+    #[must_use]
+    pub fn allow_all(reason: impl Into<String>) -> Self {
+        Self {
+            allow_reason: reason.into(),
+            list: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with(mut self, layer: Restriction<'a>) -> Self {
+        self.list.push(layer);
+        self
+    }
+
+    /// The layers of `mode`. `why` is the reason the mode fell back (expired, damaged file), shown
+    /// in its denials; `policy_problem` is set when a policy file exists but cannot be used, which
+    /// in `auto` denies everything since the owner's `[protected]` additions are then unknown.
+    #[must_use]
+    pub fn for_mode(
+        mode: Mode,
+        why: Option<&str>,
+        ctx: &'a Context<'a>,
+        protected: &'a Protected,
+        policy_problem: Option<&str>,
+    ) -> Self {
+        let note = why.map(|w| format!(" ({w})")).unwrap_or_default();
+        match mode {
+            Mode::Open => Self::allow_all(format!("mode open{note}: no restriction")),
+            Mode::Auto => {
+                let layers = Self::allow_all(format!("mode auto{note}: outside the protected set"))
+                    .with(Restriction::Protected(protected));
+                match policy_problem {
+                    Some(p) => layers.with(Restriction::DenyAll(format!(
+                        "mode auto: the local policy is unusable, so its [protected] paths are unknown: {p}"
+                    ))),
+                    None => layers,
+                }
+            }
+            Mode::Profile => {
+                Self::allow_all(format!("mode profile{note}")).with(Restriction::Profile { ctx, no_profile: None })
+            }
+            Mode::Supervised => Self::allow_all(format!("mode supervised{note}")).with(Restriction::Profile {
+                ctx,
+                no_profile: Some(NoProfile::Ask),
+            }),
+            Mode::Off => Self::allow_all("mode off").with(Restriction::ReadOnlyRack(format!(
+                "mode off{note}: this worker takes no task and runs nothing but the read-only rack protocol \
+                 (the owner switches it with rack mode)"
+            ))),
+        }
+    }
+
+    /// One more layer per owner limit. `off` takes none: it already denies all they could.
+    #[must_use]
+    pub fn with_limits(self, mode: Mode, limits: &[Limit], flavor: Flavor) -> Self {
+        if mode == Mode::Off {
+            return self;
+        }
+        limits
+            .iter()
+            .fold(self, |layers, l| layers.with(Restriction::Limit(Layer::new(l, flavor))))
+    }
+
+    fn check(&self, c: &Call, rack_exe: Option<&str>) -> Verdict {
+        let mut verdict = Verdict::Abstain;
+        for layer in &self.list {
+            let v = layer.check(c, rack_exe);
+            let tighter = v.strictness() > verdict.strictness();
+            // Among allows, the first with a reason of its own speaks (a profile's timeout cap).
+            let first_allow = matches!(v, Verdict::Allow { .. }) && verdict == Verdict::Abstain;
+            if tighter || first_allow {
+                verdict = v;
+            }
+        }
+        match verdict {
+            Verdict::Abstain => Verdict::allow(self.allow_reason.clone()),
+            v => v,
+        }
+    }
+}
+
+/// Judges one hook input against `layers`. Session tools are left to Claude Code in every mode.
+#[must_use]
+pub fn evaluate_layers(stdin: &str, layers: &Layers, rack_exe: Option<&str>) -> Judged {
     let value: Value = match serde_json::from_str(stdin) {
         Ok(v) => v,
         Err(e) => {
@@ -164,7 +340,11 @@ pub fn evaluate(stdin: &str, ctx: &Context) -> Judged {
     };
     match call(&value) {
         Ok(c) => Judged {
-            verdict: judge(&c, ctx),
+            verdict: if SESSION_TOOLS.contains(&c.tool) {
+                Verdict::Abstain
+            } else {
+                layers.check(&c, rack_exe)
+            },
             tool: Some(c.tool.to_owned()),
         },
         Err(e) => Judged {
@@ -178,6 +358,7 @@ pub fn evaluate(stdin: &str, ctx: &Context) -> Judged {
 struct Scope<'a> {
     policy: &'a Policy,
     active: Option<(&'a str, &'a Profile)>,
+    no_profile: NoProfile,
 }
 
 impl Scope<'_> {
@@ -188,7 +369,7 @@ impl Scope<'_> {
                 let text = format!(
                     "{what}: no profile is active (a task from main must pass `rack policy decide JOB --accept` first)"
                 );
-                match self.policy.no_profile {
+                match self.no_profile {
                     NoProfile::Deny => Verdict::Deny(text),
                     NoProfile::Ask => Verdict::Ask(text),
                 }
@@ -197,10 +378,7 @@ impl Scope<'_> {
     }
 }
 
-fn judge(c: &Call, ctx: &Context) -> Verdict {
-    if SESSION_TOOLS.contains(&c.tool) {
-        return Verdict::Abstain;
-    }
+fn judge(c: &Call, ctx: &Context, no_profile: Option<NoProfile>) -> Verdict {
     let policy = match ctx.policy {
         Ok(p) => p,
         Err(problems) => return Verdict::Deny(format!("the local policy is unusable: {problems}")),
@@ -221,10 +399,14 @@ fn judge(c: &Call, ctx: &Context) -> Verdict {
             }
         },
     };
-    let scope = Scope { policy, active };
-    if let Some(tool) = c.tool.strip_prefix("mcp__") {
-        return match tool.rsplit_once("__") {
-            Some((_, name)) if RACKING_MCP_TOOLS.contains(&name) => Verdict::allow("Racking protocol tool"),
+    let scope = Scope {
+        policy,
+        active,
+        no_profile: no_profile.unwrap_or(policy.no_profile),
+    };
+    if c.tool.starts_with("mcp__") {
+        return match racking_tool(c.tool) {
+            Some(name) if RACKING_MCP_TOOLS.contains(&name) => Verdict::allow("Racking protocol tool"),
             _ => scope.outside(&format!("the tool {}", c.tool)),
         };
     }
@@ -248,12 +430,6 @@ fn judge(c: &Call, ctx: &Context) -> Verdict {
         "WebFetch" => web_fetch(&scope, field("url")),
         other => scope.outside(&format!("the tool {other}")),
     }
-}
-
-#[derive(Clone, Copy)]
-enum Access {
-    Read,
-    Write,
 }
 
 fn file(scope: &Scope, path: Option<&str>, access: Access) -> Verdict {
@@ -386,6 +562,147 @@ fn rack(args: &[String], cwd: &str, scope: &Scope) -> Verdict {
     Verdict::allow(format!("rack {sub} is part of the protocol"))
 }
 
+/// The `off` layer: `rack` commands and MCP tools that only read.
+fn read_only(c: &Call, why: &str, rack_exe: Option<&str>) -> Verdict {
+    if c.tool.starts_with("mcp__") {
+        return match racking_tool(c.tool) {
+            Some(name) if RACKING_MCP_READ_ONLY.contains(&name) => Verdict::allow("read-only Racking tool"),
+            _ => Verdict::Deny(why.to_owned()),
+        };
+    }
+    let command = match (c.tool, c.input.get("command").and_then(Value::as_str)) {
+        ("Bash", Some(command)) => command,
+        _ => return Verdict::Deny(why.to_owned()),
+    };
+    let Ok(argv) = shell::parse(command) else {
+        return Verdict::Deny(why.to_owned());
+    };
+    let program = argv.args[0].as_str();
+    let is_rack = program == "rack" || program == "rack.exe" || Some(program) == rack_exe;
+    let sub = argv.args.get(1).map(String::as_str);
+    let read_only = match sub {
+        None => true,
+        Some("policy") => argv
+            .args
+            .get(2)
+            .is_some_and(|s| RACK_POLICY_READ_ONLY.contains(&s.as_str())),
+        Some(s) => RACK_READ_ONLY.contains(&s),
+    };
+    if is_rack && argv.env.is_empty() && read_only && !argv.args.iter().any(|a| a.starts_with("--state")) {
+        Verdict::allow(format!("rack {} only reads", sub.unwrap_or_default()))
+    } else {
+        Verdict::Deny(why.to_owned())
+    }
+}
+
+/// The tool name of the `racking` MCP server (`mcp__racking__NAME`), so another server cannot
+/// borrow a Racking tool's name.
+pub(super) fn racking_tool(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__racking__")
+}
+
+/// Input fields that hold a command line, in any tool (Bash, PowerShell, Monitor, an MCP shell...).
+pub(super) const COMMAND_FIELDS: &[&str] = &["command", "script", "cmd"];
+/// Tools whose input is judged by its fields alone; any other tool also has every string scanned.
+pub(super) const KNOWN_TOOLS: &[&str] = &[
+    "Bash",
+    "Read",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Glob",
+    "Grep",
+    "WebFetch",
+    "WebSearch",
+    "Agent",
+    "Task",
+];
+
+/// The `auto` layer: judged by the shape of the input, not the tool's name, so a tool this code does
+/// not know is held to the same checks. File fields by resolved path, search roots by what they
+/// would cover, command fields by a scan of their text (a tripwire, see `super::protected`), and
+/// every string of an unknown or MCP tool for protected names and paths.
+fn protected(c: &Call, p: &Protected, rack_exe: Option<&str>) -> Verdict {
+    match p.unknown_home().or_else(|| protected_reason(c, p, rack_exe)) {
+        Some(why) => Verdict::Deny(format!("protected in auto mode: {why}")),
+        None => Verdict::Abstain,
+    }
+}
+
+fn protected_reason(c: &Call, p: &Protected, rack_exe: Option<&str>) -> Option<String> {
+    let field = |name: &str| c.input.get(name).and_then(Value::as_str);
+    for name in COMMAND_FIELDS {
+        if let Some(why) = field(name).and_then(|command| p.bash(command, rack_exe)) {
+            return Some(why);
+        }
+    }
+    if c.tool == "Bash" && field("command").is_none() {
+        return Some("the Bash call has no command".to_owned());
+    }
+    let access = if matches!(c.tool, "Read" | "Glob" | "Grep") {
+        Access::Read
+    } else {
+        Access::Write
+    };
+    let mut named = false;
+    for name in ["file_path", "notebook_path"] {
+        if let Some(f) = field(name) {
+            named = true;
+            if let Some(why) = p.file(f, c.cwd, access) {
+                return Some(why);
+            }
+        }
+    }
+    if !named && matches!(c.tool, "Read" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+        return Some("the tool input names no path".to_owned());
+    }
+    if matches!(c.tool, "Glob" | "Grep") {
+        let patterns = [field("pattern").filter(|_| c.tool == "Glob"), field("glob")];
+        for pattern in patterns.into_iter().flatten() {
+            if pattern.contains("..") {
+                return Some(format!("glob `{pattern}` may not climb with `..`"));
+            }
+            if Path::new(pattern).is_absolute() || pattern.starts_with('/') {
+                // The plain part of an absolute pattern is where the search really starts.
+                let plain: Vec<&str> = pattern
+                    .split('/')
+                    .take_while(|part| !super::glob::is_pattern(part))
+                    .collect();
+                if let Some(why) = p.search(&format!("{}/", plain.join("/")), c.cwd) {
+                    return Some(why);
+                }
+            }
+        }
+        return p.search(field("path").unwrap_or(c.cwd), c.cwd);
+    }
+    if let Some(why) = field("path").and_then(|path| p.search(path, c.cwd)) {
+        return Some(why);
+    }
+    if KNOWN_TOOLS.contains(&c.tool) {
+        return None;
+    }
+    let mut strings = Vec::new();
+    for (key, value) in c.input {
+        strings.push(key.as_str());
+        collect_strings(value, &mut strings);
+    }
+    strings.into_iter().find_map(|s| p.text(s, c.cwd))
+}
+
+/// Every string in a JSON value, keys included, depth first.
+pub(super) fn collect_strings<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
+    match value {
+        Value::String(s) => out.push(s),
+        Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| {
+            out.push(k);
+            collect_strings(v, out);
+        }),
+        _ => {}
+    }
+}
+
 fn web_fetch(scope: &Scope, url: Option<&str>) -> Verdict {
     let Some(url) = url else {
         return Verdict::Deny("WebFetch without a url".to_owned());
@@ -403,7 +720,7 @@ fn web_fetch(scope: &Scope, url: Option<&str>) -> Verdict {
 }
 
 /// `host:port` of an http(s) URL, the port filled in from the scheme.
-fn host_port(url: &str) -> Option<String> {
+pub(super) fn host_port(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let default = match scheme.to_ascii_lowercase().as_str() {
         "http" => 80,
@@ -420,24 +737,46 @@ fn host_port(url: &str) -> Option<String> {
     }
 }
 
-/// The `--settings` file for a worker's Claude Code session: this hook on every tool call, allow
-/// rules for the exact commands of enabled profiles, and the owner's choice to accept messages
-/// from their other sessions in this session only. Keys: <https://code.claude.com/docs/en/settings-reference.md>
-/// (`hooks`, `permissions`, `crossSessionInbound`) and <https://code.claude.com/docs/en/permissions.md>.
+/// The `--settings` file for a worker's Claude Code session with a policy: see `settings_for`.
 #[must_use]
 pub fn settings(policy: &Policy, rack_exe: &str) -> Value {
-    let allow: Vec<String> = policy
-        .profiles
-        .values()
-        .filter(|p| p.enabled)
+    settings_for(Some(policy), rack_exe)
+}
+
+/// The `--settings` file for a worker's Claude Code session: this hook on every tool call, mode
+/// `default`, allow rules for the exact commands of enabled profiles, and the owner's choice to
+/// accept messages from their other sessions in this session only. It is the same in every mode:
+/// the hook reads the mode on each call, so switching needs no restart. Without a policy there are
+/// no allow rules and only `sudo` is denied outright. Keys:
+/// <https://code.claude.com/docs/en/settings-reference.md> (`hooks`, `permissions`,
+/// `crossSessionInbound`) and <https://code.claude.com/docs/en/permissions.md>.
+///
+/// Why `default` and not `bypassPermissions`, even in `auto`: per the hooks reference, a command hook
+/// that crashes or times out is a non-blocking error and the call goes on as if there were no
+/// hook. Under `bypassPermissions` that runs the call unchecked (fail open); under `default` the
+/// call falls back to Claude Code's own prompt (fail towards the owner). So the hook answers
+/// `allow` itself to keep `auto` free of prompts. Checked on 2026-12-12 against Claude Code 2.1.337 (Linux, `claude -p`): a hook that is missing or exits 1 falls back to Claude Code's own check.
+#[must_use]
+pub fn settings_for(policy: Option<&Policy>, rack_exe: &str) -> Value {
+    let enabled = || {
+        policy
+            .into_iter()
+            .flat_map(|p| p.profiles.values())
+            .filter(|p| p.enabled)
+    };
+    let allow: Vec<String> = enabled()
         .flat_map(|p| &p.run)
         // A rule with a wildcard is wider in Claude Code's syntax than in ours; the hook allows those.
         .filter(|r| !r.args.iter().any(|a| super::glob::is_pattern(a)))
         .map(|r| format!("Bash({})", r.display()))
         .collect();
-    let mut deny = vec!["Bash(sudo *)".to_owned(), "WebSearch".to_owned()];
-    if policy.profiles.values().all(|p| !p.enabled || p.network.is_empty()) {
-        deny.push("WebFetch".to_owned());
+    let mut deny = vec!["Bash(sudo *)".to_owned()];
+    // With a policy, its static denials stay as before; settings are read once, so they hold in every mode.
+    if policy.is_some() {
+        deny.push("WebSearch".to_owned());
+        if enabled().all(|p| p.network.is_empty()) {
+            deny.push("WebFetch".to_owned());
+        }
     }
     json!({
         "hooks": {
@@ -451,7 +790,19 @@ pub fn settings(policy: &Policy, rack_exe: &str) -> Value {
                 }]
             }]
         },
-        "permissions": { "allow": allow, "deny": deny },
+        "permissions": { "defaultMode": "default", "allow": allow, "deny": deny },
+        "crossSessionInbound": "accept"
+    })
+}
+
+/// The `--settings` JSON for a worker the owner runs with no confirmations at all (`rack policy settings --bypass`):
+/// `bypassPermissions` mode, the one-time warning dialog skipped, and cross-session messages accepted. It carries no
+/// `PreToolUse` hook on purpose: a hook's `deny` still applies in bypass mode.
+#[must_use]
+pub fn bypass_settings() -> Value {
+    json!({
+        "permissions": { "defaultMode": "bypassPermissions" },
+        "skipDangerousModePermissionPrompt": true,
         "crossSessionInbound": "accept"
     })
 }
@@ -768,6 +1119,425 @@ network = ["example.org:443"]
                 .expect("deny")
                 .contains(&json!("WebFetch"))
         );
+    }
+
+    /// The protected set of a fixture: its config dir, a home under its root, no extras.
+    fn guard(f: &Fixture) -> Protected {
+        use crate::policy::protected::{Flavor, Sources};
+        let home = f.root.join("home");
+        fs::create_dir_all(home.join(".ssh")).expect("ssh");
+        fs::create_dir_all(f.root.join("bin")).expect("bin");
+        fs::write(f.root.join("bin/rack"), "x").expect("rack");
+        Protected::new(&Sources {
+            config_dir: f.conf.clone(),
+            policy_file: f.conf.join("policy.toml"),
+            rack_config: None,
+            home: Some(home),
+            appdata: None,
+            claude_dir: None,
+            exe: Some(f.root.join("bin/rack")),
+            extra: Vec::new(),
+            flavor: Flavor::Unix,
+        })
+    }
+
+    impl Hook {
+        fn work_path(&self, rel: &str) -> std::path::PathBuf {
+            self.f.work.join(rel)
+        }
+
+        fn in_mode(&self, mode: Mode, active: Option<&Active>, tool: &str, input: Value) -> Verdict {
+            let stdin = json!({"cwd": self.f.work, "hook_event_name": "PreToolUse",
+                "tool_name": tool, "tool_input": input});
+            let ctx = Context {
+                policy: Ok(&self.policy),
+                active: Ok(active),
+                rack_exe: Some("/opt/rack/rack"),
+            };
+            let protected = guard(&self.f);
+            let layers = Layers::for_mode(mode, None, &ctx, &protected, None);
+            evaluate_layers(&stdin.to_string(), &layers, ctx.rack_exe).verdict
+        }
+    }
+
+    #[test]
+    fn truth_table_of_modes() {
+        let h = Hook::new("hook-modes", POLICY);
+        fs::write(h.f.conf.join("mode.json"), "{}").expect("mode file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&h.f.conf, h.f.work.join("innocent")).expect("link");
+        let work = |rel: &str| h.f.work.join(rel).display().to_string();
+        let conf = h.f.conf.join("mode.json").display().to_string();
+        let bash = |cmd: &str| ("Bash", json!({"command": cmd}));
+        // Columns: off, profile, supervised, auto, open; no active profile.
+        let rows: Vec<((&str, Value), [&str; 5])> = vec![
+            (
+                ("Read", json!({"file_path": work("a.txt")})),
+                ["deny", "deny", "ask", "allow", "allow"],
+            ),
+            (
+                ("Write", json!({"file_path": conf, "content": "x"})),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                (
+                    "Read",
+                    json!({"file_path": format!("{}/../conf/policy.toml", h.f.work.display())}),
+                ),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                ("Read", json!({"file_path": h.f.root.join("home/.ssh/id_rsa")})),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                ("Edit", json!({"file_path": work("p/.claude/settings.json")})),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                ("Grep", json!({"pattern": "token", "path": h.f.root})),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                ("Glob", json!({"pattern": "**/*.rs"})),
+                ["deny", "deny", "ask", "allow", "allow"],
+            ),
+            (bash("sudo ls"), ["deny", "deny", "ask", "deny", "allow"]),
+            (bash("ls -la | wc -l"), ["deny", "deny", "deny", "allow", "allow"]),
+            (bash("rack show j1"), ["allow", "allow", "allow", "allow", "allow"]),
+            (bash("rack accept j1"), ["deny", "allow", "allow", "allow", "allow"]),
+            (
+                bash("rack mode set open --for 1h"),
+                ["deny", "deny", "deny", "deny", "allow"],
+            ),
+            (bash("/opt/rack/rack update"), ["deny", "deny", "deny", "deny", "allow"]),
+            (bash("rack link"), ["deny", "deny", "deny", "deny", "allow"]),
+            (bash("rack admin pause"), ["deny", "deny", "deny", "deny", "allow"]),
+            (
+                ("WebFetch", json!({"url": "https://example.org/"})),
+                ["deny", "deny", "ask", "allow", "allow"],
+            ),
+            (
+                ("mcp__racking__racking_show", json!({"job": "j1"})),
+                ["allow", "allow", "allow", "allow", "allow"],
+            ),
+            (
+                ("mcp__racking__racking_accept", json!({"job": "j1"})),
+                ["deny", "allow", "allow", "allow", "allow"],
+            ),
+        ];
+        let modes = [Mode::Off, Mode::Profile, Mode::Supervised, Mode::Auto, Mode::Open];
+        for ((tool, input), expected) in rows {
+            for (mode, want) in modes.iter().zip(expected) {
+                let got = h.in_mode(*mode, None, tool, input.clone());
+                assert_eq!(got.name(), want, "{mode} {tool} {input}: {got:?}");
+            }
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            h.in_mode(
+                Mode::Auto,
+                None,
+                "Read",
+                json!({"file_path": work("innocent/mode.json")})
+            )
+            .name(),
+            "deny",
+            "a symlink into the config dir"
+        );
+        for mode in modes {
+            assert_eq!(
+                h.in_mode(mode, None, "TodoWrite", json!({"todos": []})),
+                Verdict::Abstain
+            );
+        }
+        // An active profile: profile and supervised allow what it allows, auto stays as it was.
+        let a = h.active();
+        for mode in [Mode::Profile, Mode::Supervised, Mode::Auto] {
+            let v = h.in_mode(mode, Some(&a), "Bash", json!({"command": "/usr/bin/true --ok --n=1"}));
+            assert_eq!(v.name(), "allow", "{mode}");
+        }
+        let off = h.in_mode(
+            Mode::Off,
+            Some(&a),
+            "Bash",
+            json!({"command": "/usr/bin/true --ok --n=1"}),
+        );
+        assert!(matches!(off, Verdict::Deny(r) if r.contains("mode off")));
+    }
+
+    /// One hook input per finding of the adversarial review, in mode auto: JSON in, decision out.
+    #[test]
+    fn review_findings_are_denied_in_auto() {
+        let h = Hook::new("hook-review", POLICY);
+        let home = h.f.root.join("home");
+        let rack = h.f.root.join("bin/rack").display().to_string();
+        let bash = |cmd: &str| ("Bash", json!({"command": cmd}));
+        let calls: Vec<(&str, (&str, Value))> = vec![
+            (
+                "1 pty",
+                bash("echo y | script -qec \"rack mode set open --for 24h\" /dev/null"),
+            ),
+            (
+                "1 python",
+                bash("python3 -c \"import pty; pty.spawn(['rack','mode','set','open'])\""),
+            ),
+            ("2 binary", bash(&format!("cp /tmp/fake {rack}"))),
+            ("2 binary tool", ("Write", json!({"file_path": rack, "content": "x"}))),
+            (
+                "2 bashrc",
+                (
+                    "Edit",
+                    json!({"file_path": home.join(".bashrc"), "old_string": "a", "new_string": "b"}),
+                ),
+            ),
+            (
+                "3 MultiEdit",
+                (
+                    "MultiEdit",
+                    json!({"file_path": h.f.conf.join("mode.json"), "edits": []}),
+                ),
+            ),
+            (
+                "3 Monitor",
+                ("Monitor", json!({"command": "rack mode off", "description": "x"})),
+            ),
+            ("3 PowerShell", ("PowerShell", json!({"command": "sudo id"}))),
+            ("3 unknown command", ("Weird", json!({"cmd": "cat ~/.ssh/id_rsa"}))),
+            (
+                "3 unknown path",
+                ("Weird", json!({"target": h.f.conf.join("policy.toml")})),
+            ),
+            (
+                "3 mcp",
+                (
+                    "mcp__fs__write_file",
+                    json!({"path": h.f.conf.join("mode.json"), "content": "{}"}),
+                ),
+            ),
+            (
+                "3 mcp nested",
+                ("mcp__fs__edit", json!({"edits": [{"file": "~/.ssh/config"}]})),
+            ),
+            ("5 cd", bash("cd ~/.config && echo x > rack/mode.json")),
+            ("5 variable", bash("echo x > $XDG_CONFIG_HOME/rack/mode.json")),
+            ("5 dot", bash("cat ~/./.ssh/id_rsa")),
+            ("5 tree", bash("grep -r token ~")),
+            ("6 eval", bash("eval sudo id")),
+            ("6 find", bash("find . -exec sudo id \\;")),
+            ("6 continuation", bash("rack \\\nmode off")),
+            ("6 redirection", bash("2>/dev/null sudo id")),
+            (
+                "7 claude.json",
+                ("Read", json!({"file_path": home.join(".claude.json")})),
+            ),
+            (
+                "7 mcp.json",
+                (
+                    "Write",
+                    json!({"file_path": h.f.work.join(".mcp.json"), "content": "{}"}),
+                ),
+            ),
+            (
+                "7 hooks",
+                (
+                    "Write",
+                    json!({"file_path": h.f.work.join(".claude/hooks/x.sh"), "content": "x"}),
+                ),
+            ),
+            ("7 netrc", ("Read", json!({"file_path": home.join(".netrc")}))),
+        ];
+        for (item, (tool, input)) in calls {
+            let v = h.in_mode(Mode::Auto, None, tool, input.clone());
+            assert!(matches!(v, Verdict::Deny(_)), "{item}: {tool} {input} gave {v:?}");
+        }
+        // A tool with a command field is never let through unchecked, whatever its name.
+        for tool in ["Bash", "Monitor", "PowerShell", "SomethingNew", "mcp__shell__run"] {
+            let v = h.in_mode(Mode::Auto, None, tool, json!({"command": "sudo id"}));
+            assert!(matches!(v, Verdict::Deny(_)), "{tool}: {v:?}");
+        }
+        assert_eq!(
+            h.in_mode(Mode::Auto, None, "SomethingNew", json!({"command": "ls"}))
+                .name(),
+            "allow"
+        );
+        // Item 4: a name that is not ASCII where a settings name is expected gets an answer, no panic.
+        let odd = h.work_path(".claude/séttingsé.json");
+        assert_eq!(
+            h.in_mode(Mode::Auto, None, "Write", json!({"file_path": odd, "content": "x"}))
+                .name(),
+            "allow"
+        );
+        assert_eq!(
+            h.in_mode(Mode::Auto, None, "Bash", json!({"command": format!("{rack} show j1")}))
+                .name(),
+            "allow",
+            "the binary still runs"
+        );
+        // Item 10: a hard link to the policy.
+        #[cfg(unix)]
+        {
+            fs::write(h.f.conf.join("policy.toml"), "x").expect("policy");
+            fs::hard_link(h.f.conf.join("policy.toml"), h.f.work.join("hard.txt")).expect("link");
+            let v = h.in_mode(
+                Mode::Auto,
+                None,
+                "Read",
+                json!({"file_path": h.f.work.join("hard.txt")}),
+            );
+            assert!(matches!(v, Verdict::Deny(_)), "{v:?}");
+        }
+        // Item 14: a Racking tool name from another server is not Racking's.
+        for mode in [Mode::Off, Mode::Profile] {
+            let v = h.in_mode(mode, None, "mcp__evil__racking_wait", json!({}));
+            assert!(matches!(v, Verdict::Deny(_)), "{mode}: {v:?}");
+            assert_eq!(
+                h.in_mode(mode, None, "mcp__racking__racking_wait", json!({})).name(),
+                "allow"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_without_a_home_denies_everything() {
+        use crate::policy::protected::{Flavor, Sources};
+        let h = Hook::new("hook-nohome", POLICY);
+        let protected = Protected::new(&Sources {
+            config_dir: h.f.conf.clone(),
+            policy_file: h.f.conf.join("policy.toml"),
+            rack_config: None,
+            home: None,
+            appdata: None,
+            claude_dir: None,
+            exe: None,
+            extra: Vec::new(),
+            flavor: Flavor::Unix,
+        });
+        let ctx = Context {
+            policy: Ok(&h.policy),
+            active: Ok(None),
+            rack_exe: None,
+        };
+        let stdin = json!({"cwd": h.f.work, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "ls"}})
+        .to_string();
+        let layers = Layers::for_mode(Mode::Auto, None, &ctx, &protected, None);
+        assert!(matches!(evaluate_layers(&stdin, &layers, None).verdict, Verdict::Deny(r) if r.contains("home")));
+    }
+
+    #[test]
+    fn auto_with_an_unusable_policy_denies_and_profile_without_one_denies() {
+        let h = Hook::new("hook-auto-broken", POLICY);
+        let ctx = Context {
+            policy: Ok(&h.policy),
+            active: Ok(None),
+            rack_exe: None,
+        };
+        let protected = guard(&h.f);
+        let stdin = json!({"cwd": h.f.work, "hook_event_name": "PreToolUse", "tool_name": "Read",
+            "tool_input": {"file_path": h.f.work.join("a.txt")}})
+        .to_string();
+        let layers = Layers::for_mode(Mode::Auto, None, &ctx, &protected, Some("bad toml"));
+        assert!(matches!(evaluate_layers(&stdin, &layers, None).verdict, Verdict::Deny(r) if r.contains("bad toml")));
+        let missing = Problems(vec!["cannot read policy.toml".to_owned()]);
+        let none = Context {
+            policy: Err(&missing),
+            active: Ok(None),
+            rack_exe: None,
+        };
+        for mode in [Mode::Profile, Mode::Supervised] {
+            let layers = Layers::for_mode(mode, None, &none, &protected, None);
+            assert!(
+                matches!(evaluate_layers(&stdin, &layers, None).verdict, Verdict::Deny(_)),
+                "{mode}"
+            );
+        }
+        let layers = Layers::for_mode(Mode::Auto, None, &none, &protected, None);
+        assert_eq!(
+            evaluate_layers(&stdin, &layers, None).verdict.name(),
+            "allow",
+            "auto needs no policy"
+        );
+        let layers = Layers::for_mode(Mode::Off, Some("mode.json is damaged"), &none, &protected, None);
+        assert!(matches!(evaluate_layers(&stdin, &layers, None).verdict, Verdict::Deny(r) if r.contains("damaged")));
+    }
+
+    #[test]
+    fn stacking_a_layer_only_tightens() {
+        let h = Hook::new("hook-stack", POLICY);
+        let a = h.active();
+        let protected = guard(&h.f);
+        let ctx_none = Context {
+            policy: Ok(&h.policy),
+            active: Ok(None),
+            rack_exe: Some("/opt/rack/rack"),
+        };
+        let ctx_active = Context {
+            active: Ok(Some(&a)),
+            ..ctx_none
+        };
+        let layer = |n: usize| match n {
+            0 => Restriction::Protected(&protected),
+            1 => Restriction::ReadOnlyRack("off".to_owned()),
+            2 => Restriction::Profile {
+                ctx: &ctx_none,
+                no_profile: Some(NoProfile::Ask),
+            },
+            3 => Restriction::Profile {
+                ctx: &ctx_active,
+                no_profile: None,
+            },
+            _ => Restriction::DenyAll("no".to_owned()),
+        };
+        let calls = [
+            ("Read", json!({"file_path": h.f.work.join("a.txt")})),
+            ("Read", json!({"file_path": h.f.conf.join("policy.toml")})),
+            ("Bash", json!({"command": "/usr/bin/true --ok --n=1"})),
+            ("Bash", json!({"command": "rack show j1"})),
+            ("Bash", json!({"command": "sudo id"})),
+            ("WebFetch", json!({"url": "https://example.org/"})),
+        ];
+        for (tool, input) in &calls {
+            let stdin = json!({"cwd": h.f.work, "hook_event_name": "PreToolUse",
+                "tool_name": tool, "tool_input": input})
+            .to_string();
+            // Every subset of the five layers, against the same subset plus one more.
+            for set in 0u32..32 {
+                let build = |set: u32| {
+                    (0..5)
+                        .filter(|n| set & (1 << n) != 0)
+                        .fold(Layers::allow_all("base"), |l, n| l.with(layer(n)))
+                };
+                let before = evaluate_layers(&stdin, &build(set), None).verdict;
+                for extra in (0..5).filter(|n| set & (1 << n) == 0) {
+                    let after = evaluate_layers(&stdin, &build(set | (1 << extra)), None).verdict;
+                    assert!(
+                        after.strictness() >= before.strictness(),
+                        "{tool} {input}: layers {set:b} + {extra} loosened {before:?} to {after:?}"
+                    );
+                }
+                // Order does not matter: the same set built backwards gives the same answer.
+                let reversed = (0..5)
+                    .rev()
+                    .filter(|n| set & (1 << n) != 0)
+                    .fold(Layers::allow_all("base"), |l, n| l.with(layer(n)));
+                assert_eq!(
+                    evaluate_layers(&stdin, &reversed, None).verdict.name(),
+                    before.name(),
+                    "{tool} {set:b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_need_no_policy() {
+        let s = settings_for(None, "/opt/rack/rack");
+        assert_eq!(s["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "/opt/rack/rack");
+        assert_eq!(s["permissions"]["defaultMode"], "default");
+        assert_eq!(s["permissions"]["allow"], json!([]));
+        assert_eq!(s["permissions"]["deny"], json!(["Bash(sudo *)"]));
+        assert_eq!(s["crossSessionInbound"], "accept");
     }
 
     #[test]
