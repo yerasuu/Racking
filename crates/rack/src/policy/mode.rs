@@ -485,6 +485,46 @@ mod tests {
     }
 
     #[test]
+    fn expiry_and_skew_boundaries() {
+        let f = Fixture::new("mode-edges");
+        let path = mode_path(&f.conf);
+        let day = OPEN_MAX_SECS;
+        fs::write(
+            &path,
+            format!(r#"{{"mode":"open","set_at":1000,"expires_at":{}}}"#, 1000 + day),
+        )
+        .expect("day");
+        assert_eq!(
+            read(&path, 1000 + day - 1).mode,
+            Mode::Open,
+            "the last second is still open"
+        );
+        assert_eq!(read(&path, 1000 + day).mode, Mode::Auto, "expires_at itself is past");
+        fs::write(
+            &path,
+            format!(r#"{{"mode":"open","set_at":1000,"expires_at":{}}}"#, 1001 + day),
+        )
+        .expect("day+1");
+        assert_eq!(read(&path, 1000).mode, Mode::Off, "a second over a day is invalid");
+        fs::write(&path, r#"{"mode":"auto","set_at":1000,"expires_at":1000}"#).expect("empty span");
+        assert_eq!(read(&path, 1000).mode, Mode::Off);
+        fs::write(&path, format!(r#"{{"mode":"auto","set_at":{}}}"#, 1000 + SKEW_SECS)).expect("skew");
+        assert_eq!(read(&path, 1000).mode, Mode::Auto, "clock skew within the margin");
+        fs::write(&path, format!(r#"{{"mode":"auto","set_at":{}}}"#, 1001 + SKEW_SECS)).expect("future");
+        assert_eq!(read(&path, 1000).mode, Mode::Off);
+        fs::write(
+            &path,
+            format!(r#"{{"mode":"off","set_at":1,"expires_at":{}}}"#, u64::MAX),
+        )
+        .expect("max");
+        assert_eq!(
+            read(&path, u64::MAX - 1).mode,
+            Mode::Off,
+            "no overflow at the end of time"
+        );
+    }
+
+    #[test]
     fn open_needs_a_ttl_of_at_most_a_day() {
         assert!(plan(Mode::Open, None, 0, Mode::Auto).is_err());
         assert!(plan(Mode::Open, Some(OPEN_MAX_SECS + 1), 0, Mode::Auto).is_err());

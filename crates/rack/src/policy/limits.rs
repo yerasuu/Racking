@@ -393,8 +393,12 @@ enum Rule {
         case: Case,
         windows: bool,
     },
-    /// `None`: no network at all.
-    Net(Option<Vec<String>>),
+    /// `allowed` `None`: no network at all. `windows`: a backslash in a command is a separator,
+    /// so `C:\Git\cmd\git.exe fetch` names `git` (on Unix it is an escape and dropped).
+    Net {
+        allowed: Option<Vec<String>>,
+        windows: bool,
+    },
     ToolsDeny(Vec<String>),
 }
 
@@ -438,8 +442,11 @@ impl Layer {
                     windows: p.windows,
                 }
             }
-            Kind::Net if limit.values == ["none"] => Rule::Net(None),
-            Kind::Net => Rule::Net(Some(limit.values.iter().map(|v| v.to_ascii_lowercase()).collect())),
+            Kind::Net => Rule::Net {
+                allowed: (limit.values != ["none"])
+                    .then(|| limit.values.iter().map(|v| v.to_ascii_lowercase()).collect()),
+                windows: matches!(flavor, Flavor::Windows),
+            },
             Kind::ToolsDeny => Rule::ToolsDeny(limit.values.clone()),
         };
         Self {
@@ -582,14 +589,14 @@ impl Layer {
                     .find(|n| names.contains(n))
                     .map(|n| format!("the command runs {n}"))
             }),
-            Rule::Net(allowed) => {
+            Rule::Net { allowed, windows } => {
                 if c.tool == "WebSearch" {
                     return Some("WebSearch reaches hosts no limit can name".to_owned());
                 }
                 if c.tool == "WebFetch" {
                     return reach(allowed.as_deref(), field("url").unwrap_or_default());
                 }
-                if let Some(why) = commands.iter().find_map(|cmd| net_command(cmd)) {
+                if let Some(why) = commands.iter().find_map(|cmd| net_command(cmd, *windows)) {
                     return Some(why);
                 }
                 strings()
@@ -737,17 +744,19 @@ fn run_allowed(programs: &Programs, command: &str, cwd: &str, rack_exe: Option<&
 
 /// The `net` tripwire for a command line: programs that connect on their own, and `git`'s remote
 /// subcommands.
-fn net_command(command: &str) -> Option<String> {
-    let text = protected::normalize_text(command, Case::Insensitive, false);
+fn net_command(command: &str, windows: bool) -> Option<String> {
+    let text = protected::normalize_text(command, Case::Insensitive, windows);
     let words = protected::words(&text);
     if let Some(w) = words
         .iter()
-        .map(|w| program_key(w, Case::Insensitive, false))
+        .map(|w| program_key(w, Case::Insensitive, windows))
         .find(|n| NET_PROGRAMS.contains(&n.as_str()))
     {
         return Some(format!("the command runs {w}, which reaches the network"));
     }
-    let git = words.iter().any(|w| program_key(w, Case::Insensitive, false) == "git");
+    let git = words
+        .iter()
+        .any(|w| program_key(w, Case::Insensitive, windows) == "git");
     words
         .iter()
         .find(|w| git && GIT_NET.contains(w))
