@@ -10,6 +10,11 @@
 //! are counted per job in a sidecar, `<spool>/<id>.attempts.json` (the job file is never
 //! rewritten), with a backoff of 5 s, 30 s, 2 min, 10 min, then every 10 min, and stop after
 //! `MAX_FAILURES` failures, so a poison job or an unreachable session cannot loop forever.
+//!
+//! With `daemon_child` (phase 3, `child`) the jobs go to the daemon's own `claude` child instead,
+//! always or only when no session can take them. A turn written there records `handoff` via
+//! `launch`, and the job is checked again after `ack_secs`: unless the server then says the agent
+//! read it or it is closed, the attempt counts as failed (`unattended`) and it goes again.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,9 +23,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use rack::client::{Client, Job, RackError};
+use rack::config::ChildUse;
 use rack::policy::journal::{self, Entry};
 use rack::policy::mode_store::ModeStore;
 
+use super::child::{ChildSlot, Deliver};
 use super::{Spool, closed};
 use crate::listen::{Inbox, Sent};
 use crate::mode_cmd::{Asker, apply_job};
@@ -40,6 +47,8 @@ const NAMED: usize = 10;
 const GAP_SECS: u64 = 5;
 /// Pause after the server failed a peek, before the next pass tries again.
 const PAUSE_SECS: u64 = 30;
+/// While the child runs a turn, how soon the pass looks at it again.
+const TURN_POLL_SECS: u64 = 5;
 
 /// Where a job stands in the hand-off.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +62,8 @@ pub enum Track {
     GaveUp,
     /// Never handed off: its limits from main were refused, so it must not reach the agent untightened.
     Stopped,
+    /// Named in a turn of the daemon's `claude` child; checked again at `next_at`.
+    Launched,
     /// Nothing to do: closed or gone on the server, or the agent already read it.
     Skipped,
 }
@@ -95,14 +106,18 @@ pub fn backoff(failures: u32) -> u64 {
 }
 
 impl Attempts {
-    /// One more failure with `code`; the 20th also records `gave_up` and stops.
-    pub fn fail(&mut self, code: &'static str, now: u64) -> Vec<Receipt> {
+    /// One more failure with `code` by `via` (`session` or `launch`); the 20th also records
+    /// `gave_up` and stops. A job a child left unattended is pending again.
+    pub fn fail(&mut self, via: &'static str, code: &'static str, now: u64) -> Vec<Receipt> {
         self.failures += 1;
         self.attempt += 1;
         self.error = Some(code.to_owned());
+        if self.track == Track::Launched {
+            self.track = Track::Pending;
+        }
         let mut receipts = vec![Receipt {
             attempt: self.attempt,
-            via: "session",
+            via,
             ok: false,
             error: Some(code),
         }];
@@ -112,7 +127,7 @@ impl Attempts {
             self.error = Some("gave_up".to_owned());
             receipts.push(Receipt {
                 attempt: self.attempt,
-                via: "session",
+                via,
                 ok: false,
                 error: Some("gave_up"),
             });
@@ -129,6 +144,20 @@ impl Attempts {
         Receipt {
             attempt: self.attempt,
             via: "session",
+            ok: true,
+            error: None,
+        }
+    }
+
+    /// Named in a child's turn; looked at again at `check_at`.
+    pub fn launched(&mut self, check_at: u64) -> Receipt {
+        self.attempt += 1;
+        self.track = Track::Launched;
+        self.held = None;
+        self.next_at = check_at;
+        Receipt {
+            attempt: self.attempt,
+            via: "launch",
             ok: true,
             error: None,
         }
@@ -229,35 +258,68 @@ pub struct Handoff {
     gap_until: u64,
     /// The policy and state directory of the daemon's `Layout`; `None` without a config directory.
     files: Option<Files>,
+    /// When jobs go to the daemon's own `claude` child (`daemon_child`).
+    child_use: ChildUse,
+    /// The child, when `child_use` is not `Never`.
+    child: Option<ChildSlot>,
+    /// `ack_secs` of `[daemon.child]`.
+    ack_secs: u64,
 }
 
 /// A job ready for the message, with its sidecar.
 struct Ready {
     id: String,
     line: String,
+    /// What a child's turn says about it: id and sender only.
+    child_line: String,
     attempts: Attempts,
 }
 
+/// Where a batch went.
+enum Outcome {
+    Session(Result<u32, &'static str>),
+    Child(Deliver),
+}
+
 impl Handoff {
-    pub fn new(files: Option<Files>) -> Self {
-        Self { gap_until: 0, files }
+    pub fn new(files: Option<Files>, child_use: ChildUse, child: Option<ChildSlot>, ack_secs: u64) -> Self {
+        Self {
+            gap_until: 0,
+            files,
+            child_use,
+            child,
+            ack_secs,
+        }
     }
 
-    /// The worker's folder: the policy's `workdir` when a valid policy exists.
-    fn workdir(&self) -> Option<PathBuf> {
-        let policy = self.files.as_ref()?.load_optional().ok()??;
-        Some(PathBuf::from(policy.workdir.as_str()))
+    /// The worker's policy, when a valid one exists.
+    fn policy(&self) -> Option<rack::policy::Policy> {
+        self.files.as_ref()?.load_optional().ok()?
     }
 
-    /// Hands every due job to a session, or records why not. Returns when the next job falls due.
+    /// Hands every due job to a session or the child, or records why not. Returns when the next
+    /// job falls due.
     pub fn pass(&mut self, ctx: &Ctx, spool: &Spool, now: u64) -> Option<u64> {
         let mut next: Option<u64> = None;
         let mut soon = |t: u64| next = Some(next.map_or(t, |n| n.min(t)));
         let hold = ctx.hold();
+        if let Some(child) = self.child.as_mut() {
+            if hold == Some("mode_off") {
+                child.stop("mode off");
+            }
+            for limited in child.poll(now) {
+                rate_limited(ctx, spool, &limited.jobs, limited.until);
+                soon(limited.until);
+            }
+            if child.busy() {
+                soon(now + TURN_POLL_SECS);
+            }
+        }
         let mut due = Vec::new();
         for id in spool.job_ids() {
             let attempts = load(&spool.attempts_path(&id));
-            if attempts.track != Track::Pending || (hold.is_some() && attempts.held.as_deref() == hold) {
+            let open = matches!(attempts.track, Track::Pending | Track::Launched);
+            if !open || (hold.is_some() && attempts.held.as_deref() == hold) {
                 continue;
             }
             let at = if hold.is_some() {
@@ -309,10 +371,35 @@ impl Handoff {
             }
             let read = parsed.delivery.as_ref().is_some_and(|d| d.read_at.is_some());
             if closed(&job) || read {
+                let taken = attempts.track == Track::Launched;
                 attempts.track = Track::Skipped;
                 save(&path, &attempts);
-                let why = if read { "the agent already read it" } else { "closed" };
-                eprintln!("rack: daemon: {id} not handed off: {why}");
+                match (taken, read) {
+                    (true, _) => eprintln!("rack: daemon: {id} taken up after the child's turn"),
+                    (false, true) => eprintln!("rack: daemon: {id} not handed off: the agent already read it"),
+                    (false, false) => eprintln!("rack: daemon: {id} not handed off: closed"),
+                }
+                continue;
+            }
+            if attempts.track == Track::Launched {
+                // The server, not the turn's `result`, says whether the agent took it: it did not.
+                let receipts = attempts.fail("launch", "unattended", now);
+                save(&path, &attempts);
+                for receipt in &receipts {
+                    ctx.post(&id, receipt);
+                }
+                if attempts.track == Track::GaveUp {
+                    eprintln!(
+                        "rack: daemon: {id} still unread after the child's turn; gave up after {MAX_FAILURES} attempts"
+                    );
+                } else {
+                    eprintln!(
+                        "rack: daemon: {id} still unread after the child's turn (attempt {}, next try in {} s)",
+                        attempts.failures,
+                        attempts.next_at.saturating_sub(now)
+                    );
+                    soon(attempts.next_at);
+                }
                 continue;
             }
             if !self.limits(ctx, &parsed, &mut attempts, &path) {
@@ -328,55 +415,117 @@ impl Handoff {
                 continue;
             }
             let line = frame_line(&id, &parsed);
-            ready.push(Ready { id, line, attempts });
+            let child_line = child_line(&id, &parsed);
+            ready.push(Ready {
+                id,
+                line,
+                child_line,
+                attempts,
+            });
         }
         if ready.is_empty() {
             return next;
         }
-        let (sessions, pruned) = session::live(ctx.config_dir, session::own_uid(), now);
-        for (name, why) in pruned {
-            eprintln!("rack: daemon: dropped session entry {name}: {why}");
-        }
-        let chosen = session::choose(&sessions, self.workdir().as_deref());
-        let lines: Vec<String> = ready.iter().map(|r| r.line.clone()).collect();
-        let outcome = match chosen {
-            None => Err("no_session"),
-            Some(s) => match Inbox::new(s.socket.clone(), s.token.clone()).send(&lines) {
-                Ok(Sent::Delivered) => Ok(s.pid),
-                Ok(Sent::SessionGone) => Err("refused"),
-                Err(_) => Err("write_error"),
-            },
+        let policy = self.policy();
+        let to_child = |session_found: bool| match self.child_use {
+            ChildUse::Never => false,
+            ChildUse::Fallback => !session_found,
+            ChildUse::Always => true,
         };
+        // A main agent's machine never launches: its sessions are the owner's own.
+        let child_allowed = self.child.is_some() && ctx.role != Some("main");
+        let outcome = if child_allowed && to_child(true) {
+            None
+        } else {
+            let (sessions, pruned) = session::live(ctx.config_dir, session::own_uid(), now);
+            for (name, why) in pruned {
+                eprintln!("rack: daemon: dropped session entry {name}: {why}");
+            }
+            let workdir = policy.as_ref().map(|p| PathBuf::from(p.workdir.as_str()));
+            let chosen = session::choose(&sessions, workdir.as_deref());
+            if child_allowed && to_child(chosen.is_some()) {
+                None
+            } else {
+                let lines: Vec<String> = ready.iter().map(|r| r.line.clone()).collect();
+                Some(Outcome::Session(match chosen {
+                    None => Err("no_session"),
+                    Some(s) => match Inbox::new(s.socket.clone(), s.token.clone()).send(&lines) {
+                        Ok(Sent::Delivered) => Ok(s.pid),
+                        Ok(Sent::SessionGone) => Err("refused"),
+                        Err(_) => Err("write_error"),
+                    },
+                }))
+            }
+        };
+        let outcome = match (outcome, self.child.as_mut()) {
+            (Some(o), _) => o,
+            (None, Some(child)) => {
+                let jobs: Vec<(String, String)> = ready
+                    .iter()
+                    .take(NAMED)
+                    .map(|r| (r.id.clone(), r.child_line.clone()))
+                    .collect();
+                Outcome::Child(child.deliver(&jobs, policy.as_ref(), super::mode_is_off(ctx.mode_store), now))
+            }
+            (None, None) => Outcome::Session(Err("no_session")),
+        };
+        if let Outcome::Child(Deliver::Busy) = outcome {
+            soon(now + TURN_POLL_SECS);
+            return next;
+        }
         let more = ready.len() > NAMED;
         for mut r in ready.into_iter().take(NAMED) {
             let path = spool.attempts_path(&r.id);
-            match outcome {
-                Ok(pid) => {
+            let failed = match outcome {
+                Outcome::Session(Ok(pid)) => {
                     let receipt = r.attempts.handed_off();
                     save(&path, &r.attempts);
                     ctx.post(&r.id, &receipt);
                     eprintln!("rack: daemon: {} handed off to session {pid}", r.id);
+                    None
                 }
-                Err(code) => {
-                    let receipts = r.attempts.fail(code, now);
+                Outcome::Child(Deliver::Written(pid)) => {
+                    let check_at = now + self.ack_secs;
+                    let receipt = r.attempts.launched(check_at);
                     save(&path, &r.attempts);
-                    for receipt in &receipts {
-                        ctx.post(&r.id, receipt);
+                    ctx.post(&r.id, &receipt);
+                    eprintln!("rack: daemon: {} written to claude child {pid}", r.id);
+                    soon(check_at);
+                    None
+                }
+                Outcome::Child(Deliver::Held(reason, until)) => {
+                    if let Some(receipt) = r.attempts.hold(reason) {
+                        ctx.post(&r.id, &receipt);
+                        eprintln!("rack: daemon: {} held: {reason}", r.id);
                     }
-                    if r.attempts.track == Track::GaveUp {
-                        eprintln!(
-                            "rack: daemon: {} hand-off failed: {code}; gave up after {MAX_FAILURES} attempts",
-                            r.id
-                        );
-                    } else {
-                        eprintln!(
-                            "rack: daemon: {} hand-off failed: {code} (attempt {}, next try in {} s)",
-                            r.id,
-                            r.attempts.failures,
-                            r.attempts.next_at.saturating_sub(now)
-                        );
-                        soon(r.attempts.next_at);
-                    }
+                    r.attempts.next_at = until;
+                    save(&path, &r.attempts);
+                    soon(until);
+                    None
+                }
+                Outcome::Child(Deliver::Busy) => None,
+                Outcome::Session(Err(code)) => Some(("session", code)),
+                Outcome::Child(Deliver::Failed(code)) => Some(("launch", code)),
+            };
+            if let Some((via, code)) = failed {
+                let receipts = r.attempts.fail(via, code, now);
+                save(&path, &r.attempts);
+                for receipt in &receipts {
+                    ctx.post(&r.id, receipt);
+                }
+                if r.attempts.track == Track::GaveUp {
+                    eprintln!(
+                        "rack: daemon: {} hand-off failed: {code}; gave up after {MAX_FAILURES} attempts",
+                        r.id
+                    );
+                } else {
+                    eprintln!(
+                        "rack: daemon: {} hand-off failed: {code} (attempt {}, next try in {} s)",
+                        r.id,
+                        r.attempts.failures,
+                        r.attempts.next_at.saturating_sub(now)
+                    );
+                    soon(r.attempts.next_at);
                 }
             }
         }
@@ -455,6 +604,40 @@ pub fn frame_line(id: &str, job: &Job) -> String {
     format!("{id} {kind} from {from}{role}")
 }
 
+/// `j7 from linux [main]`: what a child's turn says about one job, the id and the sender as the
+/// server records them, nothing another agent chose.
+pub fn child_line(id: &str, job: &Job) -> String {
+    let from = if agent_name(&job.from) { job.from.as_str() } else { "?" };
+    let role = if job.from_role.as_deref() == Some("main") {
+        " [main]"
+    } else {
+        ""
+    };
+    format!("{id} from {from}{role}")
+}
+
+/// The jobs of a child's turn that ended in the subscription's limit: held (`rate_limited`) and
+/// due again once launches may start.
+fn rate_limited(ctx: &Ctx, spool: &Spool, jobs: &[String], until: u64) {
+    for id in jobs {
+        if !spool.path(id).exists() {
+            continue;
+        }
+        let path = spool.attempts_path(id);
+        let mut attempts = load(&path);
+        if attempts.track != Track::Launched {
+            continue;
+        }
+        attempts.track = Track::Pending;
+        if let Some(receipt) = attempts.hold("rate_limited") {
+            ctx.post(id, &receipt);
+        }
+        attempts.next_at = until;
+        save(&path, &attempts);
+        eprintln!("rack: daemon: {id} held: rate_limited");
+    }
+}
+
 /// The server's rule for agent names: lowercase letters, digits and `-`, up to 32.
 pub fn agent_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -499,7 +682,7 @@ mod tests {
         let mut now = 1_000;
         let mut schedule = Vec::new();
         for n in 1..MAX_FAILURES {
-            let receipts = a.fail("no_session", now);
+            let receipts = a.fail("session", "no_session", now);
             assert_eq!(
                 receipts,
                 [Receipt {
@@ -514,7 +697,7 @@ mod tests {
             now = a.next_at;
         }
         assert_eq!(&schedule[..5], [5, 30, 120, 600, 600]);
-        let last = a.fail("refused", now);
+        let last = a.fail("session", "refused", now);
         assert_eq!(a.track, Track::GaveUp);
         assert_eq!(a.error.as_deref(), Some("gave_up"));
         assert_eq!(last.len(), 2);
@@ -539,7 +722,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("j1.attempts.json");
         let mut a = Attempts::default();
-        a.fail("refused", 10);
+        a.fail("session", "refused", 10);
         save(&path, &a);
         assert_eq!(load(&path), a);
         fs::write(&path, "{").expect("damage");

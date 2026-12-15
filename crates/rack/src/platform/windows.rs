@@ -129,6 +129,29 @@ pub fn open_terminal() -> io::Result<(File, File)> {
     Ok((File::open("CONIN$")?, OpenOptions::new().write(true).open("CONOUT$")?))
 }
 
+pub const CLAUDE_EXE: &str = "claude.exe";
+pub const CHILD_ENV_EXTRA: &[&str] = &[
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "USERNAME",
+    "PATHEXT",
+    "COMSPEC",
+];
+
+/// `BELOW_NORMAL_PRIORITY_CLASS` of the process creation flags.
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+pub fn low_priority_command(program: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    cmd
+}
+
 pub fn notifier_command(program: &Path, title: &str, text: &str) -> Command {
     let mut cmd = Command::new(program);
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", TOAST])

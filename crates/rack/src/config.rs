@@ -58,21 +58,69 @@ fn credentials_in(layout: &Layout, env: &dyn Fn(&str) -> Option<OsString>) -> Re
     Ok((url, token))
 }
 
-/// The `rack daemon` switches of `rack.conf`: `daemon_inject_main` and `daemon_notify`, or
-/// `inject_main` and `notify` under a `[daemon]` header. Both default to false.
-#[derive(Default, Debug, PartialEq, Eq)]
+/// The `rack daemon` switches of `rack.conf`: `daemon_inject_main`, `daemon_notify` and
+/// `daemon_child`, or `inject_main`, `notify` and `child` under a `[daemon]` header, and the
+/// child's caps under `[daemon.child]`. The switches default to false.
+#[derive(Default, Debug, PartialEq)]
 pub struct DaemonSettings {
     /// Whether a daemon whose agent is `main` writes hand-offs into its session; the owner's
     /// call (an open question of decision #92), so off unless the owner sets it.
     pub inject_main: bool,
     pub notify: bool,
+    /// When the daemon hands jobs to a `claude` child of its own (decision #92, phase 3).
+    pub child: ChildUse,
+    pub child_caps: ChildCaps,
+}
+
+/// `daemon_child`: `false` (the default: never), `fallback` (only when no live session of the
+/// registry can take the job) or `true` (always, never a session; also `rack daemon --child`).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum ChildUse {
+    #[default]
+    Never,
+    Fallback,
+    Always,
+}
+
+/// The caps of the daemon's `claude` child, `[daemon.child]` of rack.conf. Conservative by
+/// default, since the child spends the owner's subscription with nobody watching.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChildCaps {
+    /// `--model`; `haiku` by default.
+    pub model: String,
+    /// `--tools`, a comma-separated list of tool names.
+    pub tools: String,
+    /// Launches of a child in any 60 minutes.
+    pub launches_per_hour: u32,
+    /// Turns written to one child before it is replaced by a fresh one.
+    pub turns_per_child: u32,
+    /// USD one turn may cost (from `total_cost_usd`, when the stream reports it).
+    pub max_turn_usd: f64,
+    /// USD all turns of one UTC day may cost.
+    pub max_day_usd: f64,
+    /// Seconds after a turn before a job the agent has not read is delivered again.
+    pub ack_secs: u64,
+}
+
+impl Default for ChildCaps {
+    fn default() -> Self {
+        Self {
+            model: "haiku".to_owned(),
+            tools: "Bash,Read,Grep,Glob,Edit,Write".to_owned(),
+            launches_per_hour: 6,
+            turns_per_child: 10,
+            max_turn_usd: 0.10,
+            max_day_usd: 2.00,
+            ack_secs: 300,
+        }
+    }
 }
 
 /// The daemon switches, from the file in `RACK_CONFIG` if set, else the default `rack.conf`.
 ///
 /// # Errors
 ///
-/// The file exists but cannot be read, or a switch is neither true nor false.
+/// The file exists but cannot be read, or a value is out of its range.
 pub fn daemon_settings(layout: &Layout) -> Result<DaemonSettings> {
     let path: PathBuf = match layout.rack_config() {
         Some(p) => p.to_path_buf(),
@@ -108,20 +156,101 @@ fn parse_daemon_settings(text: &str) -> std::result::Result<DaemonSettings, Stri
         let key = match (section.as_str(), key.trim()) {
             ("", k) => k.to_owned(),
             ("daemon", k) => format!("daemon_{k}"),
+            ("daemon.child", k) => format!("daemon.child.{k}"),
             _ => continue,
         };
-        let slot = match key.as_str() {
-            "daemon_inject_main" => &mut settings.inject_main,
-            "daemon_notify" => &mut settings.notify,
-            _ => continue,
+        let value = value.trim().trim_matches('"');
+        let switch = |v: &str| match v {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(format!("{key} must be true or false, not `{other}`")),
         };
-        *slot = match value.trim().trim_matches('"') {
-            "true" => true,
-            "false" => false,
-            other => return Err(format!("{key} must be true or false, not `{other}`")),
-        };
+        let caps = &mut settings.child_caps;
+        match key.as_str() {
+            "daemon_inject_main" => settings.inject_main = switch(value)?,
+            "daemon_notify" => settings.notify = switch(value)?,
+            "daemon_child" => {
+                settings.child = match value {
+                    "true" => ChildUse::Always,
+                    "fallback" => ChildUse::Fallback,
+                    "false" => ChildUse::Never,
+                    other => return Err(format!("{key} must be true, fallback or false, not `{other}`")),
+                }
+            }
+            "daemon.child.model" => {
+                caps.model = word(&key, value, 64, |c| c.is_ascii_alphanumeric() || ".-_".contains(c))?
+            }
+            "daemon.child.tools" => caps.tools = tools(&key, value)?,
+            "daemon.child.launches_per_hour" => caps.launches_per_hour = number(&key, value, 1, 60)?,
+            "daemon.child.turns_per_child" => caps.turns_per_child = number(&key, value, 1, 100)?,
+            "daemon.child.ack_secs" => caps.ack_secs = number(&key, value, 30, 86_400)?,
+            "daemon.child.max_turn_usd" => caps.max_turn_usd = usd(&key, value)?,
+            "daemon.child.max_day_usd" => caps.max_day_usd = usd(&key, value)?,
+            k if k.starts_with("daemon.child.") => return Err(format!("unknown key `{}` in [daemon.child]", &k[13..])),
+            _ => {}
+        }
     }
     Ok(settings)
+}
+
+/// A value that goes into the child's argv as one argument: plain characters only, never a
+/// leading `-` that `claude` would read as an option.
+fn word(key: &str, value: &str, max: usize, ok: impl Fn(char) -> bool) -> std::result::Result<String, String> {
+    let good = (1..=max).contains(&value.len()) && !value.starts_with('-') && value.chars().all(ok);
+    if good {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "{key} must be 1 to {max} letters, digits or `._-`, not `{value}`"
+        ))
+    }
+}
+
+fn tools(key: &str, value: &str) -> std::result::Result<String, String> {
+    let names: Vec<&str> = value.split(',').map(str::trim).collect();
+    let good = names.len() <= 32
+        && names.iter().all(|n| {
+            n.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && n.len() <= 64
+                && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+    if good {
+        Ok(names.join(","))
+    } else {
+        Err(format!(
+            "{key} must be tool names separated by commas (Bash,Read), not `{value}`"
+        ))
+    }
+}
+
+fn number<T: TryFrom<u64>>(key: &str, value: &str, min: u64, max: u64) -> std::result::Result<T, String> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|n| (min..=max).contains(n))
+        .and_then(|n| T::try_from(n).ok())
+        .ok_or_else(|| format!("{key} must be a whole number from {min} to {max}, not `{value}`"))
+}
+
+fn usd(key: &str, value: &str) -> std::result::Result<f64, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n > 0.0 && *n <= 100.0)
+        .ok_or_else(|| format!("{key} must be a number of USD above 0 and at most 100, not `{value}`"))
+}
+
+/// The only variables the daemon's `claude` child gets: the environment is cleared (as `env -i`)
+/// and these are copied from the daemon's own, when set. No API key ever reaches it, so the child
+/// runs on the owner's subscription login (in `CLAUDE_CONFIG_DIR`, or `~/.claude`), and no
+/// `RACK_*` variable either: the child's `rack` finds the same `rack.conf` the daemon did.
+#[must_use]
+pub fn child_env() -> Vec<(&'static str, OsString)> {
+    [crate::platform::HOME_VAR, "PATH", "USER", "LANG", "CLAUDE_CONFIG_DIR"]
+        .into_iter()
+        .chain(crate::platform::CHILD_ENV_EXTRA.iter().copied())
+        .filter_map(|name| std::env::var_os(name).map(|v| (name, v)))
+        .collect()
 }
 
 fn read_default(path: &Path, url: &mut Option<String>, token: &mut Option<String>) -> Result<()> {
@@ -246,7 +375,8 @@ mod tests {
             flat,
             DaemonSettings {
                 inject_main: false,
-                notify: true
+                notify: true,
+                ..DaemonSettings::default()
             }
         );
         let section = parse_daemon_settings("token = \"t\"\n[daemon]\ninject_main = true\n[other]\nnotify = true\n")
@@ -255,7 +385,8 @@ mod tests {
             section,
             DaemonSettings {
                 inject_main: true,
-                notify: false
+                notify: false,
+                ..DaemonSettings::default()
             }
         );
         let err = parse_daemon_settings("daemon_notify = yes\n").expect_err("bad");
@@ -267,6 +398,48 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), v.into()))
             .collect();
         assert!(daemon_settings_with(&|n| map.get(n).cloned()).expect("read").notify);
+    }
+
+    #[test]
+    fn the_child_switch_and_its_caps_are_read_and_checked() {
+        let s = parse_daemon_settings("daemon_child = fallback\n").expect("flat");
+        assert_eq!((s.child, s.child_caps), (ChildUse::Fallback, ChildCaps::default()));
+        let s = parse_daemon_settings(
+            "[daemon]\nchild = true\n[daemon.child]\nmodel = \"sonnet\"\ntools = \"Bash, Read\"\n\
+             launches_per_hour = 2\nturns_per_child = 3\nmax_turn_usd = 0.05\nmax_day_usd = 1\nack_secs = 60\n",
+        )
+        .expect("section");
+        assert_eq!(s.child, ChildUse::Always);
+        assert_eq!(
+            s.child_caps,
+            ChildCaps {
+                model: "sonnet".to_owned(),
+                tools: "Bash,Read".to_owned(),
+                launches_per_hour: 2,
+                turns_per_child: 3,
+                max_turn_usd: 0.05,
+                max_day_usd: 1.0,
+                ack_secs: 60,
+            }
+        );
+        for (bad, says) in [
+            ("daemon_child = maybe", "true, fallback or false"),
+            (
+                "[daemon.child]\nmodel = \"--dangerously-skip-permissions\"",
+                "model must be",
+            ),
+            ("[daemon.child]\nmodel = \"a b\"", "model must be"),
+            ("[daemon.child]\ntools = \"Bash,\"", "tools must be"),
+            ("[daemon.child]\nlaunches_per_hour = 0", "from 1 to 60"),
+            ("[daemon.child]\nturns_per_child = 101", "from 1 to 100"),
+            ("[daemon.child]\nack_secs = 5", "from 30 to 86400"),
+            ("[daemon.child]\nmax_day_usd = NaN", "USD above 0"),
+            ("[daemon.child]\nmax_turn_usd = -1", "USD above 0"),
+            ("[daemon.child]\nbudget = 3", "unknown key `budget`"),
+        ] {
+            let err = parse_daemon_settings(bad).expect_err(bad);
+            assert!(err.contains(says), "{bad}: {err}");
+        }
     }
 
     /// The worker of a system install reads root's `rack.conf` only: `RACK_URL`, `RACK_TOKEN` and

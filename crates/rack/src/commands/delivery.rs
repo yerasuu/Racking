@@ -85,8 +85,21 @@ fn watch_with(
 }
 
 pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &["spool", "timeout"], &["once", "notify"])?;
+    let opts = Opts::parse(
+        args,
+        &["spool", "timeout"],
+        &["once", "notify", "child", "trust-instructions"],
+    )?;
     opts.positionals(0, "no arguments besides options")?;
+    if opts.flag("trust-instructions") {
+        let others = ["once", "notify", "child"].into_iter().any(|f| opts.flag(f));
+        if others || opts.value("spool").is_some() || opts.value("timeout").is_some() {
+            return Err(RackError::Usage(
+                "--trust-instructions takes no other option".to_owned(),
+            ));
+        }
+        return crate::daemon::trust_instructions(layout);
+    }
     // Needed even with --spool: the lock and the mode live there.
     let config_dir = layout.state_dir()?;
     let mode_store = layout.mode_store()?;
@@ -112,6 +125,12 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
             .map(|s| Instant::now() + Duration::from_secs(s.unsigned_abs())),
         inject_main: settings.inject_main,
         notify: opts.flag("notify") || settings.notify,
+        child: if opts.flag("child") {
+            config::ChildUse::Always
+        } else {
+            settings.child
+        },
+        child_caps: settings.child_caps,
     }
     .run()
 }

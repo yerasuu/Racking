@@ -5,7 +5,8 @@
 //! or stored here. Then it hands each job to a Claude Code session of the registry (phase 2b,
 //! `handoff`), applying limits from main first, or reports it `held` in mode `off`; with
 //! `--notify` it also shows a desktop notification for each job this agent sent that goes
-//! overdue (`notify`). It never launches anything.
+//! overdue (`notify`). The only thing it ever launches is its own `claude` child, when the owner
+//! turned it on (`child`, phase 3).
 //!
 //! It runs at user level only: everything lives under the user's config directory, and it refuses
 //! to start as root. Job bodies in the spool are another agent's data: never run, never printed;
@@ -20,7 +21,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use rack::client::{Client, RackError, Result, job_id, local};
-use rack::layout::Layout;
+use rack::config::{ChildCaps, ChildUse};
+use rack::layout::{Install, Layout};
 use rack::platform::{self, effective_uid};
 use rack::policy::mode_store::ModeStore;
 use rack::policy::{journal, mode};
@@ -28,6 +30,7 @@ use rack::policy::{journal, mode};
 use crate::policy_cmd::Files;
 use crate::watch::{Backoff, Outage, is_retryable};
 
+mod child;
 mod handoff;
 mod notify;
 
@@ -72,6 +75,9 @@ pub struct Daemon<'a> {
     pub inject_main: bool,
     /// `--notify` or `daemon_notify`: a desktop notification per overdue job.
     pub notify: bool,
+    /// `daemon_child` (or `--child`) and the child's caps from `[daemon.child]`.
+    pub child: ChildUse,
+    pub child_caps: ChildCaps,
 }
 
 /// One answer of `GET /deliveries/wait`. Jobs stay raw JSON so the spool keeps every field the
@@ -150,7 +156,12 @@ impl Daemon<'_> {
         eprintln!("rack: daemon: receiving jobs into {}", spool.dir.display());
         let injected = fault();
         let mut pruner = Pruner::default();
-        let mut handoff = handoff::Handoff::new(Files::locate(self.layout).ok());
+        let mut handoff = handoff::Handoff::new(
+            Files::locate(self.layout).ok(),
+            self.child,
+            self.child_slot()?,
+            self.child_caps.ack_secs,
+        );
         let notified = self.layout.notified_file()?;
         let mut notify = self
             .notify
@@ -207,6 +218,40 @@ impl Daemon<'_> {
             }
             None => next,
         }
+    }
+
+    /// The `claude` child's slot, when `daemon_child` asks for one; nothing starts until a job
+    /// needs it.
+    fn child_slot(&self) -> Result<Option<child::ChildSlot>> {
+        if self.child == ChildUse::Never {
+            return Ok(None);
+        }
+        // A system install's hook is its installed binary; the user install's is the one running.
+        let exe = match self.layout.bin_dir() {
+            Some(dir) => dir.join("rack"),
+            None => std::env::current_exe().map_err(|e| local("find the rack binary", e))?,
+        };
+        let rack_exe = exe
+            .to_str()
+            .ok_or_else(|| RackError::Local("the path of the rack binary is not UTF-8".to_owned()))?
+            .to_owned();
+        eprintln!(
+            "rack: daemon: jobs go to a claude child{} (model {})",
+            if self.child == ChildUse::Fallback {
+                " when no session can take them"
+            } else {
+                ""
+            },
+            self.child_caps.model
+        );
+        Ok(Some(child::ChildSlot::new(child::Setup {
+            caps: self.child_caps.clone(),
+            state_dir: self.config_dir.to_path_buf(),
+            rack_exe,
+            sudo: self.layout.sudo(),
+            broken: self.layout.install() == Install::Broken,
+            program: None,
+        })))
     }
 
     fn ctx<'a>(&'a self, me: &'a WhoAmI, paused: bool) -> handoff::Ctx<'a> {
@@ -350,6 +395,37 @@ impl Daemon<'_> {
             }
         }
     }
+}
+
+/// `rack daemon --trust-instructions`: the owner vouches for the worker folder's instruction files
+/// as they are now; a `claude` child starts only while they stay so. Refused inside a Claude Code
+/// session, where an agent could vouch for a file it just rewrote.
+pub fn trust_instructions(layout: &Layout) -> Result<()> {
+    if let Some(why) = crate::mode_cmd::claude_session() {
+        return Err(RackError::Local(format!(
+            "rack daemon --trust-instructions is the owner's, run from a terminal, not inside a Claude Code session \
+             ({why})"
+        )));
+    }
+    let config_dir = layout.state_dir()?;
+    layout.dirs().check(config_dir)?;
+    let files = Files::locate(layout)?;
+    let policy = files.load_optional().ok().flatten().ok_or_else(|| {
+        RackError::Local(
+            "no valid policy.toml names the worker folder: run rack policy init --workdir DIR first".to_owned(),
+        )
+    })?;
+    let workdir = Path::new(policy.workdir.as_str());
+    let record =
+        child::trust::trust(&config_dir.join(child::TRUST_FILE), workdir, journal::now()).map_err(RackError::Local)?;
+    rack::outln!("trusted the instruction files of {}:", record.workdir);
+    for (name, hash) in &record.files {
+        match hash {
+            Some(h) => rack::outln!("  {name} sha256 {h}"),
+            None => rack::outln!("  {name} absent"),
+        }
+    }
+    Ok(())
 }
 
 /// Whether the worker's mode (`Layout::mode_store`) is `off`.

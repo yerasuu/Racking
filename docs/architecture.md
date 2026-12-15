@@ -55,7 +55,7 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `commands/install.rs` | `install`: `--user` and `--system`, their options and refusals. |
 | `mode_cmd/`, `policy_cmd.rs`, `root_cmd.rs` | The work behind `rack mode` (`narrow.rs`: `rack mode narrow` and the worker's overlay), `rack policy` (`Files`) and `rack root`. |
 | `pairing.rs` | Pairing codes, fingerprints, the terminal confirmation, writing `rack.conf`. |
-| `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications. |
+| `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications; `daemon/child/` its own `claude` child (caps, the limit matcher in `limit.rs`, the pinned instruction files in `trust.rs`). |
 | `session.rs`, `listen.rs`, `watch.rs` | The session registry, a session's inbox, the watch loop. |
 | `install/` | `rack install`: the pure plan, the executors (`Real`, `DryRun`, `Recorder`) and the file writes (`mod.rs`, `files.rs`, `json.rs`); the system install (`system.rs`, `accounts.rs`) and the `Runner` every other program goes through (`runner.rs`). |
 | `pull.rs`, `state.rs`, `update/` | Jobs to `kb` entries, local cursors, `rack update`. |

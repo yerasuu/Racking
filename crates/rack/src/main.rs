@@ -77,11 +77,14 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack listen [--socket PATH] [--once] [--timeout SECS]
                                                  experimental: like watch, but each batch goes into a
                                                  Claude Code session's inbox socket and wakes it
-  rack daemon [--spool DIR] [--once] [--timeout SECS] [--notify]
+  rack daemon [--spool DIR] [--once] [--timeout SECS] [--notify] [--child] | --trust-instructions
                                                  per machine, user level: store every job sent to this
                                                  agent in a local spool, confirm its delivery and hand
-                                                 it to a registered session; --notify: a desktop
-                                                 notification per overdue job; run by a service manager
+                                                 it to a registered session or (--child, daemon_child)
+                                                 its own claude child; --notify: a desktop notification
+                                                 per overdue job; run by a service manager.
+                                                 --trust-instructions: the owner pins the worker
+                                                 folder's CLAUDE.md and kin for the child
   rack session register|unregister [--pid PID]   from Claude Code SessionStart/SessionEnd hooks: add or
                                                  remove this session in the registry rack daemon uses
   rack show JOB

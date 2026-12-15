@@ -88,6 +88,23 @@ pub const NOTIFIER: &str = imp::NOTIFIER;
 /// How `rack daemon --notify` names the notifier when it finds none.
 pub const NOTIFIER_NAME: &str = imp::NOTIFIER_NAME;
 
+/// The executable of Claude Code that `rack daemon`'s child runs, looked up on `PATH` (`claude`, or
+/// the native installer's `claude.exe` on Windows).
+pub const CLAUDE_EXE: &str = imp::CLAUDE_EXE;
+
+/// Variables a `claude` child needs besides `HOME`, `PATH`, `USER`, `LANG` and `CLAUDE_CONFIG_DIR`
+/// to start at all: none on Unix; on Windows the system and profile folders a program cannot run
+/// without (untested).
+pub const CHILD_ENV_EXTRA: &[&str] = imp::CHILD_ENV_EXTRA;
+
+/// A command that runs `program` at low priority, so a daemon's `claude` child never competes with
+/// the owner's own work: through `nice -n 10` on Unix (found in `/usr/bin` or `/bin`; without it,
+/// at normal priority), with the below-normal priority class on Windows. Arguments go after it.
+#[must_use]
+pub fn low_priority_command(program: &Path) -> Command {
+    imp::low_priority_command(program)
+}
+
 /// A connection to a session's inbox: a Unix socket, or a named pipe opened as a file on Windows.
 pub type InboxConn = imp::InboxConn;
 

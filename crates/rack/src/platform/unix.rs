@@ -40,6 +40,24 @@ pub const NOTIFIER: &str = "osascript";
 #[cfg(target_os = "macos")]
 pub const NOTIFIER_NAME: &str = "osascript on PATH";
 
+pub const CLAUDE_EXE: &str = "claude";
+pub const CHILD_ENV_EXTRA: &[&str] = &[];
+
+pub fn low_priority_command(program: &Path) -> Command {
+    match ["/usr/bin/nice", "/bin/nice"]
+        .into_iter()
+        .map(Path::new)
+        .find(|p| p.is_file())
+    {
+        Some(nice) => {
+            let mut cmd = Command::new(nice);
+            cmd.args(["-n", "10"]).arg(program);
+            cmd
+        }
+        None => Command::new(program),
+    }
+}
+
 pub type InboxConn = UnixStream;
 
 /// How long one write to an inbox may block: a session that stopped reading must not stall the
