@@ -7,6 +7,7 @@ mod mode_cmd;
 mod pairing;
 mod policy_cmd;
 mod pull;
+mod root_cmd;
 mod session;
 mod state;
 mod update;
@@ -128,6 +129,10 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  the owner's switch for what this worker does on its
                                                  own: off, profile, supervised, auto (default), open,
                                                  a [modes.NAME] recipe, and limits on top of any
+  rack root list | show NAME | setup [NAME...] | run NAME [--arg KEY=VALUE]...
+                                                 named root actions the owner defines in policy.toml
+                                                 and installs in sudoers by hand; setup only prints
+                                                 the lines, run goes through sudo -n (Linux)
   rack version                                   (also --version, -V)
   rack help [COMMAND]                            this text, or the help of one command (same as `rack COMMAND --help`)
 
@@ -352,6 +357,8 @@ fn run(all_args: &[String]) -> Result<()> {
         "policy" => policy(rest),
         // Before `connect()`: the mode is local to this machine.
         "mode" => mode(rest),
+        // Before `connect()`: root actions are local to this machine.
+        "root" => root(rest),
         other => Err(RackError::Usage(format!("unknown command `{other}`"))),
     }
 }
@@ -1579,6 +1586,28 @@ fn policy(args: &[String]) -> Result<()> {
         _ => Err(RackError::Usage(
             "expected one of: init [--workdir DIR], check, show, decide JOB [--accept], release, hook, settings"
                 .to_owned(),
+        )),
+    }
+}
+
+/// `rack root SUBCOMMAND`: named root actions (`docs/commands/root.md`, decision #100).
+fn root(args: &[String]) -> Result<()> {
+    if cfg!(windows) {
+        root_cmd::unavailable();
+    }
+    let opts = Opts::parse(args, &["arg"], &[])?;
+    let words: Vec<&str> = opts.positional.iter().map(String::as_str).collect();
+    let run_args: Vec<&str> = opts.all("arg").collect();
+    if !run_args.is_empty() && words.first() != Some(&"run") {
+        return Err(RackError::Usage("--arg goes with `rack root run NAME` only".to_owned()));
+    }
+    match words.as_slice() {
+        ["list"] => root_cmd::list(),
+        ["show", name] => root_cmd::show(name),
+        ["setup", names @ ..] => root_cmd::setup(&opts.positional[1..names.len() + 1]),
+        ["run", name] => root_cmd::run(name, &run_args),
+        _ => Err(RackError::Usage(
+            "expected one of: list, show NAME, setup [NAME...], run NAME [--arg KEY=VALUE]...".to_owned(),
         )),
     }
 }

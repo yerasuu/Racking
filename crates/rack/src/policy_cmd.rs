@@ -130,11 +130,13 @@ pub fn check() -> Result<()> {
     let files = Files::locate()?;
     let p = require(&files)?;
     let enabled = p.profiles.values().filter(|p| p.enabled).count();
+    let root_enabled = p.root_actions.values().filter(|a| a.enabled).count();
     println!(
-        "ok: {} is valid, {} profile(s), {enabled} enabled, {} mode recipe(s)",
+        "ok: {} is valid, {} profile(s), {enabled} enabled, {} mode recipe(s), {} root action(s), {root_enabled} enabled",
         files.policy.display(),
         p.profiles.len(),
-        p.recipes.len()
+        p.recipes.len(),
+        p.root_actions.len()
     );
     Ok(())
 }
@@ -190,6 +192,13 @@ pub fn show() -> Result<()> {
         }
         println!("  max output: {} bytes", prof.max_output_bytes);
         println!("  returns: {}", list(prof.returns.iter().map(String::as_str).collect()));
+        if !prof.root_actions.is_empty() {
+            println!("  root actions: {}", prof.root_actions.join(", "));
+        }
+    }
+    for (name, a) in &p.root_actions {
+        let state = if a.enabled { "enabled" } else { "disabled" };
+        println!("\nroot action {name} ({state}): {}", a.display());
     }
     for (name, r) in &p.recipes {
         println!("\nmode recipe {name}: base {}", r.base);

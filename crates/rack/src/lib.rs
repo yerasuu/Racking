@@ -10,6 +10,7 @@ pub mod needs;
 pub mod policy;
 pub mod receipts;
 pub mod release;
+pub mod root;
 pub mod tar;
 pub mod text;
 pub mod upload;

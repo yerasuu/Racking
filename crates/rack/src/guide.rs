@@ -176,6 +176,11 @@ pub const COMMANDS: &[Command] = &[
         None
     ),
     command!(
+        "root",
+        "named root actions the owner defines and installs in sudoers: list, show, print the sudoers lines, run one",
+        None
+    ),
+    command!(
         "guide",
         "how to use Racking, in general or for one command",
         Some("racking_guide")

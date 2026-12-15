@@ -50,6 +50,7 @@ pub(super) const RACK_PROTOCOL: &[&str] = &[
     "-V",
     "policy",
     "mode",
+    "root",
 ];
 pub(super) const RACK_POLICY_SUBCOMMANDS: &[&str] = &["decide", "show", "check", "release"];
 /// What `off` still lets a worker run: `rack` commands that only read, so it can see what is
@@ -531,6 +532,9 @@ fn rack(args: &[String], cwd: &str, scope: &Scope) -> Verdict {
             "of rack mode, a worker runs show, list, limit list, limit add and limit apply only".to_owned(),
         );
     }
+    if sub == "root" {
+        return root_call(&args[1..], scope);
+    }
     let mut reads = Vec::new();
     let mut writes = Vec::new();
     let mut positional = Vec::new();
@@ -566,6 +570,31 @@ fn rack(args: &[String], cwd: &str, scope: &Scope) -> Verdict {
         }
     }
     Verdict::allow(format!("rack {sub} is part of the protocol"))
+}
+
+/// `rack root ...` in `profile` and `supervised`: `list`, `show` and `setup` only read the policy;
+/// `run NAME` needs an active profile that lists NAME in `root_actions`. `rack root run` checks the
+/// same again, with the action's arguments, before it runs anything.
+fn root_call(rest: &[String], scope: &Scope) -> Verdict {
+    match rest.first().map(String::as_str) {
+        Some("list" | "show" | "setup") => Verdict::allow("rack root list, show and setup only read the policy"),
+        Some("run") => {
+            let Some(name) = rest.get(1) else {
+                return Verdict::Deny("rack root run needs the action's NAME".to_owned());
+            };
+            let Some((profile_name, profile)) = scope.active else {
+                return scope.outside(&format!("root action {name}"));
+            };
+            if profile.root_actions.contains(name) {
+                Verdict::allow(format!("profile {profile_name} lists root action {name}"))
+            } else {
+                Verdict::Deny(format!(
+                    "profile {profile_name} does not list root action {name} in root_actions"
+                ))
+            }
+        }
+        _ => Verdict::Deny("of rack root, a worker runs list, show, setup and run only".to_owned()),
+    }
 }
 
 /// The `off` layer: `rack` commands and MCP tools that only read.
@@ -1229,6 +1258,41 @@ network = ["example.org:443"]
                 ["deny", "deny", "ask", "allow", "allow"],
             ),
             (bash("sudo ls"), ["deny", "deny", "ask", "deny", "allow"]),
+            // Root actions (decision #100): one plain `rack root ...` passes the hook in auto; with no
+            // active profile, profile and supervised need one that lists the action.
+            (
+                bash("rack root run pkg-install --arg pkg=htop"),
+                ["deny", "deny", "ask", "allow", "allow"],
+            ),
+            (
+                bash("/opt/rack/rack root run pkg-install --arg pkg=htop"),
+                ["deny", "deny", "ask", "allow", "allow"],
+            ),
+            (bash("rack root list"), ["deny", "allow", "allow", "allow", "allow"]),
+            (
+                bash("rack root setup pkg-install"),
+                ["deny", "allow", "allow", "allow", "allow"],
+            ),
+            (
+                bash("rack root run pkg-install --arg pkg=htop | tee /tmp/x"),
+                ["deny", "deny", "deny", "deny", "allow"],
+            ),
+            (
+                bash("sudo -n /usr/bin/pacman -S --needed htop"),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                ("Write", json!({"file_path": "/etc/sudoers.d/rack-x", "content": "x"})),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                ("Edit", json!({"file_path": "/etc/polkit-1/rules.d/49-x.rules"})),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                ("Read", json!({"file_path": "/etc/sudoers"})),
+                ["deny", "deny", "ask", "allow", "allow"],
+            ),
             (bash("ls -la | wc -l"), ["deny", "deny", "deny", "allow", "allow"]),
             (bash("rack show j1"), ["allow", "allow", "allow", "allow", "allow"]),
             (bash("rack accept j1"), ["deny", "allow", "allow", "allow", "allow"]),
@@ -1422,6 +1486,91 @@ network = ["example.org:443"]
                 "allow"
             );
         }
+    }
+
+    /// `rack root run` in auto: exactly one plain command passes, every variant around it is denied,
+    /// and plain `sudo` stays denied. In profile and supervised the active profile must list it.
+    #[test]
+    fn root_actions_pass_the_hook_only_as_one_plain_command() {
+        let h = Hook::new(
+            "hook-root",
+            &format!(
+                "{POLICY}root_actions = [\"pkg-install\"]\n[profiles.other]\ndescription = \"x\"\nenabled = true\n\
+                 [root.actions.pkg-install]\nargv = [\"/usr/bin/true\", \"{{pkg}}\"]\nparams.pkg = {{ allow = [\"htop\"] }}\n"
+            ),
+        );
+        let auto = |cmd: &str| h.in_mode(Mode::Auto, None, "Bash", json!({"command": cmd}));
+        for cmd in [
+            "rack root run pkg-install --arg pkg=htop",
+            "rack root run pkg-install --arg 'pkg=htop'",
+            "/opt/rack/rack root run pkg-install --arg pkg=htop",
+            "rack root show pkg-install",
+        ] {
+            assert_eq!(auto(cmd).name(), "allow", "{cmd}");
+        }
+        for cmd in [
+            "rack root run pkg-install --arg pkg=htop | cat",
+            "rack root run pkg-install --arg pkg=htop; id",
+            "rack root run pkg-install --arg pkg=htop && id",
+            "id && rack root run pkg-install --arg pkg=htop",
+            "rack root run pkg-install --arg pkg=$(id)",
+            "rack root run pkg-install --arg pkg=`id`",
+            "FOO=1 rack root run pkg-install --arg pkg=htop",
+            "bash -c 'rack root run pkg-install --arg pkg=htop'",
+            "rack --state /tmp/s root run pkg-install",
+            "/tmp/evil/rack root run pkg-install",
+            "rack root run pkg-install --arg pkg=htop > /tmp/out",
+            "sudo -n /usr/bin/true htop",
+            "sudo rack root run pkg-install --arg pkg=htop",
+            "echo x | sudo tee /etc/sudoers.d/rack-x",
+            "cp /tmp/x /etc/sudoers.d/rack-x",
+            "echo x > /etc/sudoers",
+            "mv /tmp/r /etc/polkit-1/rules.d/10-x.rules",
+        ] {
+            assert!(matches!(auto(cmd), Verdict::Deny(_)), "{cmd}: {:?}", auto(cmd));
+        }
+        for cmd in ["cat /etc/sudoers", "ls /etc/sudoers.d", "grep -r sudoers docs"] {
+            assert_eq!(auto(cmd).name(), "allow", "reads stay free: {cmd}");
+        }
+        let listed = h.active();
+        let other = Active {
+            profile: "other".to_owned(),
+            ..h.active()
+        };
+        for mode in [Mode::Profile, Mode::Supervised] {
+            let run = |a: &Active| {
+                h.in_mode(
+                    mode,
+                    Some(a),
+                    "Bash",
+                    json!({"command": "rack root run pkg-install --arg pkg=htop"}),
+                )
+            };
+            assert_eq!(run(&listed).name(), "allow", "{mode}");
+            assert!(
+                matches!(run(&other), Verdict::Deny(r) if r.contains("root_actions")),
+                "{mode}"
+            );
+        }
+        // A run-deny limit from main removes it in the hook as well.
+        let limit: Limit = "run-deny=root:pkg-install".parse().expect("limit");
+        let stdin = json!({"cwd": h.f.work, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "rack root run pkg-install --arg pkg=htop"}})
+        .to_string();
+        let ctx = Context {
+            policy: Ok(&h.policy),
+            active: Ok(None),
+            rack_exe: Some("/opt/rack/rack"),
+        };
+        let protected = guard(&h.f);
+        let layers = Layers::for_mode(Mode::Auto, None, &ctx, &protected, None).with_limits(
+            Mode::Auto,
+            std::slice::from_ref(&limit),
+            crate::policy::protected::Flavor::Unix,
+        );
+        assert!(
+            matches!(evaluate_layers(&stdin, &layers, ctx.rack_exe).verdict, Verdict::Deny(r) if r.contains("root action"))
+        );
     }
 
     #[test]

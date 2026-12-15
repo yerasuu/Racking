@@ -127,7 +127,7 @@ impl Limit {
         for v in &self.values {
             let ok = match k {
                 Kind::FsWrite | Kind::FsRead | Kind::FsDeny => plain_absolute(v),
-                Kind::Run | Kind::RunDeny => plain_absolute(v) || bare_name(v),
+                Kind::Run | Kind::RunDeny => plain_absolute(v) || bare_name(v) || super::root::limit_value(v),
                 Kind::Net => (v == "none" && self.values.len() == 1) || super::host_port(v),
                 Kind::ToolsDeny => {
                     !v.is_empty()
@@ -140,7 +140,9 @@ impl Limit {
                     Kind::FsWrite | Kind::FsRead | Kind::FsDeny => {
                         format!("{k}: `{v}` must be an absolute path without `..` or wildcards")
                     }
-                    Kind::Run | Kind::RunDeny => format!("{k}: `{v}` must be an absolute path or a bare program name"),
+                    Kind::Run | Kind::RunDeny => {
+                        format!("{k}: `{v}` must be an absolute path, a bare program name or root:ACTION")
+                    }
                     Kind::Net => format!("net: `{v}` must be `none` alone, or host:port"),
                     Kind::ToolsDeny => format!("tools-deny: `{v}` is not a tool name (letters, digits, _ - * ?)"),
                 });
@@ -172,8 +174,8 @@ impl Limit {
             Kind::FsWrite => format!("file tools write only under {list}"),
             Kind::FsRead => format!("file tools read and search only under {list}"),
             Kind::FsDeny => format!("file tools never touch {list}; commands naming them are refused"),
-            Kind::Run => format!("commands only as one plain argv running {list}"),
-            Kind::RunDeny => format!("commands never run {list}"),
+            Kind::Run => format!("commands only as one plain argv running {list} (root:NAME: that root action)"),
+            Kind::RunDeny => format!("commands never run {list} (root:NAME: that root action)"),
             Kind::Net if self.values == ["none"] => {
                 "no network: WebFetch and WebSearch denied, curl, wget, ssh, git fetch... refused".to_owned()
             }
@@ -306,6 +308,8 @@ impl Roots {
 struct Programs {
     /// Bare names, folded, without `.exe`.
     names: Vec<String>,
+    /// `root:NAME` entries: the root actions (`rack root run NAME`) the limit names.
+    root_actions: Vec<String>,
     /// Absolute entries, resolved and folded.
     paths: Vec<String>,
     case: Case,
@@ -316,15 +320,33 @@ impl Programs {
     fn new(values: &[String], flavor: Flavor) -> Self {
         let roots = Roots::new(&[], flavor);
         let (case, windows) = (roots.case, roots.windows);
-        let bare = |v: &String| !Path::new(v).is_absolute();
+        let root_actions = values
+            .iter()
+            .filter_map(|v| v.strip_prefix(super::root::LIMIT_PREFIX))
+            .map(str::to_owned)
+            .collect();
+        let values: Vec<&String> = values
+            .iter()
+            .filter(|v| !v.starts_with(super::root::LIMIT_PREFIX))
+            .collect();
+        let bare = |v: &&String| !Path::new(v.as_str()).is_absolute();
         let names = values
             .iter()
             .filter(|v| bare(v))
             .map(|v| program_key(v, case, windows))
             .collect();
-        let paths = Roots::new(&values.iter().filter(|v| !bare(v)).cloned().collect::<Vec<_>>(), flavor).folded;
+        let paths = Roots::new(
+            &values
+                .iter()
+                .filter(|v| !bare(v))
+                .map(|v| (*v).clone())
+                .collect::<Vec<_>>(),
+            flavor,
+        )
+        .folded;
         Self {
             names,
+            root_actions,
             paths,
             case,
             windows,
@@ -390,6 +412,7 @@ enum Rule {
     Run(Programs),
     RunDeny {
         names: Vec<String>,
+        root_actions: Vec<String>,
         case: Case,
         windows: bool,
     },
@@ -438,6 +461,7 @@ impl Layer {
                 let p = Programs::new(&limit.values, flavor);
                 Rule::RunDeny {
                     names: p.deny_names(),
+                    root_actions: p.root_actions,
                     case: p.case,
                     windows: p.windows,
                 }
@@ -581,13 +605,26 @@ impl Layer {
                     .iter()
                     .find_map(|cmd| run_allowed(programs, cmd, c.cwd, rack_exe))
             }
-            Rule::RunDeny { names, case, windows } => commands.iter().find_map(|cmd| {
+            Rule::RunDeny {
+                names,
+                root_actions,
+                case,
+                windows,
+            } => commands.iter().find_map(|cmd| {
                 let text = protected::normalize_text(cmd, *case, *windows);
-                protected::words(&text)
-                    .into_iter()
-                    .map(|w| program_key(w, *case, *windows))
-                    .find(|n| names.contains(n))
-                    .map(|n| format!("the command runs {n}"))
+                let words = protected::words(&text);
+                // `rack root run NAME`, in any position: a tripwire; `rack root run` checks it exactly.
+                let root = words.windows(3).find_map(|w| {
+                    (w[0] == "root" && w[1] == "run" && root_actions.iter().any(|a| a == w[2]))
+                        .then(|| format!("the command runs root action {}", w[2]))
+                });
+                root.or_else(|| {
+                    words
+                        .into_iter()
+                        .map(|w| program_key(w, *case, *windows))
+                        .find(|n| names.contains(n))
+                        .map(|n| format!("the command runs {n}"))
+                })
             }),
             Rule::Net { allowed, windows } => {
                 if c.tool == "WebSearch" {
@@ -733,6 +770,11 @@ fn run_allowed(programs: &Programs, command: &str, cwd: &str, rack_exe: Option<&
     let protocol = match sub {
         Some("policy") => next.is_some_and(|n| RACK_POLICY_SUBCOMMANDS.contains(&n)),
         Some("mode") => protected::mode_tightens_or_reads(&argv.args[2..]),
+        // A root action runs under a `run` limit only when the limit names it, `run=root:NAME`.
+        Some("root") if next == Some("run") => argv
+            .args
+            .get(3)
+            .is_some_and(|name| programs.root_actions.contains(name)),
         Some(s) => RACK_PROTOCOL.contains(&s),
         None => true,
     };
@@ -792,6 +834,8 @@ mod tests {
         assert!("net=crates.io:443,github.com:443".parse::<Limit>().is_ok());
         assert!("run=cargo,/usr/bin/git".parse::<Limit>().is_ok());
         assert!("tools-deny=WebSearch,mcp__*".parse::<Limit>().is_ok());
+        assert!("run-deny=root:pkg-install".parse::<Limit>().is_ok());
+        assert!("run=cargo,root:pkg-install".parse::<Limit>().is_ok());
         for bad in [
             "fs-write=relative",
             "fs-read=/a/../b",
@@ -804,6 +848,9 @@ mod tests {
             "net=none,x.org:443",
             "net=example.org",
             "tools-deny=a b",
+            "run-deny=root:Bad_Name",
+            "run-deny=root:",
+            "fs-deny=root:x",
             "nope=x",
             "fs-write",
         ] {
@@ -1019,6 +1066,8 @@ mod tests {
                 ("Bash", json!({"command": "rack mode set open --for 1h"}), true),
                 ("Bash", json!({"command": "rack mode limit apply j7"}), false),
                 ("Bash", json!({"command": "rack mode limit remove net"}), true),
+                ("Bash", json!({"command": "rack root list"}), false),
+                ("Bash", json!({"command": "rack root run pkg --arg pkg=htop"}), true),
                 ("Bash", json!({}), true),
                 ("Read", json!({"file_path": t.p("proj/src/a.rs")}), false),
             ],
@@ -1042,6 +1091,17 @@ mod tests {
                 ("Bash", json!({"command": "echo x | /usr/local/bin/sudo tee /x"}), true),
                 ("Bash", json!({"command": "eval 'docker ps'"}), true),
                 ("Bash", json!({"command": "ls -la"}), false),
+            ],
+        );
+        check(
+            &t,
+            &["run=cargo,root:pkg".to_owned(), "run-deny=root:other".to_owned()],
+            Flavor::Unix,
+            &[
+                ("Bash", json!({"command": "rack root run pkg --arg pkg=htop"}), false),
+                ("Bash", json!({"command": "rack root run other"}), true),
+                ("Bash", json!({"command": "rack root run third"}), true),
+                ("Bash", json!({"command": "root"}), true),
             ],
         );
     }

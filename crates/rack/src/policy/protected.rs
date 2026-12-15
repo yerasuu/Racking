@@ -19,6 +19,11 @@ use super::paths::{self, Case};
 /// Programs that run something as another user. Flagged in any word position of a command.
 const ESCALATION: &[&str] = &["sudo", "su", "doas", "pkexec", "run0"];
 
+/// System files that decide who may run what as root (Unix): writing them is refused, reading is
+/// not. `/etc/sudoers` counts as a prefix, so `sudoers.d/`, `sudoers.tmp` and the like are covered.
+const SUDOERS: &str = "/etc/sudoers";
+const POLKIT_DIRS: &[&str] = &["/etc/polkit-1", "/usr/share/polkit-1"];
+
 /// `rack` subcommands that change who the worker is, what it may do or which binary runs: the owner's.
 const OWNER_COMMANDS: &[&str] = &["mode", "admin", "pause", "link", "unlink", "join", "update", "publish"];
 
@@ -367,6 +372,9 @@ impl Protected {
         if let Some(why) = name_rule(&written) {
             return Some(format!("{path} is {why}"));
         }
+        if access == Access::Write && !self.windows && privilege_file(&written) {
+            return Some(format!("{path} is {PRIVILEGE}"));
+        }
         if access == Access::Write && instruction_file(&written) {
             return Some(format!("{path} is {INSTRUCTIONS}"));
         }
@@ -377,6 +385,9 @@ impl Protected {
         let target = clean(resolved.as_str(), self.case, self.windows);
         if let Some(why) = name_rule(&target) {
             return Some(format!("{path} leads to {why}"));
+        }
+        if access == Access::Write && !self.windows && privilege_file(&target) {
+            return Some(format!("{path} leads to {PRIVILEGE}"));
         }
         if access == Access::Write && instruction_file(&target) {
             return Some(format!("{path} leads to {INSTRUCTIONS}"));
@@ -445,6 +456,7 @@ impl Protected {
             return Some(why);
         }
         let words = words(&text);
+        let raw_exe = rack_exe;
         let rack_exe = rack_exe.map(|e| clean_text(e, self.case, self.windows));
         for (i, w) in words.iter().enumerate() {
             let name = program_name(w);
@@ -455,6 +467,13 @@ impl Protected {
             if is_rack && let Some((sub, next)) = rack_subcommand(&words[i + 1..]) {
                 if sub == "mode" && tightens_or_reads(&words[i + 1..]) {
                     continue;
+                }
+                if sub == "root" && !root_shape(command, raw_exe) {
+                    return Some(
+                        "`rack root` runs only as one plain command, `rack root run NAME --arg KEY=VALUE...`: no \
+                         pipes, `;`, `&&`, substitutions or variables in front"
+                            .to_owned(),
+                    );
                 }
                 if OWNER_COMMANDS.contains(&sub) {
                     return Some(format!("`rack {sub}` is the owner's"));
@@ -478,6 +497,12 @@ impl Protected {
             if let Some(w) = words.iter().find(|w| binary(w)) {
                 return Some(format!("the command writes {w}, the rack binary or its neighbours"));
             }
+        }
+        if !self.windows
+            && writes(&text, &words)
+            && let Some(w) = words.iter().find(|w| privilege_file(w))
+        {
+            return Some(format!("the command writes {w}, {PRIVILEGE}"));
         }
         if let Some(w) = instruction_write(&text, &words) {
             return Some(format!("the command writes {w}, {INSTRUCTIONS}"));
@@ -604,6 +629,26 @@ pub(super) fn writes(text: &str, words: &[&str]) -> bool {
         || words
             .iter()
             .any(|w| WRITE_VERBS.contains(&program_name(w)) || (w.starts_with("-i") && words.contains(&"sed")))
+}
+
+/// The reason given for a write to the sudoers or polkit files.
+const PRIVILEGE: &str = "a file that decides who runs what as root (sudoers, polkit), which only the owner \
+                         changes, as root, outside the session (rack root setup prints what to install)";
+
+/// Whether `path` (cleaned, absolute) is a sudoers file or lies in a polkit rules directory.
+fn privilege_file(path: &str) -> bool {
+    path.starts_with(SUDOERS) || POLKIT_DIRS.iter().any(|d| under(path, d))
+}
+
+/// Whether a command line that names `rack root` is exactly one plain `rack root ...` argv: no
+/// shell syntax, no variables in front, `rack` by name or by this binary's path.
+fn root_shape(command: &str, rack_exe: Option<&str>) -> bool {
+    super::shell::parse(command).is_ok_and(|argv| {
+        let program = argv.args[0].as_str();
+        argv.env.is_empty()
+            && (program == "rack" || program == "rack.exe" || Some(program) == rack_exe)
+            && argv.args.get(1).is_some_and(|s| s == "root")
+    })
 }
 
 /// The reason given for a write to one of `INSTRUCTION_FILES`.
@@ -1216,6 +1261,46 @@ mod tests {
         ] {
             assert_eq!(p.bash(cmd, Some("/opt/rack/rack")), None, "{cmd}");
         }
+    }
+
+    #[test]
+    fn sudoers_and_polkit_may_be_read_but_not_written() {
+        let f = Fixture::new("protected-sudoers");
+        let p = unix(&f);
+        for path in [
+            "/etc/sudoers",
+            "/etc/sudoers.d/rack-pkg-install",
+            "/etc/sudoers.tmp",
+            "/etc/polkit-1/rules.d/49-x.rules",
+            "/usr/share/polkit-1/rules.d/x.rules",
+        ] {
+            assert!(p.file(path, &cwd(&f), Access::Write).is_some(), "write {path}");
+            assert_eq!(p.file(path, &cwd(&f), Access::Read), None, "read {path}");
+        }
+        for cmd in [
+            "echo 'me ALL=(ALL) NOPASSWD: ALL' >> /etc/sudoers.d/x",
+            "tee /etc/sudoers.d/x < /tmp/x",
+            "install -m 0440 /tmp/x /etc/sudoers.d/rack-x",
+            "rm /etc/polkit-1/rules.d/49-x.rules",
+        ] {
+            assert!(p.bash(cmd, Some("/opt/rack/rack")).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "cat /etc/sudoers",
+            "ls -la /etc/sudoers.d",
+            "cat /etc/polkit-1/rules.d/49-x.rules",
+        ] {
+            assert_eq!(p.bash(cmd, Some("/opt/rack/rack")), None, "{cmd}");
+        }
+        let win = Protected::new(&Sources {
+            flavor: Flavor::Windows,
+            ..sources(&f)
+        });
+        assert_eq!(
+            win.file("/etc/sudoers", &cwd(&f), Access::Write),
+            None,
+            "Unix files only"
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod limits;
 pub mod mode;
 pub mod paths;
 pub mod protected;
+pub mod root;
 pub mod shell;
 
 use std::collections::BTreeMap;
@@ -104,6 +105,8 @@ pub struct Policy {
     pub protected: Vec<PathBuf>,
     /// `[modes.NAME]`: named recipes for `rack mode set NAME`.
     pub recipes: BTreeMap<String, Recipe>,
+    /// `[root.actions.NAME]`: what `rack root run NAME` may run as root (decision #100).
+    pub root_actions: BTreeMap<root::ActionName, root::Action>,
 }
 
 /// A `[modes.NAME]` recipe: a base mode and the limits `rack mode set NAME` puts on it.
@@ -145,6 +148,8 @@ pub struct Profile {
     pub timeout_secs: Option<u64>,
     pub max_output_bytes: u64,
     pub returns: Vec<String>,
+    /// Root actions this profile lets `rack root run` use in modes `profile` and `supervised`.
+    pub root_actions: Vec<String>,
 }
 
 /// One command a profile may run: the exact absolute program and one anchored pattern per argument.
@@ -291,6 +296,8 @@ struct RawPolicy {
     protected: RawProtected,
     #[serde(default)]
     modes: BTreeMap<String, RawRecipe>,
+    #[serde(default)]
+    root: root::RawRoot,
 }
 
 #[derive(Deserialize)]
@@ -373,6 +380,8 @@ struct RawProfile {
     max_output_bytes: Option<u64>,
     #[serde(default)]
     returns: Vec<String>,
+    #[serde(default)]
+    root_actions: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -498,6 +507,8 @@ fn validate(raw: RawPolicy, path: &Path, state_dir: &Path, problems: &mut Vec<St
             recipes.insert(name, Recipe { base, limits: list });
         }
     }
+    let raw_root_names = raw.root.names();
+    let root_actions = root::validate(raw.root, problems);
     let mut profiles = BTreeMap::new();
     for (name, mut p) in raw.profiles {
         let label = format!("[profiles.{name}]");
@@ -515,6 +526,11 @@ fn validate(raw: RawPolicy, path: &Path, state_dir: &Path, problems: &mut Vec<St
             vars: &vars,
             problems,
         };
+        // Checked against the names as written, so one bad action does not also fail every
+        // profile that lists it.
+        for action in p.root_actions.iter().filter(|a| !raw_root_names.contains(a)) {
+            ctx.problem(format!("root_actions: `{action}` is not a [root.actions] name"));
+        }
         let profile = ctx.profile(p, &workdir, w.max_output_bytes, state.as_ref(), own.as_ref());
         profiles.insert(name, profile);
     }
@@ -530,6 +546,7 @@ fn validate(raw: RawPolicy, path: &Path, state_dir: &Path, problems: &mut Vec<St
         profiles,
         protected,
         recipes,
+        root_actions,
     }
 }
 
@@ -706,6 +723,7 @@ impl Ctx<'_> {
             timeout_secs: p.timeout_secs,
             max_output_bytes: p.max_output_bytes.unwrap_or(default_output),
             returns: p.returns,
+            root_actions: p.root_actions,
         }
     }
 }

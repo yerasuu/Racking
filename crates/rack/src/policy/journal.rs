@@ -162,7 +162,65 @@ impl Entry<'_> {
 /// The log could not be written; callers turn an allow into a deny then, so nothing is allowed
 /// without a trace.
 pub fn audit(path: &Path, entry: &Entry) -> Result<(), String> {
-    let line = format!("{}\n", entry.json(now()));
+    append(path, &entry.json(now()))
+}
+
+/// One line of the audit log for `rack root run` (decision #100): who asked, the action and its
+/// arguments, how it ended. Never the environment, never the action's output.
+pub struct RootEntry<'a> {
+    /// `refuse`, `allow` (written before the action runs) or `done`.
+    pub decision: &'a str,
+    pub action: &'a str,
+    /// `KEY=VALUE` as the worker gave them, each cut to `REASON_MAX`.
+    pub args: &'a [String],
+    /// The login name the action runs for.
+    pub user: Option<&'a str>,
+    pub job: Option<&'a str>,
+    pub from: Option<&'a str>,
+    pub profile: Option<&'a str>,
+    pub mode: &'a str,
+    pub exit: Option<i32>,
+    /// `exited`, `signalled`, `timed-out` or `not-configured`, for `done`.
+    pub status: Option<&'a str>,
+    pub truncated: Option<bool>,
+    pub duration_ms: Option<u64>,
+    pub reason: &'a str,
+}
+
+impl RootEntry<'_> {
+    fn json(&self, at: u64) -> Value {
+        let cut = |s: &str| s.chars().take(REASON_MAX).collect::<String>();
+        json!({
+            "at": at,
+            "source": "root",
+            "decision": self.decision,
+            "action": self.action,
+            "args": self.args.iter().take(32).map(|a| cut(a)).collect::<Vec<_>>(),
+            "user": self.user,
+            "job": self.job,
+            "from": self.from,
+            "profile": self.profile,
+            "mode": self.mode,
+            "exit": self.exit,
+            "status": self.status,
+            "truncated": self.truncated,
+            "duration_ms": self.duration_ms,
+            "reason": cut(self.reason),
+        })
+    }
+}
+
+/// Appends a `rack root` line to the log at `path`, rotating as `audit` does.
+///
+/// # Errors
+///
+/// The log could not be written; `rack root run` then runs nothing.
+pub fn audit_root(path: &Path, entry: &RootEntry) -> Result<(), String> {
+    append(path, &entry.json(now()))
+}
+
+fn append(path: &Path, value: &Value) -> Result<(), String> {
+    let line = format!("{value}\n");
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;

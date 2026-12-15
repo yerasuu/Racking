@@ -108,6 +108,20 @@ returns = ["stdout", "exit_code"]
 # [protected]
 # paths = ['/srv/secrets']
 
+# Root actions (`rack help root`, Linux): commands `rack root run NAME --arg KEY=VALUE` may run as
+# root through `sudo -n`, a fixed argv whose `{param}` elements take only the listed values. rack
+# installs nothing: `rack root setup NAME` prints the sudoers.d lines, which you review and install
+# as root yourself. Each line lets any program of your user run that exact command as root, and
+# installing a package runs its scripts as root: list only packages you trust. They run in modes
+# auto and open, in profile and supervised only for a profile with `root_actions = ["NAME"]`.
+#
+# [root.actions.pkg-install]
+# description = "Install a package from the reviewed list"
+# enabled = true
+# argv = ["/usr/bin/pacman", "-S", "--needed", "--noconfirm", "{pkg}"]
+# params.pkg = { allow = ["htop", "git", "ripgrep"] }
+# timeout_secs = 900
+#
 # Mode recipes: `rack mode set NAME` switches to `base` (off, profile, supervised, auto or open) and
 # replaces the limits in force with these (see `rack help mode`: fs-write, fs-read, fs-deny, run,
 # run-deny, net, tools-deny). NAME is 1 to 32 of a-z, 0-9 and -, never a mode's name. Limits only
