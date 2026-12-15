@@ -28,13 +28,14 @@ pub(crate) fn mode(layout: &Layout, args: &[String]) -> Result<()> {
         ["list"] => mode_cmd::list(layout),
         ["set", name] => mode_cmd::set(layout, name, for_, &limits),
         ["off"] => mode_cmd::set(layout, "off", for_, &[]),
+        ["narrow", name] => mode_cmd::narrow(layout, name),
         ["limit", "add", specs @ ..] => mode_cmd::limit(layout, &mode_cmd::LimitAction::Add(specs)),
         ["limit", "remove", spec] => mode_cmd::limit(layout, &mode_cmd::LimitAction::Remove(spec)),
         ["limit", "apply", job] => mode_cmd::limit_apply(layout, job, || connect(layout)),
         ["limit", "list"] => mode_cmd::limit(layout, &mode_cmd::LimitAction::List),
         ["limit", "clear"] => mode_cmd::limit(layout, &mode_cmd::LimitAction::Clear),
         _ => Err(RackError::Usage(
-            "expected one of: show, list, set NAME [--for DURATION] [--limit KIND=VALUE]..., off, \
+            "expected one of: show, list, set NAME [--for DURATION] [--limit KIND=VALUE]..., off, narrow MODE, \
              limit add KIND=VALUE..., limit apply JOB, limit remove KIND[=VALUE], limit list, limit clear"
                 .to_owned(),
         )),

@@ -10,6 +10,7 @@ pub mod hook;
 pub mod journal;
 pub mod limits;
 pub mod mode;
+pub mod mode_store;
 pub mod paths;
 pub mod protected;
 pub mod root;

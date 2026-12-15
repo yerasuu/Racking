@@ -60,6 +60,16 @@ impl Mode {
         }
     }
 
+    /// Whether `self` allows at most what `than` allows, whatever the policy says. Modes are only
+    /// partly ordered: `off` narrows every mode and every mode narrows `open`; `profile` narrows
+    /// `supervised` (the same profiles, with `no_profile` its own instead of `ask`). `auto` and the
+    /// profile modes do not narrow each other: a profile may allow what `auto`'s protected set
+    /// denies, and `auto` allows what no profile names.
+    #[must_use]
+    pub fn narrows(self, than: Mode) -> bool {
+        self == than || self == Mode::Off || than == Mode::Open || (self == Mode::Profile && than == Mode::Supervised)
+    }
+
     /// Whether the mode works from the profiles of `policy.toml`.
     #[must_use]
     pub fn uses_profiles(self) -> bool {
@@ -105,7 +115,7 @@ pub struct Stored {
 }
 
 /// How far in the future `set_at` may lie (clock skew) before the file counts as forged.
-const SKEW_SECS: u64 = 300;
+pub(crate) const SKEW_SECS: u64 = 300;
 
 /// The mode in force now, and why when it is not the one stored.
 #[derive(Debug, PartialEq, Eq)]
@@ -273,6 +283,17 @@ pub fn plan(mode: Mode, for_secs: Option<u64>, now: u64, before: Mode) -> Result
     Ok(stored)
 }
 
+/// `list` plus `more`, without repeating a limit already there.
+#[must_use]
+pub fn merge(mut list: Vec<Limit>, more: Vec<Limit>) -> Vec<Limit> {
+    for l in more {
+        if !list.iter().any(|old| old.same(&l)) {
+            list.push(l);
+        }
+    }
+    list
+}
+
 /// How long a writer of `mode.json` waits for another one to finish.
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -293,6 +314,15 @@ pub fn lock(dir: &Path) -> Result<std::fs::File, String> {
     let file = opts
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    wait_lock(file, &path)
+}
+
+/// Locks `file` (standing for `path` in messages), waiting `LOCK_WAIT` for another holder.
+///
+/// # Errors
+///
+/// Another writer held it for `LOCK_WAIT`, or it cannot be locked.
+pub(crate) fn wait_lock(file: std::fs::File, path: &Path) -> Result<std::fs::File, String> {
     let start = std::time::Instant::now();
     loop {
         match file.try_lock() {
@@ -322,6 +352,23 @@ pub fn lock(dir: &Path) -> Result<std::fs::File, String> {
 pub fn write(path: &Path, stored: &Stored) -> Result<(), String> {
     let text = serde_json::to_string(stored).map_err(|e| e.to_string())?;
     journal::write_private(path, &text)
+}
+
+/// Writes the system install's `mode.json` (as root): a temp file next to it, synced, made mode
+/// 644 so the worker can read it, renamed over it and the directory synced, so a reader never sees
+/// half a file and a crash leaves the old one or the new one. Root writes it, so root owns it.
+/// Callers hold the lock.
+///
+/// # Errors
+///
+/// The file could not be written.
+pub fn write_shared(path: &Path, stored: &Stored) -> Result<(), String> {
+    let text = serde_json::to_string(stored).map_err(|e| e.to_string())?;
+    journal::write_atomic(path, &text, 0o644)?;
+    match path.parent() {
+        Some(dir) => crate::platform::sync_dir(dir).map_err(|e| format!("cannot sync {}: {e}", dir.display())),
+        None => Ok(()),
+    }
 }
 
 /// `30m`, `2h`, `1d`, `90s`: a positive whole number and one unit.

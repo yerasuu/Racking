@@ -89,7 +89,7 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
     opts.positionals(0, "no arguments besides options")?;
     // Needed even with --spool: the lock and the mode live there.
     let config_dir = layout.state_dir()?;
-    let mode_file = layout.mode_file()?;
+    let mode_store = layout.mode_store()?;
     let settings = config::daemon_settings(layout)?;
     let spool = match opts.value("spool") {
         Some(dir) => PathBuf::from(dir),
@@ -100,7 +100,7 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
         client: &client,
         layout,
         config_dir,
-        mode_file: &mode_file,
+        mode_store: &mode_store,
         spool_root: &spool,
         mode: if opts.flag("once") {
             crate::daemon::Mode::Once

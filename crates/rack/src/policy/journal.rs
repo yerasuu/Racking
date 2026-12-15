@@ -77,6 +77,16 @@ pub fn write_active(path: &Path, active: &Active) -> Result<(), String> {
 ///
 /// The file could not be written.
 pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
+    write_atomic(path, text, 0o600)
+}
+
+/// Replaces `path` with `text` atomically: a temp file created private, synced, given `mode` (Unix
+/// permission bits; nothing on Windows) and renamed over `path`.
+///
+/// # Errors
+///
+/// The file could not be written.
+pub fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
     // One temp file per process and write, so two writers never share (and truncate) one.
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
@@ -92,6 +102,9 @@ pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
         let mut f = private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
+        if mode != 0o600 {
+            crate::platform::set_mode(&tmp, mode)?;
+        }
         fs::rename(&tmp, path)
     };
     write().map_err(|e| format!("cannot write {}: {e}", path.display()))
@@ -155,6 +168,42 @@ impl Entry<'_> {
 /// without a trace.
 pub fn audit(path: &Path, entry: &Entry) -> Result<(), String> {
     append(path, &entry.json(now()))
+}
+
+/// `audit` for root in a system install, whose log lies in the worker's directory, which the
+/// worker can write: never through a link, never into a file the worker does not own, and a new
+/// log is created (never through a link) and handed to the worker so it can still append. It does
+/// not rotate; the worker's next line does.
+///
+/// # Errors
+///
+/// The log could not be written, or is not the worker's plain file.
+pub fn audit_for(path: &Path, entry: &Entry, worker_uid: u32) -> Result<(), String> {
+    let line = format!("{}\n", entry.json(now()));
+    let write = || -> std::io::Result<()> {
+        let mut f = match private(OpenOptions::new().append(true).create_new(true)).open(path) {
+            Ok(f) => {
+                crate::platform::give_to(&f, worker_uid)?;
+                f
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(path)?;
+                if !meta.is_file() || crate::platform::file_uid(&meta).is_some_and(|u| u != worker_uid) {
+                    return Err(std::io::Error::other(format!(
+                        "not a plain file of the worker (uid {worker_uid})"
+                    )));
+                }
+                let f = OpenOptions::new().append(true).open(path)?;
+                if crate::platform::file_id(&f.metadata()?) != crate::platform::file_id(&meta) {
+                    return Err(std::io::Error::other("it was replaced while being opened"));
+                }
+                f
+            }
+            Err(e) => return Err(e),
+        };
+        f.write_all(line.as_bytes())
+    };
+    write().map_err(|e| format!("cannot write the audit log {}: {e}", path.display()))
 }
 
 /// One line of the audit log for `rack root run` (decision #100): who asked, the action and its
@@ -246,6 +295,29 @@ fn rotate(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::policy::tests::Fixture;
+
+    /// Root's lines in the worker's log: a new log is the worker's, a link or someone else's file is
+    /// refused. This test's uid stands for the worker (a real chown needs root).
+    #[cfg(unix)]
+    #[test]
+    fn root_appends_to_the_workers_log_only_through_no_link() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new("audit-for");
+        let log = audit_path(&f.conf);
+        let me = fs::metadata(&f.conf).expect("dir").uid();
+        audit_for(&log, &entry("first"), me).expect("new log");
+        audit_for(&log, &entry("second"), me).expect("append");
+        let text = fs::read_to_string(&log).expect("log");
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert_eq!(fs::metadata(&log).expect("meta").uid(), me);
+        let err = audit_for(&log, &entry("x"), me + 1).expect_err("not the worker's");
+        assert!(err.contains("not a plain file of the worker"), "{err}");
+        let other = f.conf.join("elsewhere.log");
+        fs::rename(&log, &other).expect("move");
+        std::os::unix::fs::symlink(&other, &log).expect("link");
+        assert!(audit_for(&log, &entry("x"), me).is_err(), "never through a link");
+        assert_eq!(fs::read_to_string(&other).expect("other").lines().count(), 2);
+    }
 
     fn entry(reason: &str) -> Entry<'_> {
         Entry {

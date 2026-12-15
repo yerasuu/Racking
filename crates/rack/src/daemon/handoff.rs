@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use rack::client::{Client, Job, RackError};
 use rack::policy::journal::{self, Entry};
-use rack::policy::mode;
+use rack::policy::mode_store::ModeStore;
 
 use super::{Spool, closed};
 use crate::listen::{Inbox, Sent};
@@ -168,8 +168,8 @@ impl Attempts {
 pub struct Ctx<'a> {
     pub client: &'a Client,
     pub config_dir: &'a Path,
-    /// `Layout::mode_file`: the worker's mode, which is not in `config_dir` in a system install.
-    pub mode_file: &'a Path,
+    /// `Layout::mode_store`: the worker's mode, which is not in `config_dir` in a system install.
+    pub mode_store: &'a ModeStore,
     pub me: &'a str,
     pub role: Option<&'a str>,
     /// `daemon_inject_main` of rack.conf.
@@ -181,7 +181,7 @@ pub struct Ctx<'a> {
 impl Ctx<'_> {
     /// Why nothing may be written into a session now, if anything.
     fn hold(&self) -> Option<&'static str> {
-        if super::mode_is_off(self.mode_file) {
+        if super::mode_is_off(self.mode_store) {
             Some("mode_off")
         } else if self.role == Some("main") && !self.inject_main {
             Some("main_no_inject")
@@ -204,7 +204,7 @@ impl Ctx<'_> {
     }
 
     fn audit(&self, job: &Job, decision: &str, reason: &str) {
-        let mode = mode::read(self.mode_file, journal::now()).mode;
+        let mode = self.mode_store.read(journal::now()).mode;
         let entry = Entry {
             source: "daemon",
             decision,
@@ -554,11 +554,11 @@ mod tests {
         fs::create_dir_all(&dir).expect("dir");
         // Never called on this path: a port nothing listens on.
         let client = Client::new("http://127.0.0.1:9", "t0k").expect("client");
-        let mode_file = mode::mode_path(&dir);
+        let mode_store = ModeStore::user_in(&dir);
         let ctx = Ctx {
             client: &client,
             config_dir: &dir,
-            mode_file: &mode_file,
+            mode_store: &mode_store,
             me: "windows",
             role: None,
             inject_main: false,
@@ -574,7 +574,7 @@ mod tests {
             assert!(Handoff::default().limits(&ctx, &job, &mut a, &dir.join("j7.attempts.json")));
             assert_eq!(a.limits.as_deref(), Some("ignored"));
         }
-        assert!(!mode::mode_path(&dir).exists(), "nothing applied");
+        assert!(!rack::policy::mode::mode_path(&dir).exists(), "nothing applied");
         let audit = fs::read_to_string(journal::audit_path(&dir)).expect("audit");
         assert_eq!(audit.matches("\"limits-ignored\"").count(), 2, "{audit}");
         assert!(

@@ -139,7 +139,8 @@ pub(in crate::policy) fn program_name(word: &str) -> &str {
 }
 
 /// Whether `rack mode ...` (the words after `rack`) only reads the mode or adds limits, which only
-/// tightens: `mode show`, `mode list`, `mode limit list`, `mode limit add ...`, `mode limit apply JOB`.
+/// tightens: `mode show`, `mode list`, `mode narrow MODE`, `mode limit list`, `mode limit add ...`,
+/// `mode limit apply JOB`.
 pub(super) fn tightens_or_reads(rest: &[&str]) -> bool {
     rest.iter()
         .position(|w| *w == "mode")
@@ -151,7 +152,7 @@ pub(in crate::policy) fn mode_tightens_or_reads<S: AsRef<str>>(after_mode: &[S])
     let word = |i: usize| after_mode.get(i).map(AsRef::as_ref);
     matches!(
         (word(0), word(1)),
-        (Some("show" | "list"), _) | (Some("limit"), Some("list" | "add" | "apply"))
+        (Some("show" | "list" | "narrow"), _) | (Some("limit"), Some("list" | "add" | "apply"))
     )
 }
 

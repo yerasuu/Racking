@@ -125,7 +125,12 @@ fn the_worker_gets_the_system_install_and_ignores_its_environment() {
         );
         return;
     }
-    assert!(show.starts_with("mode: auto\n"), "{show}");
+    assert!(
+        show.starts_with("mode: off\n"),
+        "no mode.json is off in a system install: {show}"
+    );
+    assert!(line(&show, "reason:").contains("does not exist"), "{show}");
+    assert_eq!(line(&show, "overlay:"), "overlay: none", "{show}");
     assert_eq!(
         line(&show, "install:"),
         "install: system (worker rack-worker, sudo actions)",
@@ -247,4 +252,91 @@ fn a_broken_install_is_mode_off_everywhere() {
     // An unparsable file is broken the same way.
     t.install(t.uid, "sudo = \"actions\"\nsudoers = \"ALL\"\n");
     assert!(line(&t.show(), "install:").contains("unknown field"));
+}
+
+#[test]
+fn root_sets_the_owners_mode_and_the_worker_only_narrows_it() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    // This test's uid is both the test root and the worker, so `rack` runs as root here; the
+    // worker's refusals are unit tests (`policy::mode_store`, `mode_cmd`).
+    let t = Tree::new("mode-store");
+    t.install(t.uid, "sudo = \"actions\"\n");
+    let state = t.root.join("var/lib/rack");
+    fs::create_dir_all(&state).expect("state dir");
+    chmod(&state, 0o700);
+    let run = |args: &[&str]| {
+        let out = t.rack(args);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {text}");
+        text
+    };
+    // Only changes that tighten run here: this test may itself run inside Claude Code.
+    run(&["mode", "off"]);
+    let mode_json = t.root.join("etc/rack/mode.json");
+    assert_eq!(fs::metadata(&mode_json).expect("mode.json").mode() & 0o777, 0o644);
+    assert!(t.show().starts_with("mode: off\n"));
+    t.root_file(
+        "etc/rack/mode.json",
+        r#"{"mode":"supervised","set_at":1,"limits":[{"kind":"net","values":["none"]}]}"#,
+    );
+    let show = t.show();
+    assert!(show.starts_with("mode: supervised\n"), "{show}");
+    assert_eq!(line(&show, "overlay:"), "overlay: none", "{show}");
+    let audit = fs::read_to_string(state.join("policy-audit.log")).expect("audit");
+    assert!(audit.contains(r#""decision":"set""#), "{audit}");
+    assert_eq!(
+        fs::metadata(state.join("policy-audit.log")).expect("audit").uid(),
+        t.uid
+    );
+
+    let err = t.rack(&["mode", "narrow", "auto"]);
+    assert_eq!(err.status.code(), Some(1), "auto does not narrow supervised");
+    run(&["mode", "narrow", "profile"]);
+    assert!(t.show().starts_with("mode: profile\n"));
+    assert!(!state.join("limits.json").exists(), "root narrows the owner's file");
+
+    // The worker's overlay, written by hand as the worker would: off narrows everything.
+    fs::write(
+        state.join("limits.json"),
+        r#"{"mode":"off","limits":[{"kind":"tools-deny","values":["WebSearch"]}],"set_at":1}"#,
+    )
+    .expect("overlay");
+    chmod(&state.join("limits.json"), 0o600);
+    let show = t.show();
+    assert!(show.starts_with("mode: off\n"), "{show}");
+    assert_eq!(
+        line(&show, "overlay:"),
+        "overlay: narrowing (mode off; limits tools-deny=WebSearch)",
+        "{show}"
+    );
+    chmod(&state.join("limits.json"), 0o666);
+    let show = t.show();
+    assert!(
+        show.starts_with("mode: profile\n"),
+        "an overlay others may write is ignored: {show}"
+    );
+    assert!(line(&show, "overlay:").starts_with("overlay: ignored ("), "{show}");
+    assert!(show.contains("rack: warning: "), "{show}");
+    chmod(&state.join("limits.json"), 0o600);
+
+    // Root's next change folds the overlay in and removes it.
+    run(&["mode", "limit", "add", "run-deny=curl"]);
+    assert!(!state.join("limits.json").exists());
+    let show = t.show();
+    assert!(show.starts_with("mode: off\n"), "{show}");
+    let limits = run(&["mode", "limit", "list"]);
+    for l in ["net=none", "tools-deny=WebSearch", "run-deny=curl"] {
+        assert!(limits.contains(l), "{limits}");
+    }
+    // A mode.json that is not root's file is off.
+    chmod(&mode_json, 0o664);
+    let show = t.show();
+    assert!(show.starts_with("mode: off\n"), "{show}");
+    assert!(line(&show, "reason:").contains("chmod go-w"), "{show}");
 }

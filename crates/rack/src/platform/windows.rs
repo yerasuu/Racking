@@ -62,6 +62,14 @@ pub fn hard_link_id(_meta: &Metadata) -> Option<(u64, u64)> {
     None
 }
 
+pub fn file_id(_meta: &Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+pub fn give_to(_file: &File, _uid: u32) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }

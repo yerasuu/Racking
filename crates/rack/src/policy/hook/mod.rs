@@ -520,7 +520,7 @@ fn rack(args: &[String], cwd: &str, scope: &Scope) -> Verdict {
     }
     if sub == "mode" && !super::protected::mode_tightens_or_reads(&args[1..]) {
         return Verdict::Deny(
-            "of rack mode, a worker runs show, list, limit list, limit add and limit apply only".to_owned(),
+            "of rack mode, a worker runs show, list, narrow, limit list, limit add and limit apply only".to_owned(),
         );
     }
     if sub == "root" {

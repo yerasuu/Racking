@@ -66,6 +66,14 @@ pub fn hard_link_id(meta: &Metadata) -> Option<(u64, u64)> {
     (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
 }
 
+pub fn file_id(meta: &Metadata) -> Option<(u64, u64)> {
+    Some((meta.dev(), meta.ino()))
+}
+
+pub fn give_to(file: &File, uid: u32) -> io::Result<()> {
+    std::os::unix::fs::fchown(file, Some(uid), None)
+}
+
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
@@ -267,6 +275,21 @@ mod tests {
         fs::hard_link(&a, &b).expect("link");
         let id = hard_link_id(&fs::metadata(&a).expect("meta")).expect("linked");
         assert_eq!(hard_link_id(&fs::metadata(&b).expect("meta")), Some(id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_id_tells_files_apart_and_a_file_is_given_to_its_own_owner() {
+        let dir = temp("ids");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "x").expect("a");
+        fs::write(&b, "x").expect("b");
+        let opened = File::open(&a).expect("open");
+        let id = |p: &Path| file_id(&fs::symlink_metadata(p).expect("meta"));
+        assert_eq!(file_id(&opened.metadata().expect("meta")), id(&a));
+        assert_ne!(id(&a), id(&b));
+        let uid = file_uid(&opened.metadata().expect("meta")).expect("uid");
+        give_to(&opened, uid).expect("chown to itself");
         let _ = fs::remove_dir_all(&dir);
     }
 

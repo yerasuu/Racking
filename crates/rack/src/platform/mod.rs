@@ -117,6 +117,23 @@ pub fn hard_link_id(meta: &Metadata) -> Option<(u64, u64)> {
     imp::hard_link_id(meta)
 }
 
+/// `(device, inode)` of any file, to tell that the file opened is the one inspected before (a
+/// link swapped in between would differ); `None` on Windows, where std has no file id.
+#[must_use]
+pub fn file_id(meta: &Metadata) -> Option<(u64, u64)> {
+    imp::file_id(meta)
+}
+
+/// Gives an open file to `uid` (its group unchanged): root writing a new file in the worker's
+/// directory hands it over, so the worker can still append to it. Does nothing on Windows.
+///
+/// # Errors
+///
+/// The owner could not be changed (not root, say).
+pub fn give_to(file: &File, uid: u32) -> io::Result<()> {
+    imp::give_to(file, uid)
+}
+
 /// Makes a rename in `dir` durable. Windows cannot open a directory as a file; NTFS journals the
 /// rename itself, so it does nothing there.
 ///

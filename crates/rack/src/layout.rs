@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::client::{RackError, Result, with_suffix};
 use crate::platform::{self, ConfigBase};
 use crate::policy::mode::Effective;
+use crate::policy::mode_store::{ModeStore, Reading};
 
 pub use facts::SystemRoot;
 
@@ -26,6 +27,9 @@ pub const POLICY_FILE: &str = "policy.toml";
 /// The worker's mode (`rack mode`), and the lock every writer of it holds.
 pub const MODE_FILE: &str = "mode.json";
 pub const MODE_LOCK: &str = "mode.json.lock";
+/// The worker's own narrowing of the system install's mode (`policy::mode_store`), in its state
+/// directory: it may only make the owner's `mode.json` stricter.
+pub const MODE_OVERLAY: &str = "limits.json";
 /// The server URL and the agent's token.
 pub const RACK_CONF: &str = "rack.conf";
 /// Cursors and saved links of `rack` itself.
@@ -172,6 +176,7 @@ enum Detail {
     User,
     System {
         worker_user: String,
+        worker_uid: u32,
         environment: Option<String>,
         /// Why `install.toml`'s `sudo = "full"` was cut to actions.
         refused: Option<String>,
@@ -243,6 +248,7 @@ impl Layout {
                     overrides: Overrides::default(),
                     detail: Detail::System {
                         worker_user: install.worker_user,
+                        worker_uid: install.worker_uid,
                         environment: install.environment,
                         refused,
                     },
@@ -448,6 +454,27 @@ impl Layout {
         Ok(self.policy_dir()?.join(MODE_LOCK))
     }
 
+    /// Where the worker's mode is read and written: the user install's `mode.json` as always, or
+    /// the system install's root-owned `mode.json` with the worker's narrowing overlay
+    /// (`MODE_OVERLAY` in the state directory). The only way to the mode files.
+    ///
+    /// # Errors
+    ///
+    /// No config directory could be found, or the install is broken.
+    pub fn mode_store(&self) -> Result<ModeStore> {
+        let file = self.mode_file()?;
+        match (&self.detail, &self.owner_writes) {
+            (Detail::System { worker_uid, .. }, Trust::Root(root)) => Ok(ModeStore::system(
+                file,
+                self.state_dir()?.join(MODE_OVERLAY),
+                root.clone(),
+                *worker_uid,
+                platform::effective_uid(),
+            )),
+            _ => Ok(ModeStore::user(file)),
+        }
+    }
+
     /// The worker's mode now. A broken install is `off`, its reason the install's, as a damaged
     /// `mode.json` is (`policy::mode::read`): nobody can tell what the owner chose.
     ///
@@ -455,13 +482,25 @@ impl Layout {
     ///
     /// The user install has no config directory (no mode was ever set there).
     pub fn mode(&self, now: u64) -> Result<Effective> {
+        self.mode_reading(now).map(|r| r.effective)
+    }
+
+    /// `mode`, with what the system install's overlay did to it.
+    ///
+    /// # Errors
+    ///
+    /// The user install has no config directory (no mode was ever set there).
+    pub fn mode_reading(&self, now: u64) -> Result<Reading> {
         if let Detail::Broken(why) = &self.detail {
-            return Ok(Effective::fallback(
-                crate::policy::mode::Mode::Off,
-                format!("the system install is broken ({why})"),
-            ));
+            return Ok(Reading {
+                effective: Effective::fallback(
+                    crate::policy::mode::Mode::Off,
+                    format!("the system install is broken ({why})"),
+                ),
+                overlay: None,
+            });
         }
-        Ok(crate::policy::mode::read(&self.mode_file()?, now))
+        Ok(self.mode_store()?.reading(now))
     }
 
     /// The default `rack.conf`; `RACK_CONFIG` (see `rack_config`) is read before it.

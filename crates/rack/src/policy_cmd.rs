@@ -14,7 +14,8 @@ use rack::layout::{Dirs, Layout, Trust};
 use rack::policy::decide::{self, Deny, Grant, JobFacts, Limits};
 use rack::policy::hook::{self, Context, Layers, Verdict};
 use rack::policy::journal::{self, Active, Entry};
-use rack::policy::mode::{self, Effective, Mode};
+use rack::policy::mode::{Effective, Mode};
+use rack::policy::mode_store::ModeStore;
 use rack::policy::protected::{FLAVOR, Protected, Sources};
 use rack::policy::{self, Policy, Problems};
 
@@ -29,9 +30,9 @@ pub(crate) struct Files {
     pub(crate) policy: PathBuf,
     /// The state directory: audit log and active profile.
     pub(crate) dir: PathBuf,
-    /// `mode.json`, next to its lock: in the state directory of the user install, in the root
-    /// directory of the system one.
-    pub(crate) mode: PathBuf,
+    /// The worker's mode: `mode.json` in the user install's config directory, or the system
+    /// install's root `mode.json` with the worker's overlay.
+    pub(crate) store: ModeStore,
     /// The rule `policy` must pass.
     pub(crate) trust: Trust,
     pub(crate) dirs: Dirs,
@@ -48,7 +49,7 @@ impl Files {
         Ok(Self {
             policy: layout.policy_file()?,
             dir,
-            mode: layout.mode_file()?,
+            store: layout.mode_store()?,
             trust: layout.owner_writes().clone(),
             dirs: layout.dirs(),
         })
@@ -58,7 +59,7 @@ impl Files {
     #[cfg(test)]
     pub(crate) fn in_dir(policy: PathBuf, dir: PathBuf) -> Self {
         Self {
-            mode: dir.join(rack::layout::MODE_FILE),
+            store: ModeStore::user_in(&dir),
             policy,
             dir,
             trust: Trust::OwnerPrivate,
@@ -75,12 +76,22 @@ impl Files {
         policy::load_optional(&self.policy, &self.dir, &self.trust)
     }
 
+    /// Root in a system install writes the log in the worker's directory, so never through a link
+    /// and leaving it the worker's (`journal::audit_for`).
     pub(crate) fn audit(&self, entry: &Entry) -> std::result::Result<(), String> {
-        journal::audit(&journal::audit_path(&self.dir), entry)
+        let path = journal::audit_path(&self.dir);
+        match self.store.audit_owner() {
+            Some(worker) => journal::audit_for(&path, entry, worker),
+            None => journal::audit(&path, entry),
+        }
     }
 
     pub(crate) fn mode(&self) -> Effective {
-        mode::read(&self.mode, journal::now())
+        self.mode_at(journal::now())
+    }
+
+    pub(crate) fn mode_at(&self, now: u64) -> Effective {
+        self.store.read(now)
     }
 
     /// The protected set of `auto`, with the owner's `[protected]` additions when the policy has any.

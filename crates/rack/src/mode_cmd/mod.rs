@@ -9,6 +9,11 @@ use rack::client::{Client, Job, RackError, Result, job_id};
 use rack::policy::journal::{self, Entry};
 use rack::policy::limits::{Kind, Limit};
 use rack::policy::mode::{self, Mode, Stored};
+use rack::policy::mode_store::Writer;
+
+mod narrow;
+
+pub use narrow::narrow;
 
 use crate::pairing;
 use crate::policy_cmd::Files;
@@ -39,7 +44,8 @@ const CONFIRM_WAIT: Duration = Duration::from_secs(120);
 pub fn show(layout: &Layout) -> Result<()> {
     let now = journal::now();
     // Not through `Files`: a broken install has no files, and still shows its mode (off) and why.
-    let m = layout.mode(now)?;
+    let reading = layout.mode_reading(now)?;
+    let m = reading.effective;
     rack::outln!("mode: {}", m.mode);
     if let Some(r) = &m.recipe {
         out(&format!("recipe: {r}"));
@@ -74,6 +80,9 @@ pub fn show(layout: &Layout) -> Result<()> {
     out(&layout.install_line());
     if let Some(why) = layout.sudo_refused() {
         out(&format!("sudo: full refused ({why}), so actions only"));
+    }
+    if let Some(overlay) = &reading.overlay {
+        out(&overlay.line());
     }
     Ok(())
 }
@@ -209,20 +218,32 @@ pub(crate) fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Re
             Err(e) => return refuse(format!("`{item}`: {e}")),
         }
     }
-    let path = &files.mode;
+    if files.store.writer() == Writer::Worker {
+        let n = narrow::Narrowing {
+            mode: off.then_some(Mode::Off),
+            limits: added,
+            decision: "limit-apply",
+            what: format!("limit apply {} from {} (main)", job.id, job.from),
+            job: Some((&job.id, &job.from)),
+        };
+        return Ok(match narrow::overlay(files, n, now)? {
+            None => format!("limits: already in force, nothing changed ({})", job.id),
+            Some(done) => format!(
+                "limits: {}{}, applied from {} by {} (the worker's overlay)",
+                done.limits(),
+                if done.to_mode.is_some() { ", mode off" } else { "" },
+                job.id,
+                job.from
+            ),
+        });
+    }
     let _lock = lock(files)?;
-    let stored = mode::load(path, now)
+    let mut stored = files
+        .store
+        .load(now)
         .map_err(|why| RackError::Local(format!("limit apply {}: refused, {why}; nothing changed", job.id)))?;
-    let mut stored = stored.unwrap_or(Stored {
-        mode: Mode::Auto,
-        set_at: now,
-        expires_at: None,
-        then: None,
-        limits: Vec::new(),
-        recipe: None,
-    });
     let before: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
-    let was_off = mode::read(path, now).mode == Mode::Off;
+    let was_off = files.mode_at(now).mode == Mode::Off;
     stored.limits = merged(std::mem::take(&mut stored.limits), added);
     let after: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
     let to_off = off && !was_off;
@@ -323,13 +344,8 @@ fn parse_limits(specs: &[&str]) -> Result<Vec<Limit>> {
 }
 
 /// `list` plus `more`, without repeating a limit already there.
-fn merged(mut list: Vec<Limit>, more: Vec<Limit>) -> Vec<Limit> {
-    for l in more {
-        if !list.iter().any(|old| old.same(&l)) {
-            list.push(l);
-        }
-    }
-    list
+fn merged(list: Vec<Limit>, more: Vec<Limit>) -> Vec<Limit> {
+    mode::merge(list, more)
 }
 
 /// What a change writes, and whether it loosens anything (which the agent may not do).
@@ -374,7 +390,7 @@ fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str
     }
     #[cfg(test)]
     tests::widen_race();
-    mode::write(&files.mode, &change.stored).map_err(RackError::Local)?;
+    files.store.save(&change.stored).map_err(RackError::Local)?;
     Ok(change.done)
 }
 
@@ -390,6 +406,7 @@ fn set_with(
     under_claude: Option<String>,
     confirm: impl FnOnce(&str) -> Result<bool>,
 ) -> Result<()> {
+    files.store.require_owner(&format!("set {name}"))?;
     let extra = parse_limits(limit_specs)?;
     let secs = for_.map(mode::parse_duration).transpose().map_err(RackError::Usage)?;
     let refuse_inside = |p: &Planned| -> Result<()> {
@@ -487,37 +504,26 @@ fn plan_set(files: &Files, name: &str, secs: Option<u64>, extra: &[Limit], now: 
     })
 }
 
-/// The `mode.json` lock, held by every writer from its read to its write.
-fn lock(files: &Files) -> Result<std::fs::File> {
-    let dir = files
-        .mode
-        .parent()
-        .ok_or_else(|| RackError::Local(format!("{} has no directory", files.mode.display())))?;
-    files.dirs.check(dir)?;
-    mode::lock(dir).map_err(RackError::Local)
+/// The mode's locks (`ModeStore::lock`), held by every writer from its read to its write.
+fn lock(files: &Files) -> Result<rack::policy::mode_store::StoreLock> {
+    files.store.lock(files.dirs)
 }
 
 /// `limit add|remove|list|clear` on the stored mode: adding only tightens, so the agent may do it;
 /// removing loosens, so only the owner does, outside Claude Code.
 fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Option<String>) -> Result<()> {
-    let path = &files.mode;
+    if files.store.writer() == Writer::Worker {
+        return narrow::limit_as_worker(files, action, now);
+    }
     let _lock = match action {
         LimitAction::List => None,
         _ => Some(lock(files)?),
     };
-    let stored = mode::load(path, now).map_err(|why| {
+    let mut stored = files.store.load(now).map_err(|why| {
         RackError::Local(format!(
             "{why}; the mode is off until the owner sets it (rack mode set NAME)"
         ))
     })?;
-    let mut stored = stored.unwrap_or(Stored {
-        mode: Mode::Auto,
-        set_at: now,
-        expires_at: None,
-        then: None,
-        limits: Vec::new(),
-        recipe: None,
-    });
     let before: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
     let (decision, raises, what) = match action {
         LimitAction::List => {
@@ -897,6 +903,146 @@ mod tests {
         assert!(err.to_string().contains("Claude Code session"), "{err}");
         let err = set_with(&files, "nope", None, &[], now, None, |_| Ok(true)).expect_err("unknown");
         assert!(matches!(err, RackError::Usage(_)), "{err}");
+    }
+
+    /// A system install on a fabricated `/` owned by this test's uid, which stands for root; the
+    /// worker is another uid, so the same files are seen by root's and by the worker's writer.
+    #[cfg(unix)]
+    #[test]
+    fn in_a_system_install_only_root_sets_and_the_worker_only_narrows() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        use rack::layout::{Dirs, SystemRoot, Trust};
+        use rack::policy::mode_store::ModeStore;
+
+        if !cfg!(debug_assertions) {
+            return; // SystemRoot::from_env honours a test root only in a debug build.
+        }
+        let d = Dir::new("system");
+        let top = fs::canonicalize(&d.0).expect("canonical");
+        let (etc, state) = (top.join("etc/rack"), top.join("var/lib/rack"));
+        fs::create_dir_all(&etc).expect("etc");
+        fs::create_dir_all(&state).expect("state");
+        for dir in [&top, &top.join("etc"), &etc] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let me = fs::metadata(&top).expect("top").uid();
+        let root = SystemRoot::from_env(&|name| match name {
+            "RACK_TEST_ROOT" => Some(top.clone().into()),
+            "RACK_TEST_ROOT_UID" => Some(me.to_string().into()),
+            _ => None,
+        });
+        let files = |euid: u32| Files {
+            policy: etc.join("policy.toml"),
+            dir: state.clone(),
+            store: ModeStore::system(
+                etc.join("mode.json"),
+                state.join("limits.json"),
+                root.clone(),
+                me,
+                Some(euid),
+            ),
+            trust: Trust::Root(root.clone()),
+            dirs: Dirs::Installed,
+        };
+        let (owner, worker) = (files(me), files(me + 1));
+        let now = journal::now();
+        let inside = || Some("CLAUDECODE is set".to_owned());
+        assert_eq!(worker.mode().mode, Mode::Off, "no mode.json yet");
+
+        set_with(&owner, "auto", None, &[], now, None, |_| panic!("asked")).expect("root sets");
+        assert_eq!(fs::metadata(etc.join("mode.json")).expect("mode").mode() & 0o777, 0o644);
+        assert_eq!(worker.mode().mode, Mode::Auto);
+        let err = set_with(&worker, "off", None, &[], now, None, |_| panic!("asked")).expect_err("worker");
+        assert!(
+            err.to_string().contains("run it with sudo from your own terminal"),
+            "{err}"
+        );
+        let written = fs::read(etc.join("mode.json")).expect("mode");
+
+        let err = narrow::narrow_with(&worker, "supervised", now).expect_err("not narrower than auto");
+        assert!(err.to_string().contains("does not narrow"), "{err}");
+        assert!(matches!(
+            narrow::narrow_with(&worker, "open", now),
+            Err(RackError::Usage(_))
+        ));
+        limit_with(&worker, &LimitAction::Add(&["net=none"]), now, inside()).expect("add");
+        for action in [LimitAction::Remove("net"), LimitAction::Clear] {
+            let err = limit_with(&worker, &action, now, None).expect_err("the owner's");
+            assert!(err.to_string().contains("sudo rack mode limit"), "{err}");
+        }
+        narrow::narrow_with(&worker, "off", now).expect("off narrows");
+        narrow::narrow_with(&worker, "off", now).expect("already");
+        assert_eq!(
+            fs::read(etc.join("mode.json")).expect("mode"),
+            written,
+            "the owner's file is untouched"
+        );
+        assert_eq!(
+            fs::metadata(state.join("limits.json")).expect("overlay").mode() & 0o777,
+            0o600
+        );
+        let m = worker.mode();
+        assert_eq!((m.mode, m.limits.len()), (Mode::Off, 1));
+        assert_eq!(owner.mode().mode, Mode::Off, "root sees the narrowing too");
+        let log = fs::read_to_string(journal::audit_path(&state)).expect("audit");
+        for decision in ["set", "limit-add", "narrow"] {
+            assert!(
+                log.contains(&format!(r#""decision":"{decision}""#)),
+                "{decision}: {log}"
+            );
+        }
+
+        // The main agent's limits go to the overlay too.
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": "j9", "from": "linux", "to": "windows", "kind": "task", "title": "t", "state": "sent",
+            "seq": 9, "from_role": "main", "limits": ["run-deny=curl"],
+        }))
+        .expect("job");
+        let done = apply_job(
+            &worker,
+            &Asker {
+                me: "windows",
+                paused: false,
+            },
+            &job,
+            now,
+        )
+        .expect("apply");
+        assert!(done.contains("the worker's overlay"), "{done}");
+        assert_eq!(worker.mode().limits.len(), 2);
+
+        // Root's next change folds the overlay into mode.json and removes it.
+        set_with(&owner, "auto", None, &[], now, None, |_| panic!("asked")).expect("root sets again");
+        assert!(!state.join("limits.json").exists());
+        let m = worker.mode();
+        assert_eq!(
+            (m.mode, limits(&worker)),
+            (Mode::Auto, vec!["net=none".to_owned(), "run-deny=curl".to_owned()])
+        );
+    }
+
+    #[test]
+    fn narrow_in_the_user_install_only_tightens() {
+        let d = Dir::new("narrow");
+        let files = d.files();
+        let now = journal::now();
+        set_with(&files, "supervised", None, &["net=none"], now, None, |_| {
+            panic!("asked")
+        })
+        .expect("set");
+        let err = narrow::narrow_with(&files, "auto", now).expect_err("wider");
+        assert!(err.to_string().contains("does not narrow"), "{err}");
+        narrow::narrow_with(&files, "profile", now).expect("narrower");
+        let m = files.mode();
+        assert_eq!((m.mode, m.limits.len()), (Mode::Profile, 1), "limits kept");
+        narrow::narrow_with(&files, "profile", now).expect("already");
+        assert!(matches!(
+            narrow::narrow_with(&files, "sideways", now),
+            Err(RackError::Usage(_))
+        ));
+        let log = fs::read_to_string(journal::audit_path(&files.dir)).expect("audit");
+        assert_eq!(log.matches(r#""decision":"narrow""#).count(), 1, "{log}");
     }
 
     #[test]

@@ -28,6 +28,7 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `policy/protected/rules.rs` | Files protected by what they are: instruction files, Claude Code settings and hooks, sudoers and polkit. |
 | `policy/limits.rs` | The owner's limits stacked on any mode. |
 | `policy/mode.rs` | `mode.json`: read, plan, write, and the writers' lock. |
+| `policy/mode_store.rs` | `ModeStore`: which mode files an install has and who may write them (the system install's root `mode.json` and the worker's narrowing overlay). |
 | `policy/journal.rs` | The active profile and the audit log. |
 | `policy/paths.rs`, `policy/glob.rs`, `policy/shell.rs` | Resolved paths, anchored patterns, a plain-argv reader of Bash commands. |
 | `policy/root.rs` | Root actions: their definitions and argument checks. |
@@ -51,7 +52,7 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `commands/links.rs` | `link`, `join`, `links`, `unlink`. |
 | `commands/local.rs` | `mode`, `policy`, `root`: this machine's controls, no server needed. |
 | `commands/binary.rs` | `update`, `publish`. |
-| `mode_cmd.rs`, `policy_cmd.rs`, `root_cmd.rs` | The work behind `rack mode`, `rack policy` (`Files`) and `rack root`. |
+| `mode_cmd/`, `policy_cmd.rs`, `root_cmd.rs` | The work behind `rack mode` (`narrow.rs`: `rack mode narrow` and the worker's overlay), `rack policy` (`Files`) and `rack root`. |
 | `pairing.rs` | Pairing codes, fingerprints, the terminal confirmation, writing `rack.conf`. |
 | `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications. |
 | `session.rs`, `listen.rs`, `watch.rs` | The session registry, a session's inbox, the watch loop. |
@@ -67,7 +68,7 @@ A new command needs its dispatch arm and `USAGE` line in `main.rs`, its function
 - `unix.rs` is Linux and macOS. Where they differ it uses `target_os` inside the file: `/proc` (parent process, command line, the uid behind `/etc/passwd`) is Linux only, so macOS gets the fallback it always had (no process walk, `kill -0` for liveness, its own parent pid); the notifier is `notify-send` on Linux and `osascript` on macOS; macOS folds case in the protected set.
 - `windows.rs` implements the same signatures. Where Windows has no implementation yet, it keeps what `rack` always did there: no owner or mode checks, no process tree (`--pid` asked for), every process alive, no `rack root` (the caller prints `root_cmd::WINDOWS`), the console instead of `/dev/tty`, a PowerShell toast, the inbox as a named pipe opened as a file.
 
-What it covers: private files and directories (`private_mode`, `private_dir_mode`, `set_mode`), file owner and mode (`file_uid`, `file_mode`, `FILE_MODES`, `is_executable`, `hard_link_id`), `sync_dir`, the current user (`effective_uid`, `own_passwd`), processes (`parent_pid`, `process_args`, `own_parent`, `process_alive`, `terminate`), the terminal (`open_terminal`), the notifier (`NOTIFIER`, `NOTIFIER_NAME`, `notifier_command`), the session inbox (`InboxConn`, `connect_inbox`, `inbox_alive`, `usable_socket`, `INBOX_NEEDS_TOKEN`), and facts the callers branch on (`CONFIG_BASE`, `HOME_VAR`, `WINDOWS_PATHS`, `FOLDS_CASE`, `ROOT_ACTIONS`, `RUNNING_EXE_LOCKED`). Locks need nothing of their own: `File::try_lock` is the same on every system, and the lock files are created through `private_mode`.
+What it covers: private files and directories (`private_mode`, `private_dir_mode`, `set_mode`), file owner and mode (`file_uid`, `file_mode`, `FILE_MODES`, `is_executable`, `hard_link_id`, `file_id`, `give_to`), `sync_dir`, the current user (`effective_uid`, `own_passwd`), processes (`parent_pid`, `process_args`, `own_parent`, `process_alive`, `terminate`), the terminal (`open_terminal`), the notifier (`NOTIFIER`, `NOTIFIER_NAME`, `notifier_command`), the session inbox (`InboxConn`, `connect_inbox`, `inbox_alive`, `usable_socket`, `INBOX_NEEDS_TOKEN`), and facts the callers branch on (`CONFIG_BASE`, `HOME_VAR`, `WINDOWS_PATHS`, `FOLDS_CASE`, `ROOT_ACTIONS`, `RUNNING_EXE_LOCKED`). Locks need nothing of their own: `File::try_lock` is the same on every system, and the lock files are created through `private_mode`.
 
 Rules:
 
@@ -79,7 +80,8 @@ Adding a Windows implementation of something that is a no-op today: write it in 
 
 ## The grep gates
 
-- `crates/rack/tests/layout_gate.rs`: only `layout.rs` and `config.rs` find the config directory or read the path variables ([layout.md](layout.md#the-gate)).
+- `crates/rack/tests/layout_gate.rs`: only `layout.rs` and `config.rs` find the config directory or read the path variables ([layout.md](layout.md#the-gates)).
+- `crates/rack/tests/mode_gate.rs`: only `layout.rs`, `policy/mode.rs` and `policy/mode_store.rs` name the mode files or read, write and lock them ([layout.md](layout.md#the-gates)).
 - `crates/rack/tests/platform_gate.rs`: no OS `cfg` or `std::os::{unix,windows}` outside `platform/` (each file's `mod tests` excepted), its `ALLOWED` list is empty, and `platform/mod.rs` selects exactly one file per system.
 - `crates/rack/src/guide.rs` tests: every command in `USAGE` and the dispatch has a `COMMANDS` entry and a complete help file, and every option a command parses is in its help.
 

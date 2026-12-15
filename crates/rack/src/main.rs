@@ -125,7 +125,7 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack policy init [--workdir DIR] | check | show | decide JOB [--accept] | release | hook | settings
                                                  a worker's local policy: what it may run on its own
                                                  for a task from main (~/.config/rack/policy.toml)
-  rack mode show | list | set NAME [--for DURATION] [--limit KIND=VALUE]... | off
+  rack mode show | list | set NAME [--for DURATION] [--limit KIND=VALUE]... | off | narrow MODE
             | limit add KIND=VALUE... | limit apply JOB | limit remove KIND[=VALUE] | limit list | limit clear
                                                  the owner's switch for what this worker does on its
                                                  own: off, profile, supervised, auto (default), open,

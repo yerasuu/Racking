@@ -35,6 +35,14 @@ pub(crate) fn whoami(layout: &Layout) -> Result<()> {
     about.push(format!("peers: {peers}"));
     rack::outln!("{} ({})", me["agent"].as_str().unwrap_or("?"), about.join(", "));
     rack::outln!("{}", layout.install_line());
+    // The system install's overlay: whether the worker narrowed the owner's mode.
+    if let Some(overlay) = layout
+        .mode_reading(rack::policy::journal::now())
+        .ok()
+        .and_then(|r| r.overlay)
+    {
+        rack::outln!("{}", overlay.line());
+    }
     if me["paused"] == true {
         eprintln!("rack: {}", text::PAUSED);
     }

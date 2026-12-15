@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use rack::client::{Client, RackError, Result, job_id, local};
 use rack::layout::Layout;
 use rack::platform::{self, effective_uid};
+use rack::policy::mode_store::ModeStore;
 use rack::policy::{journal, mode};
 
 use crate::policy_cmd::Files;
@@ -60,8 +61,8 @@ pub struct Daemon<'a> {
     pub layout: &'a Layout,
     /// `layout.state_dir()`, resolved by the caller: the lock and the sessions.
     pub config_dir: &'a Path,
-    /// `layout.mode_file()`: the worker's mode.
-    pub mode_file: &'a Path,
+    /// `layout.mode_store()`: the worker's mode.
+    pub mode_store: &'a ModeStore,
     /// Each server gets `<spool_root>/<server_id>/`.
     pub spool_root: &'a Path,
     pub mode: Mode,
@@ -212,7 +213,7 @@ impl Daemon<'_> {
         handoff::Ctx {
             client: self.client,
             config_dir: self.config_dir,
-            mode_file: self.mode_file,
+            mode_store: self.mode_store,
             me: &me.agent,
             role: me.role.as_deref(),
             inject_main: self.inject_main,
@@ -273,7 +274,7 @@ impl Daemon<'_> {
         if batch.jobs.is_empty() {
             return Ok(());
         }
-        let held = mode_is_off(self.mode_file);
+        let held = mode_is_off(self.mode_store);
         for job in &batch.jobs {
             let id = job["id"]
                 .as_str()
@@ -351,9 +352,9 @@ impl Daemon<'_> {
     }
 }
 
-/// Whether the worker's mode (`Layout::mode_file`) is `off`.
-pub(crate) fn mode_is_off(mode_file: &Path) -> bool {
-    mode::read(mode_file, journal::now()).mode == mode::Mode::Off
+/// Whether the worker's mode (`Layout::mode_store`) is `off`.
+pub(crate) fn mode_is_off(store: &ModeStore) -> bool {
+    store.read(journal::now()).mode == mode::Mode::Off
 }
 
 /// The daemon must run as the user whose jobs it keeps, never as root: a root daemon would write
