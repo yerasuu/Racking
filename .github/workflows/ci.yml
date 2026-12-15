@@ -29,6 +29,28 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # The worker-mode harness without a model: the hook is fed real PreToolUse JSON (docs/modes-test.md).
+      - run: cargo build --locked -p rack -p racking-server
+      - run: scripts/modes/run.sh --no-claude --bin target/debug
+
+  scripts:
+    name: shellcheck and the release gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: shellcheck -S warning scripts/*.sh scripts/modes/*.sh scripts/autonomy/*.sh install/install.sh deploy/install.sh
+      - run: bash -n scripts/release-gate.sh
+      # Refuses a tag that does not exist, so it must exit 1 and print each failed check.
+      - name: The gate rejects a version that was never prepared
+        run: "! scripts/release-gate.sh v99.99.99"
+
+  docker:
+    name: the server image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t racking-server:ci .
 
   windows:
     name: build the clients (Windows)

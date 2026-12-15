@@ -1,0 +1,29 @@
+# Releasing
+
+Stable releases only: `X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` test builds are tagged locally and never pushed (decision #41).
+
+## Steps (the owner pushes)
+
+1. On `develop`, write `tag-changelog/vX.Y.Z.md` (technical bullets) and the `## X.Y.Z` section of `CHANGELOG.md`; update `docs/agent-guide.md` and `docs/commands/*.md` if a command changed.
+2. Bump `[workspace.package] version` in `Cargo.toml` and refresh `Cargo.lock` (`cargo build`), as its own commit.
+3. `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
+4. Fast-forward `main` to `develop` and push it.
+5. Create the signed, annotated tag on `main` and push it: `git tag -s vX.Y.Z -m vX.Y.Z && git push origin vX.Y.Z`.
+6. Run `scripts/release-gate.sh vX.Y.Z` locally first if you want the same answer the pipeline will give.
+
+## What the pipeline does
+
+| Workflow | When | What |
+|---|---|---|
+| `ci.yml` | push to `main`/`develop`, pull requests | fmt, clippy, tests, the no-model part of `scripts/modes/run.sh`, shellcheck, the release gate rejecting an unprepared version, `docker build`, and the Windows client build |
+| `audit.yml` | weekly, and when `Cargo.lock` changes | `cargo audit` |
+| `release.yml` | push of a stable tag `vX.Y.Z` | `gate` (`scripts/release-gate.sh` plus fmt, clippy and tests), then the Linux and Windows builds, which check that `rack --version` equals the tag, then a GitHub release with the archives, `SHA256SUMS` and `tag-changelog/vX.Y.Z.md` as notes |
+
+`scripts/release-gate.sh` refuses a tag that is not annotated, does not match the workspace version or the `Cargo.lock` entries of `rack`, `racking-server` and `racking-mcp`, has no `tag-changelog/vX.Y.Z.md` or no `CHANGELOG.md` section, or is not on `origin/main`. A failed gate stops the release before anything is built or published.
+
+## Not automated
+
+- The server image is not published to a registry; `docs/deploy.md` builds it on the host. The server binary reaches clients through `rack publish` (`docs/updating.md`).
+- Signing: the tag is signed by you; the pipeline checks that it is annotated, not the signature.
+- The live part of the modes harness (real Claude Code sessions) costs money and needs a login, so CI does not run it; run `scripts/modes/run.sh` by hand before a release that touches the policy or the hook.
+- Nothing here was run on GitHub yet: the workflows were validated as YAML and the gate script against local tags only.

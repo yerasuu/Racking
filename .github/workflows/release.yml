@@ -10,13 +10,32 @@ permissions:
   contents: write
 
 jobs:
+  gate:
+    name: the tag is ready, and the tree is green
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      # A tag pushed by `git push origin vX.Y.Z` arrives as an annotated tag object; fetch it explicitly
+      # because checkout may leave only the peeled commit.
+      - run: git fetch --force origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+      - run: scripts/release-gate.sh "$GITHUB_REF_NAME"
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update && rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
   linux:
+    needs: gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: cargo build --release --locked -p rack -p racking-mcp
+      - name: The binary reports the tag's version
+        run: test "$(target/release/rack --version | awk '{print $NF}')" = "${GITHUB_REF_NAME#v}"
       - name: Package
         run: |
           mkdir dist
@@ -25,12 +44,18 @@ jobs:
         with: { name: linux, path: dist }
 
   windows:
+    needs: gate
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: cargo build --release --locked -p rack -p racking-mcp
+      - name: The binary reports the tag's version
+        shell: pwsh
+        run: |
+          $v = (& target\release\rack.exe --version).Split(' ')[-1]
+          if ($v -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw "rack reports $v, tag is $env:GITHUB_REF_NAME" }
       - name: Package
         shell: pwsh
         run: |
