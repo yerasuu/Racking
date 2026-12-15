@@ -25,6 +25,124 @@ pub(super) const BASENAMES: &[&str] = &[
     ".mcp.json",
 ];
 
+/// What `sudo` may not run even with a full grant: shells, interpreters that evaluate their
+/// arguments, programs that run another program, editors with a shell escape, and the programs
+/// that change who may do what as root. Through any of them the rest of the scan would see nothing.
+pub(super) const SUDO_REFUSED: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "mksh",
+    "ash",
+    "fish",
+    "csh",
+    "tcsh",
+    "busybox",
+    "env",
+    "su",
+    "sudo",
+    "sudoedit",
+    "visudo",
+    "doas",
+    "pkexec",
+    "run0",
+    "perl",
+    "ruby",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "php",
+    "lua",
+    "tclsh",
+    "wish",
+    "expect",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "script",
+    "xargs",
+    "nohup",
+    "timeout",
+    "nice",
+    "ionice",
+    "chroot",
+    "unshare",
+    "nsenter",
+    "setsid",
+    "stdbuf",
+    "systemd-run",
+    "flock",
+    "watch",
+    "strace",
+    "gdb",
+    "vi",
+    "vim",
+    "nvim",
+    "nano",
+    "emacs",
+    "ed",
+    "less",
+    "more",
+    "man",
+    "rack",
+];
+
+/// `sudo` options that take a value, allowed with a full grant: `-D DIR`, `-p PROMPT`, `-T TIMEOUT`.
+const SUDO_VALUE_OPTIONS: &[&str] = &["-D", "--chdir", "-p", "--prompt", "-T", "--command-timeout"];
+
+/// `sudo` flags allowed with a full grant: no password prompt, forget the timestamp, list.
+const SUDO_FLAGS: &[&str] = &["--non-interactive", "--reset-timestamp", "--list"];
+
+/// Why `sudo` with these following words is refused under a full grant, or `None` for an ordinary
+/// `sudo [-n] CMD ARGS`. Conservative: a login or shell (`-i`, `-s`), another user or group
+/// (`-u`, `-g`), the caller's environment (`-E`), `sudoedit` (`-e`) and every option not listed
+/// are refused, and so is a `CMD` in `SUDO_REFUSED`.
+pub(super) fn sudo_refusal(after: &[&str]) -> Option<String> {
+    let mut i = 0;
+    while let Some(w) = after.get(i) {
+        if SUDO_VALUE_OPTIONS.contains(w) {
+            i += 2;
+            continue;
+        }
+        if *w == "--" {
+            i += 1;
+            break;
+        }
+        if SUDO_FLAGS.contains(w) {
+            i += 1;
+            continue;
+        }
+        if let Some(cluster) = w.strip_prefix('-').filter(|c| !c.starts_with('-')) {
+            if !cluster.is_empty() && cluster.chars().all(|c| matches!(c, 'n' | 'k' | 'l')) {
+                i += 1;
+                continue;
+            }
+            return Some(format!(
+                "`sudo {w}` is refused even with sudo = full (a login, a shell, another user, the caller's \
+                 environment or sudoedit); run `sudo [-n] CMD ARGS`"
+            ));
+        }
+        if w.starts_with('-') {
+            return Some(format!(
+                "`sudo {w}` is refused even with sudo = full; run `sudo [-n] CMD ARGS`"
+            ));
+        }
+        break;
+    }
+    let cmd = after.get(i)?;
+    let name = program_name(cmd);
+    (SUDO_REFUSED.contains(&name) || name.starts_with("python") || name.starts_with("pypy")).then(|| {
+        format!(
+            "`sudo {name}` runs a shell, an interpreter, another program or an editor as root, past the tripwire; \
+             even with sudo = full only `sudo CMD ARGS` of an ordinary program passes"
+        )
+    })
+}
+
 /// Variables that name a protected place; a command line that uses one is refused.
 pub(super) const VARIABLES: &[&str] = &[
     "$XDG_CONFIG_HOME",
@@ -132,6 +250,14 @@ pub(in crate::policy) fn contains_word(text: &str, needle: &str) -> bool {
     })
 }
 
+/// Whether `needle` appears in `text` at the start of a word (`sudoers.d/rack` in
+/// `cat /etc/sudoers.d/rack-x`, not in `cat old-sudoers.d/rack-x`): what follows may be anything.
+pub(super) fn starts_word(text: &str, needle: &str) -> bool {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    text.match_indices(needle)
+        .any(|(at, _)| needle.starts_with('/') || !text[..at].chars().next_back().is_some_and(name_char))
+}
+
 /// `sudo` of `/usr/bin/sudo`, `C:/x/sudo.exe` or `EXEC:sudo`.
 pub(in crate::policy) fn program_name(word: &str) -> &str {
     let base = word.rsplit(['/', '\\', ':']).next().unwrap_or(word);
@@ -199,10 +325,36 @@ impl Protected {
         for (i, w) in words.iter().enumerate() {
             let name = program_name(w);
             if ESCALATION.contains(&name) {
+                // Only a system install with a declared full grant lets `sudo` through; the rest of
+                // the scan still runs on the whole line, so a protected place stays refused.
+                if name == "sudo" && self.system.sudo_full {
+                    // A substitution or a variable could name the program only when the shell
+                    // runs it (`sudo $(echo bash)`), where the scan cannot see it.
+                    if text.contains(['$', '`']) {
+                        return Some(
+                            "`sudo` with a variable or a substitution on the line is refused even with sudo = full: \
+                             write the command out"
+                                .to_owned(),
+                        );
+                    }
+                    if let Some(why) = sudo_refusal(&words[i + 1..]) {
+                        return Some(why);
+                    }
+                    continue;
+                }
                 return Some(format!("`{name}` runs commands as another user"));
+            }
+            if self.system.on
+                && name == "systemctl"
+                && words[i + 1..].iter().any(|w| program_name(w).starts_with("rack"))
+            {
+                return Some("`systemctl` on a rack unit is the owner's, as root".to_owned());
             }
             let is_rack = name == "rack" || rack_exe.as_deref() == Some(*w);
             if is_rack && let Some((sub, next)) = rack_subcommand(&words[i + 1..]) {
+                if self.system.on && sub == "install" {
+                    return Some("`rack install` is the owner's, as root".to_owned());
+                }
                 if sub == "mode" && tightens_or_reads(&words[i + 1..]) {
                     continue;
                 }
@@ -281,6 +433,14 @@ impl Protected {
             .find(|b| contains_word(text, &clean_text(b, self.case, self.windows)))
         {
             return Some(format!("the command names {b}, a protected file"));
+        }
+        if let Some(b) = self.system.names.iter().find(|b| contains_word(text, b)) {
+            return Some(format!("the command names {b}, a protected file of the system install"));
+        }
+        if let Some(n) = self.system.rack_named_needles.iter().find(|n| starts_word(text, n)) {
+            return Some(format!(
+                "the command names {n}..., a sudoers drop-in or service unit of the rack system install"
+            ));
         }
         self.roots.iter().filter(|r| !r.write_only).find_map(|root| {
             root.needles
@@ -427,6 +587,7 @@ mod tests {
             exe: None,
             extra: Vec::new(),
             flavor: Flavor::Windows,
+            system: None,
         });
         // On Linux `C:\...` is no absolute path, so only spellings without a drive are checked here.
         for cmd in [

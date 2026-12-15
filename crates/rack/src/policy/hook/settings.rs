@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use crate::layout::Sudo;
 use crate::policy::Policy;
 
 /// The `--settings` file for a worker's Claude Code session with a policy: see `settings_for`.
@@ -26,6 +27,15 @@ pub fn settings(policy: &Policy, rack_exe: &str) -> Value {
 /// `allow` itself to keep `auto` free of prompts. Checked on 2026-12-12 against Claude Code 2.1.337 (Linux, `claude -p`): a hook that is missing or exits 1 falls back to Claude Code's own check.
 #[must_use]
 pub fn settings_for(policy: Option<&Policy>, rack_exe: &str) -> Value {
+    settings_in(policy, rack_exe, Sudo::Actions)
+}
+
+/// `settings_for` on an install whose grant is `sudo`: with `Sudo::Full` (a system install on a
+/// declared machine) the static `Bash(sudo *)` deny is left out, since a deny rule there would
+/// outrank the hook for the whole session; the hook still judges every `sudo` call (in `auto` it
+/// lets an ordinary `sudo CMD` through, and denies it again once the grant falls back to actions).
+#[must_use]
+pub fn settings_in(policy: Option<&Policy>, rack_exe: &str, sudo: Sudo) -> Value {
     let enabled = || {
         policy
             .into_iter()
@@ -38,7 +48,10 @@ pub fn settings_for(policy: Option<&Policy>, rack_exe: &str) -> Value {
         .filter(|r| !r.args.iter().any(|a| crate::policy::glob::is_pattern(a)))
         .map(|r| format!("Bash({})", r.display()))
         .collect();
-    let mut deny = vec!["Bash(sudo *)".to_owned()];
+    let mut deny = match sudo {
+        Sudo::Full => Vec::new(),
+        Sudo::Actions => vec!["Bash(sudo *)".to_owned()],
+    };
     // With a policy, its static denials stay as before; settings are read once, so they hold in every mode.
     if policy.is_some() {
         deny.push("WebSearch".to_owned());
@@ -97,5 +110,15 @@ mod tests {
         assert_eq!(s["permissions"]["allow"], json!([]));
         assert_eq!(s["permissions"]["deny"], json!(["Bash(sudo *)"]));
         assert_eq!(s["crossSessionInbound"], "accept");
+    }
+
+    #[test]
+    fn a_full_grant_leaves_sudo_to_the_hook() {
+        let s = settings_in(None, "/usr/local/bin/rack", Sudo::Full);
+        assert_eq!(s["permissions"]["deny"], json!([]));
+        assert_eq!(
+            settings_in(None, "/x/rack", Sudo::Actions),
+            settings_for(None, "/x/rack")
+        );
     }
 }

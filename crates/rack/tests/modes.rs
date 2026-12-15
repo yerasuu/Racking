@@ -141,6 +141,7 @@ fn windows_guard() -> Protected {
         exe: Some(PathBuf::from(r"C:\tools\rack.exe")),
         extra: vec![PathBuf::from(r"D:\Vault")],
         flavor: Flavor::Windows,
+        system: None,
     })
 }
 

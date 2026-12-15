@@ -17,8 +17,10 @@ use std::path::{Path, PathBuf};
 
 use crate::client::{RackError, Result, with_suffix};
 use crate::platform::{self, ConfigBase};
+use crate::policy::journal::AUDIT_KEEP;
 use crate::policy::mode::Effective;
 use crate::policy::mode_store::{ModeStore, Reading};
+use crate::policy::protected::{self, FLAVOR, Flavor, Sources, SystemPlaces};
 
 pub use facts::SystemRoot;
 
@@ -45,6 +47,19 @@ pub const DAEMON_LOCK: &str = "daemon.lock";
 pub const NOTIFIED_FILE: &str = "daemon-notified.json";
 /// Next to the state file, whichever it is: one `rack watch` or `rack listen` per cursor.
 pub const WATCH_LOCK_SUFFIX: &str = ".watch.lock";
+/// The worker's home in a system install, in its state directory: its Claude Code config
+/// (`.claude/settings.json`, `.claude/hooks/`) lives there and is protected like any home's.
+pub const WORKER_HOME: &str = "home";
+
+/// The system install's fixed directories the protected set of `auto` names: the owner's, and
+/// those whose `rack*` entries are the install's sudoers drop-ins and service units.
+const SYSTEM_OWNER_DIR: &str = "/etc/rack";
+const SYSTEM_RACK_NAMED: &[&str] = &[
+    "/etc/sudoers.d",
+    "/etc/systemd/system",
+    "/usr/lib/systemd/system",
+    "/lib/systemd/system",
+];
 
 /// How `rack` is installed on this machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,6 +601,110 @@ impl Layout {
         Ok(self.state_dir()?.join(NOTIFIED_FILE))
     }
 
+    /// The worker's home: `WORKER_HOME` in the state directory of a system install, `None` in the
+    /// user install (the user's own home, from the environment).
+    #[must_use]
+    pub fn worker_home(&self) -> Option<PathBuf> {
+        match self.install {
+            Install::System => self.state_dir.as_ref().map(|d| d.join(WORKER_HOME)),
+            Install::User | Install::Broken => None,
+        }
+    }
+
+    /// The places the protected set of `auto` guards on this install, without the owner's
+    /// `[protected]` additions (`Sources::extra`, which come from the policy). The user install's
+    /// are as they always were: the config directory, the policy file, `RACK_CONFIG`, the home
+    /// from `HOME`/`USERPROFILE` (else the passwd entry), `APPDATA`, `CLAUDE_CONFIG_DIR` and the
+    /// running binary. A system install's home is the worker's (`worker_home`), whatever `HOME`
+    /// says, and it adds `SystemPlaces`: the owner's directory, the worker's own state files, the
+    /// sudoers drop-ins and units named `rack*`, the overlay's name, and the sudo grant.
+    ///
+    /// # Errors
+    ///
+    /// No config directory could be found, or the install is broken.
+    pub fn protected_sources(&self) -> Result<Sources> {
+        self.protected_sources_with(&|name| std::env::var_os(name), FLAVOR)
+    }
+
+    pub(crate) fn protected_sources_with(
+        &self,
+        env: &dyn Fn(&str) -> Option<OsString>,
+        flavor: Flavor,
+    ) -> Result<Sources> {
+        // A relative value is no place anyone meant: ignored, as the XDG spec asks for its variables.
+        let var = |name: &str| {
+            env(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+        };
+        let system = self.system_places()?;
+        let home = match (&system, flavor) {
+            (Some(_), _) => self.worker_home(),
+            (None, Flavor::Windows) => var(platform::HOME_VAR),
+            (None, Flavor::Unix) => var(platform::HOME_VAR).or_else(passwd_home),
+        };
+        Ok(Sources {
+            config_dir: self.policy_dir()?.to_path_buf(),
+            policy_file: self.policy_file()?,
+            rack_config: self.rack_config().filter(|p| p.is_absolute()).map(Path::to_path_buf),
+            home,
+            appdata: match (&system, flavor) {
+                (None, Flavor::Windows) => var("APPDATA"),
+                _ => None,
+            },
+            claude_dir: var("CLAUDE_CONFIG_DIR"),
+            exe: std::env::current_exe().ok(),
+            extra: Vec::new(),
+            flavor,
+            system,
+        })
+    }
+
+    /// `None` in the user install.
+    fn system_places(&self) -> Result<Option<SystemPlaces>> {
+        let root = match (&self.install, &self.owner_writes) {
+            (Install::System, Trust::Root(root)) => root,
+            (Install::Broken, _) => return Err(self.no_dir()),
+            _ => return Ok(None),
+        };
+        // Under a test root the real spelling is named too: naming more only tightens.
+        let fixed = |p: &str| {
+            let at = root.path(Path::new(p));
+            let real = PathBuf::from(p);
+            if at == real { vec![at] } else { vec![at, real] }
+        };
+        let state = self.state_dir()?;
+        let mut places = vec![self.policy_dir()?.to_path_buf()];
+        places.extend(fixed(SYSTEM_OWNER_DIR));
+        // Only `rack` writes these; the agent's file tools and commands may not (`rm limits.json`
+        // would undo main's limits, the log is the record of what it did, the spool and sessions
+        // hold job bodies and inbox tokens).
+        places.extend(
+            [
+                MODE_OVERLAY,
+                AUDIT_LOG,
+                ACTIVE_FILE,
+                SPOOL_DIR,
+                SESSIONS_DIR,
+                DAEMON_LOCK,
+                NOTIFIED_FILE,
+                STATE_FILE,
+            ]
+            .iter()
+            .map(|name| state.join(name)),
+        );
+        places.extend((1..=AUDIT_KEEP).map(|n| state.join(format!("{AUDIT_LOG}.{n}"))));
+        places.sort();
+        places.dedup();
+        Ok(Some(SystemPlaces {
+            places,
+            rack_named_in: SYSTEM_RACK_NAMED.iter().flat_map(|d| fixed(d)).collect(),
+            names: vec![MODE_OVERLAY.to_owned()],
+            sudo: self.sudo,
+        }))
+    }
+
     /// The lock of `rack watch` and `rack listen`: it follows the state file (`--state` moves
     /// both), not the state directory.
     #[must_use]
@@ -604,6 +723,13 @@ impl Layout {
             }
         }
     }
+}
+
+/// The home directory of this process's user from `/etc/passwd`, when `HOME` is unset. Linux
+/// only (`platform::own_passwd`).
+fn passwd_home() -> Option<PathBuf> {
+    let (uid, passwd) = platform::own_passwd()?;
+    protected::home_of(&passwd, uid)
 }
 
 /// `~/.config/rack` on Unix (or `$XDG_CONFIG_HOME/rack`), `%APPDATA%\rack` on Windows.
@@ -968,6 +1094,82 @@ mod tests {
             assert_eq!(u.policy_file().expect("policy"), Path::new("/tmp/p.toml"));
             assert_eq!(u.rack_config(), Some(Path::new("/tmp/r.conf")));
             assert_eq!(u.state_dir().expect("dir"), Path::new("/tmp/x/rack"));
+        }
+
+        #[test]
+        fn the_protected_set_comes_from_the_install() {
+            let vars: HashMap<&str, &str> = [
+                ("HOME", "/home/owner"),
+                ("RACK_CONFIG", "/tmp/r.conf"),
+                ("CLAUDE_CONFIG_DIR", "/tmp/claude"),
+            ]
+            .into_iter()
+            .collect();
+            let env = |n: &str| vars.get(n).map(OsString::from);
+            let sources = |l: &Layout| l.protected_sources_with(&env, Flavor::Unix).expect("sources");
+            // The user install: as before phase 4, from the environment.
+            let mut f = Fake::with_install("");
+            f.files.remove(Path::new(INSTALL_FILE));
+            let u = sources(&Layout::resolve_with(&f, &SystemRoot::real(), &env));
+            assert!(u.system.is_none());
+            assert_eq!(u.home.as_deref(), Some(Path::new("/home/owner")));
+            assert_eq!(u.rack_config.as_deref(), Some(Path::new("/tmp/r.conf")));
+            assert_eq!(u.config_dir, Path::new("/home/owner/.config/rack"));
+            // The system install: the worker's home, no variable but CLAUDE_CONFIG_DIR (which only adds).
+            let s = sources(&resolve(&Fake::with_install(&install_toml("actions", ""))));
+            assert_eq!(s.home.as_deref(), Some(Path::new("/var/lib/rack/home")));
+            assert_eq!(s.rack_config, None);
+            assert_eq!(s.claude_dir.as_deref(), Some(Path::new("/tmp/claude")));
+            assert_eq!(s.config_dir, Path::new("/etc/rack"));
+            assert_eq!(s.policy_file, Path::new("/etc/rack/policy.toml"));
+            let sys = s.system.expect("system places");
+            assert_eq!(sys.sudo, Sudo::Actions);
+            assert_eq!(sys.names, ["limits.json"]);
+            for place in [
+                "/etc/rack",
+                "/var/lib/rack/limits.json",
+                "/var/lib/rack/policy-audit.log",
+                "/var/lib/rack/policy-audit.log.3",
+                "/var/lib/rack/policy-active.json",
+                "/var/lib/rack/spool",
+                "/var/lib/rack/sessions",
+            ] {
+                assert!(sys.places.contains(&PathBuf::from(place)), "{place}");
+            }
+            assert!(!sys.places.iter().any(|p| p.starts_with("/var/lib/rack/home")));
+            assert!(sys.rack_named_in.contains(&PathBuf::from("/etc/sudoers.d")));
+            assert!(sys.rack_named_in.contains(&PathBuf::from("/etc/systemd/system")));
+            let mut f = Fake::with_install("");
+            full(&mut f, &environments(""));
+            assert_eq!(sources(&resolve(&f)).system.expect("system").sudo, Sudo::Full);
+            // Broken: no place can be told, so the hook gets none (it denies everything anyway).
+            let mut f = Fake::with_install(&install_toml("actions", ""));
+            f.file(INSTALL_FILE, 0, 0o666, &install_toml("actions", ""));
+            assert!(resolve(&f).protected_sources_with(&env, Flavor::Unix).is_err());
+        }
+
+        #[test]
+        fn a_test_root_names_the_real_system_paths_too() {
+            let root = SystemRoot::for_test(Path::new("/t"), 1000);
+            let mut f = Fake::with_install("");
+            f.files.clear();
+            for d in ["/t", "/t/etc", "/t/etc/rack"] {
+                f.dir(d, 1000, 0o755);
+            }
+            f.file("/t/etc/rack/install.toml", 1000, 0o644, &install_toml("actions", ""));
+            let l = Layout::resolve_with(&f, &root, &|_| None);
+            let sys = l
+                .protected_sources_with(&|_| None, Flavor::Unix)
+                .expect("sources")
+                .system
+                .expect("system");
+            for place in ["/t/etc/rack", "/etc/rack", "/t/var/lib/rack/limits.json"] {
+                assert!(sys.places.contains(&PathBuf::from(place)), "{place}");
+            }
+            for dir in ["/t/etc/sudoers.d", "/etc/sudoers.d"] {
+                assert!(sys.rack_named_in.contains(&PathBuf::from(dir)), "{dir}");
+            }
+            assert_eq!(l.worker_home(), Some(PathBuf::from("/t/var/lib/rack/home")));
         }
 
         #[test]

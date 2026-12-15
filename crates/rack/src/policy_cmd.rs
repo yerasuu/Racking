@@ -36,6 +36,8 @@ pub(crate) struct Files {
     /// The rule `policy` must pass.
     pub(crate) trust: Trust,
     pub(crate) dirs: Dirs,
+    /// The protected set of `auto` without the policy's additions (`Layout::protected_sources`).
+    pub(crate) sources: Sources,
 }
 
 impl Files {
@@ -52,13 +54,19 @@ impl Files {
             store: layout.mode_store()?,
             trust: layout.owner_writes().clone(),
             dirs: layout.dirs(),
+            sources: layout.protected_sources()?,
         })
     }
 
     /// The user install's files with everything in `dir`.
     #[cfg(test)]
     pub(crate) fn in_dir(policy: PathBuf, dir: PathBuf) -> Self {
+        let mut sources = Layout::user_in(&dir)
+            .protected_sources()
+            .expect("a user layout has a directory");
+        sources.policy_file.clone_from(&policy);
         Self {
+            sources,
             store: ModeStore::user_in(&dir),
             policy,
             dir,
@@ -96,8 +104,9 @@ impl Files {
 
     /// The protected set of `auto`, with the owner's `[protected]` additions when the policy has any.
     fn protected(&self, policy: Option<&Policy>) -> Protected {
-        let extra = policy.map(|p| p.protected.clone()).unwrap_or_default();
-        Protected::new(&Sources::from_env(&self.dir, &self.policy, extra))
+        let mut sources = self.sources.clone();
+        sources.extra = policy.map(|p| p.protected.clone()).unwrap_or_default();
+        Protected::new(&sources)
     }
 }
 
@@ -573,12 +582,17 @@ pub fn settings(layout: &Layout) -> Result<()> {
         Ok(p) => p,
         Err(_) => Some(require(&files)?),
     };
-    let exe = std::env::current_exe().map_err(|e| local("find the rack binary", e))?;
+    // A system install's hook is its installed binary, whichever `rack` printed the file (the
+    // owner may run another one as root); the user install's is the one running.
+    let exe = match layout.bin_dir() {
+        Some(dir) => dir.join("rack"),
+        None => std::env::current_exe().map_err(|e| local("find the rack binary", e))?,
+    };
     let exe = exe
         .to_str()
         .ok_or_else(|| RackError::Local("the path of the rack binary is not UTF-8".to_owned()))?;
-    let json =
-        serde_json::to_string_pretty(&hook::settings_for(p.as_ref(), exe)).map_err(|e| local("print settings", e))?;
+    let json = serde_json::to_string_pretty(&hook::settings_in(p.as_ref(), exe, layout.sudo()))
+        .map_err(|e| local("print settings", e))?;
     rack::outln!("{json}");
     Ok(())
 }

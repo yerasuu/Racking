@@ -944,6 +944,9 @@ mod tests {
             ),
             trust: Trust::Root(root.clone()),
             dirs: Dirs::Installed,
+            sources: rack::layout::Layout::user_in(&state)
+                .protected_sources()
+                .expect("sources"),
         };
         let (owner, worker) = (files(me), files(me + 1));
         let now = journal::now();

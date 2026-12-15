@@ -13,6 +13,9 @@ const GATED: &[&str] = &[
     "\"RACK_CONFIG\"",
     "\"XDG_CONFIG_HOME\"",
     "\"APPDATA\"",
+    "\"HOME\"",
+    "\"USERPROFILE\"",
+    "\"CLAUDE_CONFIG_DIR\"",
 ];
 
 /// (file under `crates/`, gated string, why it may stay there). Keep it short: each entry is a
@@ -29,19 +32,54 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "a name removed from a job's environment, not read",
     ),
     (
-        "rack/src/policy/protected/mod.rs",
-        "\"RACK_CONFIG\"",
-        "protected set, moves to Layout in phase 4",
-    ),
-    (
-        "rack/src/policy/protected/mod.rs",
-        "\"APPDATA\"",
-        "protected set, moves to Layout in phase 4",
+        "rack/src/policy/mod.rs",
+        "\"HOME\"",
+        "a name removed from a job's environment, not read",
     ),
 ];
 
-/// Files that own the gated strings: `layout.rs` resolves them, `config.rs` reads `rack.conf`.
-const OWNERS: &[&str] = &["rack/src/layout.rs", "rack/src/config.rs"];
+/// Files that own the gated strings: `layout.rs` resolves them, `config.rs` reads `rack.conf`,
+/// the platform files name each system's home variable (`platform::HOME_VAR`).
+const OWNERS: &[&str] = &[
+    "rack/src/layout.rs",
+    "rack/src/config.rs",
+    "rack/src/platform/unix.rs",
+    "rack/src/platform/windows.rs",
+];
+
+/// What the protected set (`policy/protected/`) may not do at all: read the environment, find the
+/// running binary or the passwd entry. `Layout::protected_sources` does, and hands it `Sources`.
+const PROTECTED_READS: &[&str] = &[
+    "env::var",
+    "var_os(",
+    "current_exe(",
+    "own_passwd(",
+    "HOME_VAR",
+    "from_env(",
+];
+
+/// Whether line `n` opens the unit tests: `#[cfg(test)]` (or `#[cfg(all(test, unix))]`...) above
+/// `mod tests`.
+fn test_module_at(lines: &[&str], n: usize) -> bool {
+    let line = lines[n].trim();
+    line.starts_with("#[cfg(") && line.contains("test") && lines.get(n + 1).is_some_and(|l| l.contains("mod tests"))
+}
+
+/// The lines of `file` before its unit tests, without comment lines, numbered from 1.
+fn code_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let end = lines
+        .iter()
+        .enumerate()
+        .position(|(n, _)| test_module_at(&lines, n))
+        .unwrap_or(lines.len());
+    lines
+        .into_iter()
+        .take(end)
+        .enumerate()
+        .filter(|(_, l)| !l.trim_start().starts_with("//"))
+        .map(|(n, l)| (n + 1, l))
+}
 
 fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).expect("read dir") {
@@ -76,7 +114,7 @@ fn only_layout_finds_the_config_directory_and_reads_path_variables() {
         let lines: Vec<&str> = text.lines().collect();
         for (n, line) in lines.iter().enumerate() {
             // The unit tests sit at the end of each file and may name any variable they set up.
-            if line.trim() == "#[cfg(test)]" && lines.get(n + 1).is_some_and(|l| l.contains("mod tests")) {
+            if test_module_at(&lines, n) {
                 break;
             }
             if line.trim_start().starts_with("//") {
@@ -94,6 +132,31 @@ fn only_layout_finds_the_config_directory_and_reads_path_variables() {
         offenders.is_empty(),
         "these lines find rack's files without rack::layout::Layout (resolve the Layout once and pass it \
          down, or add a justified entry to ALLOWED in this test; see docs/layout.md):\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn the_protected_set_takes_its_places_from_the_layout() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/policy/protected");
+    let mut files = Vec::new();
+    sources(&dir, &mut files);
+    assert!(files.len() >= 3, "scanned only {} files: wrong directory?", files.len());
+    let mut offenders = Vec::new();
+    for file in &files {
+        let text = fs::read_to_string(file).expect("read source");
+        for (n, line) in code_lines(&text) {
+            for gated in PROTECTED_READS.iter().chain(GATED) {
+                if line.contains(gated) {
+                    offenders.push(format!("{}:{n}: {gated}: {}", file.display(), line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the protected set reads where things are on its own; it must get them from \
+         Layout::protected_sources (docs/layout.md):\n{}",
         offenders.join("\n")
     );
 }

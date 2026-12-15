@@ -23,8 +23,8 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `policy/hook/mod.rs` | The `PreToolUse` hook's decision: verdicts, layers per mode, the truth-table tests. |
 | `policy/hook/settings.rs` | `settings_for`: the `--settings` file that registers the hook. |
 | `policy/hook/shape.rs` | The shape of a hook input and the field helpers shared with the limits. |
-| `policy/protected/mod.rs` | The protected set of `auto`: its places (`Sources`), file and search checks, hard links, path spellings. |
-| `policy/protected/command.rs` | The Bash tripwire: command lines scanned for protected names, `sudo` and the owner's `rack` subcommands. |
+| `policy/protected/mod.rs` | The protected set of `auto`: its places (`Sources`, built by `Layout::protected_sources`, with a system install's `SystemPlaces`), file and search checks, hard links, path spellings. |
+| `policy/protected/command.rs` | The Bash tripwire: command lines scanned for protected names, `sudo` (and what a `full` grant still refuses) and the owner's `rack` subcommands. |
 | `policy/protected/rules.rs` | Files protected by what they are: instruction files, Claude Code settings and hooks, sudoers and polkit. |
 | `policy/limits.rs` | The owner's limits stacked on any mode. |
 | `policy/mode.rs` | `mode.json`: read, plan, write, and the writers' lock. |
@@ -80,7 +80,7 @@ Adding a Windows implementation of something that is a no-op today: write it in 
 
 ## The grep gates
 
-- `crates/rack/tests/layout_gate.rs`: only `layout.rs` and `config.rs` find the config directory or read the path variables ([layout.md](layout.md#the-gates)).
+- `crates/rack/tests/layout_gate.rs`: only `layout.rs` and `config.rs` find the config directory or read the path variables, and the protected set reads nothing itself ([layout.md](layout.md#the-gates)).
 - `crates/rack/tests/mode_gate.rs`: only `layout.rs`, `policy/mode.rs` and `policy/mode_store.rs` name the mode files or read, write and lock them ([layout.md](layout.md#the-gates)).
 - `crates/rack/tests/platform_gate.rs`: no OS `cfg` or `std::os::{unix,windows}` outside `platform/` (each file's `mod tests` excepted), its `ALLOWED` list is empty, and `platform/mod.rs` selects exactly one file per system.
 - `crates/rack/src/guide.rs` tests: every command in `USAGE` and the dispatch has a `COMMANDS` entry and a complete help file, and every option a command parses is in its help.

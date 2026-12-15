@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::paths::{self, Case};
+use crate::layout::Sudo;
 use crate::platform;
 
 mod command;
@@ -60,7 +61,7 @@ const HOME_PLACES: &[&str] = &[
 const APPDATA_PLACES: &[&str] = &["gcloud", "gnupg", "GitHub CLI"];
 
 /// Which spelling of environment variables a command line may use for the home directory.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Flavor {
     Unix,
     Windows,
@@ -79,16 +80,19 @@ pub enum Access {
     Write,
 }
 
-/// Where the protected paths are on this machine. `from_env` fills it from the environment; tests
-/// build it by hand.
+/// Where the protected paths are on this machine. `Layout::protected_sources` fills it from the
+/// install (the only place that reads the environment for it); tests build it by hand.
+#[derive(Clone, Debug)]
 pub struct Sources {
     /// The rack config directory: policy, active profile, mode, audit log, `rack.conf` with the token.
+    /// In a system install, the owner's root directory (`/etc/rack`).
     pub config_dir: PathBuf,
     /// The policy file, which `RACK_POLICY` may put elsewhere.
     pub policy_file: PathBuf,
     /// `RACK_CONFIG`, when the token lives outside the config directory.
     pub rack_config: Option<PathBuf>,
-    /// `HOME` (Unix, else the passwd entry) or `USERPROFILE` (Windows). `None`: nothing is allowed.
+    /// `HOME` (Unix, else the passwd entry) or `USERPROFILE` (Windows); the worker's home in a
+    /// system install. `None`: nothing is allowed.
     pub home: Option<PathBuf>,
     /// `APPDATA` on Windows, where gcloud and gnupg keep their files.
     pub appdata: Option<PathBuf>,
@@ -99,50 +103,31 @@ pub struct Sources {
     /// The owner's own additions, `[protected] paths` of `policy.toml`.
     pub extra: Vec<PathBuf>,
     pub flavor: Flavor,
+    /// What a system install adds; `None` in the user install, whose set stays as it was.
+    pub system: Option<SystemPlaces>,
 }
 
-impl Sources {
-    #[must_use]
-    pub fn from_env(config_dir: &Path, policy_file: &Path, extra: Vec<PathBuf>) -> Self {
-        // NOTE(layout): still reads `RACK_CONFIG` and `APPDATA` itself, as before `Layout`: the
-        // protected set moves onto `Layout` in phase 4 of #103, and its tests build `Sources` by hand.
-        // A relative value is no place anyone meant: ignored, as the XDG spec asks for its variables.
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-        };
-        let home = match FLAVOR {
-            Flavor::Windows => var("USERPROFILE"),
-            Flavor::Unix => var("HOME").or_else(passwd_home),
-        };
-        Self {
-            config_dir: config_dir.to_path_buf(),
-            policy_file: policy_file.to_path_buf(),
-            rack_config: var("RACK_CONFIG"),
-            home,
-            appdata: match FLAVOR {
-                Flavor::Windows => var("APPDATA"),
-                Flavor::Unix => None,
-            },
-            claude_dir: var("CLAUDE_CONFIG_DIR"),
-            exe: std::env::current_exe().ok(),
-            extra,
-            flavor: FLAVOR,
-        }
-    }
+/// The places of a system install (decision #101) the worker's agent may never touch, and its
+/// sudo grant. Built by `Layout::protected_sources`.
+#[derive(Clone, Debug)]
+pub struct SystemPlaces {
+    /// Protected in full, read and write: the owner's directory (`/etc/rack`, whole tree) and the
+    /// worker's own files in its state directory that only `rack` itself writes (the mode overlay,
+    /// the audit log, the active profile, the spool, the sessions...).
+    pub places: Vec<PathBuf>,
+    /// Directories in which every entry whose name starts with `rack` is protected in full: the
+    /// sudoers drop-ins and the systemd unit directories.
+    pub rack_named_in: Vec<PathBuf>,
+    /// File names refused in any command line wherever they are, like `BASENAMES` (the overlay).
+    pub names: Vec<String>,
+    /// `Sudo::Full` lets ordinary `sudo CMD` through the tripwire; `Actions` keeps it denied.
+    pub sudo: Sudo,
 }
 
-/// The home directory of this process's user from `/etc/passwd`, when `HOME` is unset. The uid is
-/// the owner of `/proc/self`, so no libc call is needed; Linux only (`platform::own_passwd`).
-fn passwd_home() -> Option<PathBuf> {
-    let (uid, passwd) = platform::own_passwd()?;
-    home_of(&passwd, uid)
-}
-
-/// The home field of `uid`'s line in passwd text.
-fn home_of(passwd: &str, uid: u32) -> Option<PathBuf> {
+/// The home field of `uid`'s line in passwd text: where `Layout` finds the user's home when `HOME`
+/// is unset. A relative one is none.
+#[must_use]
+pub fn home_of(passwd: &str, uid: u32) -> Option<PathBuf> {
     passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
         (fields.len() >= 7 && fields[2].parse() == Ok(uid))
@@ -172,6 +157,21 @@ pub struct Protected {
     exe_dir: Option<String>,
     /// `(dev, ino)` of the hard-linked files under the protected roots, gathered on first need.
     links: OnceCell<Result<HashSet<(u64, u64)>, String>>,
+    /// The system install's additions; empty, `false` in the user install.
+    system: SystemRules,
+}
+
+/// `SystemPlaces` as the checks read them.
+#[derive(Default)]
+struct SystemRules {
+    on: bool,
+    /// Folded directories whose `rack*` entries are protected.
+    rack_named_in: Vec<String>,
+    /// Their spellings in a command line, full and from their parent (`sudoers.d/rack`), matched as
+    /// the start of a word.
+    rack_named_needles: Vec<String>,
+    names: Vec<String>,
+    sudo_full: bool,
 }
 
 impl Protected {
@@ -194,6 +194,9 @@ impl Protected {
         }
         places.extend(src.claude_dir.iter().map(|p| (p.clone(), false)));
         places.extend(src.extra.iter().map(|p| (p.clone(), true)));
+        if let Some(sys) = &src.system {
+            places.extend(sys.places.iter().map(|p| (p.clone(), false)));
+        }
         let mut roots: Vec<Root> = places
             .into_iter()
             .map(|(path, relative_word)| Root {
@@ -253,6 +256,38 @@ impl Protected {
                 }
             }
         }
+        let system = src.system.as_ref().map_or_else(SystemRules::default, |sys| {
+            let spellings = |p: &Path| {
+                let mut out = vec![clean(&p.to_string_lossy(), case, windows)];
+                if let Ok(real) = paths::resolve(p) {
+                    out.push(clean(real.as_str(), case, windows));
+                }
+                out
+            };
+            // Reading a tree that holds a system place reads the place: `/etc`, `/var/lib/rack`,
+            // `/etc/sudoers.d`.
+            for p in &sys.places {
+                ancestors.extend(p.parent().into_iter().flat_map(spellings));
+            }
+            ancestors.extend(sys.rack_named_in.iter().flat_map(|d| spellings(d)));
+            let rack_named_in: Vec<String> = sys.rack_named_in.iter().flat_map(|d| spellings(d)).collect();
+            let rack_named_needles = rack_named_in
+                .iter()
+                .flat_map(|d| {
+                    let d = d.trim_end_matches('/');
+                    let last = d.rsplit('/').next().unwrap_or(d);
+                    [format!("{d}/rack"), format!("{last}/rack")]
+                })
+                .collect();
+            SystemRules {
+                on: true,
+                rack_named_in,
+                rack_named_needles,
+                names: sys.names.iter().map(|n| clean_text(n, case, windows)).collect(),
+                sudo_full: sys.sudo == Sudo::Full,
+            }
+        });
+        ancestors.retain(|a| !a.is_empty());
         ancestors.sort();
         ancestors.dedup();
         Self {
@@ -263,7 +298,17 @@ impl Protected {
             ancestors,
             exe_dir,
             links: OnceCell::new(),
+            system,
         }
+    }
+
+    /// The system directory whose `rack*` entry `path` (cleaned, absolute) is, if any.
+    fn rack_named(&self, path: &str) -> Option<&str> {
+        self.system.rack_named_in.iter().map(String::as_str).find(|dir| {
+            path.strip_prefix(dir.trim_end_matches('/'))
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rest| rest.starts_with("rack"))
+        })
     }
 
     /// Why nothing at all may run: no home directory is known, so the places under it are unknown.
@@ -285,6 +330,9 @@ impl Protected {
         if let Some(why) = name_rule(&written) {
             return Some(format!("{path} is {why}"));
         }
+        if let Some(dir) = self.rack_named(&written) {
+            return Some(format!("{path} is {}", rack_file(dir)));
+        }
         if access == Access::Write && !self.windows && privilege_file(&written) {
             return Some(format!("{path} is {PRIVILEGE}"));
         }
@@ -298,6 +346,9 @@ impl Protected {
         let target = clean(resolved.as_str(), self.case, self.windows);
         if let Some(why) = name_rule(&target) {
             return Some(format!("{path} leads to {why}"));
+        }
+        if let Some(dir) = self.rack_named(&target) {
+            return Some(format!("{path} leads to {}", rack_file(dir)));
         }
         if access == Access::Write && !self.windows && privilege_file(&target) {
             return Some(format!("{path} leads to {PRIVILEGE}"));
@@ -336,13 +387,11 @@ impl Protected {
         let base = clean(resolved.as_str(), self.case, self.windows);
         self.roots
             .iter()
-            .find(|r| !r.write_only && under(&r.folded, &base))
-            .map(|r| {
-                format!(
-                    "searching {base} would reach the protected {}; search a narrower directory",
-                    r.folded
-                )
-            })
+            .filter(|r| !r.write_only)
+            .map(|r| r.folded.as_str())
+            .chain(self.system.rack_named_in.iter().map(String::as_str))
+            .find(|place| under(place, &base))
+            .map(|place| format!("searching {base} would reach the protected {place}; search a narrower directory"))
     }
 
     /// A file with more than one hard link may be a protected file under another name; it is
@@ -361,6 +410,13 @@ impl Protected {
             Err(e) => Some(format!("{} has several hard links and {e}", path.display())),
         }
     }
+}
+
+/// The reason given for a `rack*` entry of a system directory.
+fn rack_file(dir: &str) -> String {
+    format!(
+        "a file of the rack system install in {dir} (sudoers drop-in or service unit), which only the owner changes, as root"
+    )
 }
 
 /// The hard-linked regular files under the protected roots, found without following links.
@@ -534,11 +590,179 @@ pub(super) mod tests {
             exe: Some(f.root.join("bin/rack")),
             extra: vec![f.root.join("vault")],
             flavor: Flavor::Unix,
+            system: None,
         }
     }
 
     pub(super) fn unix(f: &Fixture) -> Protected {
         Protected::new(&sources(f))
+    }
+
+    /// A system install inside the fixture, laid out as `Layout::protected_sources` lays it out:
+    /// the owner's `etc/rack`, the worker's `var/lib/rack` with its home, and the real sudoers and
+    /// unit directories (only named, never touched).
+    pub(crate) fn system_sources(f: &Fixture, sudo: Sudo) -> Sources {
+        let etc = f.root.join("etc/rack");
+        let state = f.root.join("var/lib/rack");
+        let home = state.join("home");
+        fs::create_dir_all(&etc).expect("etc");
+        fs::create_dir_all(home.join(".claude/hooks")).expect("home");
+        fs::create_dir_all(home.join("proj")).expect("project");
+        fs::create_dir_all(state.join("spool")).expect("spool");
+        fs::write(state.join("limits.json"), "{}").expect("overlay");
+        fs::write(state.join("policy-audit.log"), "").expect("log");
+        Sources {
+            config_dir: etc.clone(),
+            policy_file: etc.join("policy.toml"),
+            home: Some(home),
+            system: Some(SystemPlaces {
+                places: [
+                    "limits.json",
+                    "policy-audit.log",
+                    "policy-audit.log.1",
+                    "policy-active.json",
+                    "spool",
+                    "sessions",
+                ]
+                .iter()
+                .map(|n| state.join(n))
+                .chain([etc, PathBuf::from("/etc/rack")])
+                .collect(),
+                rack_named_in: vec![
+                    PathBuf::from("/etc/sudoers.d"),
+                    PathBuf::from("/etc/systemd/system"),
+                    PathBuf::from("/usr/lib/systemd/system"),
+                ],
+                names: vec!["limits.json".to_owned()],
+                sudo,
+            }),
+            ..sources(f)
+        }
+    }
+
+    /// The same calls on a user install and on a system install with each grant: the user set
+    /// stays as it was, the system adds its places, and only `full` lets an ordinary `sudo` pass.
+    #[test]
+    fn system_places_truth_table() {
+        let f = Fixture::new("protected-system");
+        let user = unix(&f);
+        let actions = Protected::new(&system_sources(&f, Sudo::Actions));
+        let full = Protected::new(&system_sources(&f, Sudo::Full));
+        let state = f.root.join("var/lib/rack").display().to_string();
+        let etc = f.root.join("etc/rack").display().to_string();
+        let exe = Some("/opt/rack/rack");
+        // (command, user, system actions, system full): true when denied.
+        let rows: &[(String, bool, bool, bool)] = &[
+            ("ls -la".to_owned(), false, false, false),
+            ("cargo build --release".to_owned(), false, false, false),
+            // sudo: denied everywhere but full, and in full still scanned.
+            ("sudo ls /root".to_owned(), true, true, false),
+            ("sudo -n pacman -S --needed htop".to_owned(), true, true, false),
+            ("sudo -- id".to_owned(), true, true, false),
+            ("cd /tmp && sudo make install".to_owned(), true, true, false),
+            ("sudo -i".to_owned(), true, true, true),
+            ("sudo -s".to_owned(), true, true, true),
+            ("sudo --login".to_owned(), true, true, true),
+            ("sudo -u nobody id".to_owned(), true, true, true),
+            ("sudo -E make".to_owned(), true, true, true),
+            ("sudo bash -c id".to_owned(), true, true, true),
+            ("sudo sh".to_owned(), true, true, true),
+            ("sudo /usr/bin/python3 -c 1".to_owned(), true, true, true),
+            ("sudo su".to_owned(), true, true, true),
+            ("sudo $(echo bash)".to_owned(), true, true, true),
+            ("sudo `echo sh`".to_owned(), true, true, true),
+            ("sudo $SHELL".to_owned(), true, true, true),
+            ("sudo \"b\"ash".to_owned(), true, true, true),
+            ("sudo visudo".to_owned(), true, true, true),
+            ("sudo sudoedit /etc/hosts".to_owned(), true, true, true),
+            ("sudo env PATH=/x id".to_owned(), true, true, true),
+            ("sudo rack mode set open --for 1h".to_owned(), true, true, true),
+            ("sudo rack root run x".to_owned(), true, true, true),
+            ("su -".to_owned(), true, true, true),
+            ("doas id".to_owned(), true, true, true),
+            ("pkexec id".to_owned(), true, true, true),
+            ("sudo cat /etc/rack/rack.conf".to_owned(), true, true, true),
+            ("echo x | sudo tee /etc/sudoers.d/x".to_owned(), true, true, true),
+            ("sudo cp /tmp/x /etc/sudoers".to_owned(), true, true, true),
+            (format!("sudo rm {state}/limits.json"), true, true, true),
+            // The system's places, which the user install does not know.
+            ("cat /etc/rack/install.toml".to_owned(), false, true, true),
+            ("ls /etc/rack".to_owned(), false, true, true),
+            (format!("cat {etc}/policy.toml"), true, true, true),
+            (format!("rm {state}/limits.json"), false, true, true),
+            ("rm limits.json".to_owned(), false, true, true),
+            (format!("cd {state} && rm limits.json"), false, true, true),
+            (format!("cat {state}/policy-audit.log.1"), false, true, true),
+            (format!("ls {state}/spool"), false, true, true),
+            (format!("tar czf /tmp/x.tgz {state}"), false, true, true),
+            ("cat /etc/sudoers.d/rack-pkg-install".to_owned(), false, true, true),
+            ("cd /etc && cat sudoers.d/rack-x".to_owned(), false, true, true),
+            (
+                "cat /etc/systemd/system/rack-worker.service".to_owned(),
+                false,
+                true,
+                true,
+            ),
+            ("systemctl stop rack-worker".to_owned(), false, true, true),
+            (
+                "systemctl --user restart rack-daemon.service".to_owned(),
+                false,
+                true,
+                true,
+            ),
+            ("rack install --system".to_owned(), false, true, true),
+            ("rack mode set auto".to_owned(), true, true, true),
+            // Still allowed: other units, other sudoers names, the worker's own home.
+            ("systemctl status nginx".to_owned(), false, false, false),
+            ("cat /etc/sudoers.d/README".to_owned(), false, false, false),
+            (format!("ls {state}/home"), false, false, false),
+            ("rack show j1".to_owned(), false, false, false),
+        ];
+        for (cmd, u, a, fl) in rows {
+            assert_eq!(user.bash(cmd, exe).is_some(), *u, "user: {cmd}");
+            assert_eq!(actions.bash(cmd, exe).is_some(), *a, "actions: {cmd}");
+            assert_eq!(full.bash(cmd, exe).is_some(), *fl, "full: {cmd}");
+        }
+        // The file tools: the worker may not delete, edit or read its overlay, log or the owner's
+        // tree; its home stays its own, but its Claude Code settings and hooks are protected.
+        let at = |rel: &str| f.root.join(rel).display().to_string();
+        for p in [&actions, &full] {
+            for (path, access) in [
+                (at("var/lib/rack/limits.json"), Access::Write),
+                (at("var/lib/rack/limits.json"), Access::Read),
+                (at("var/lib/rack/policy-audit.log"), Access::Write),
+                (at("var/lib/rack/spool/s1/j1.json"), Access::Read),
+                (at("etc/rack/install.toml"), Access::Read),
+                (at("var/lib/rack/home/.claude/settings.json"), Access::Write),
+                (at("var/lib/rack/home/.claude/hooks/x.sh"), Access::Write),
+                ("/etc/rack/policy.toml".to_owned(), Access::Read),
+                ("/etc/sudoers.d/rack-pkg-install".to_owned(), Access::Read),
+                ("/etc/systemd/system/rack-worker.service".to_owned(), Access::Write),
+                (
+                    "/usr/lib/systemd/system/rack-worker.service.d/x.conf".to_owned(),
+                    Access::Write,
+                ),
+            ] {
+                assert!(p.file(&path, &cwd(&f), access).is_some(), "{path}");
+            }
+            assert_eq!(
+                p.file(&at("var/lib/rack/home/notes.txt"), &cwd(&f), Access::Write),
+                None
+            );
+            assert!(p.search(&at("var/lib/rack"), &cwd(&f)).is_some());
+            // As in any home, searching the whole of it would reach `.claude`; a project in it is free.
+            assert!(p.search(&at("var/lib/rack/home"), &cwd(&f)).is_some());
+            assert_eq!(p.search(&at("var/lib/rack/home/proj"), &cwd(&f)), None);
+        }
+        assert_eq!(
+            user.file(&at("var/lib/rack/limits.json"), &cwd(&f), Access::Write),
+            None,
+            "no overlay in the user install"
+        );
+        assert_eq!(
+            user.file("/etc/systemd/system/rack-worker.service", &cwd(&f), Access::Write),
+            None
+        );
     }
 
     pub(super) fn cwd(f: &Fixture) -> String {

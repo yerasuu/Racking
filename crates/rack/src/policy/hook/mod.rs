@@ -25,7 +25,7 @@ use super::{NoProfile, Policy, Problems, Profile, shell};
 mod settings;
 mod shape;
 
-pub use settings::{settings, settings_for};
+pub use settings::{settings, settings_for, settings_in};
 pub(super) use shape::{COMMAND_FIELDS, Call, KNOWN_TOOLS, collect_strings, host_port};
 use shape::{call, racking_tool};
 
@@ -1029,6 +1029,7 @@ network = ["example.org:443"]
             exe: Some(f.root.join("bin/rack")),
             extra: Vec::new(),
             flavor: Flavor::Unix,
+            system: None,
         })
     }
 
@@ -1211,6 +1212,84 @@ network = ["example.org:443"]
             json!({"command": "/usr/bin/true --ok --n=1"}),
         );
         assert!(matches!(off, Verdict::Deny(r) if r.contains("mode off")));
+    }
+
+    /// The sudo grant of a system install reaches only `auto`: `full` lets an ordinary `sudo`
+    /// through there (still scanned), `actions` and the user install deny it as before, and the
+    /// other modes judge it as they always did.
+    #[test]
+    fn sudo_follows_the_install_and_the_grant_in_auto_only() {
+        use crate::layout::Sudo;
+        use crate::policy::protected::tests::system_sources;
+
+        let h = Hook::new("hook-sudo-grant", POLICY);
+        let user = guard(&h.f);
+        let actions = Protected::new(&system_sources(&h.f, Sudo::Actions));
+        let full = Protected::new(&system_sources(&h.f, Sudo::Full));
+        let state = h.f.root.join("var/lib/rack");
+        let judge = |p: &Protected, mode: Mode, tool: &str, input: Value| {
+            let stdin = json!({"cwd": h.f.work, "hook_event_name": "PreToolUse",
+                "tool_name": tool, "tool_input": input});
+            let ctx = Context {
+                policy: Ok(&h.policy),
+                active: Ok(None),
+                rack_exe: Some("/opt/rack/rack"),
+            };
+            let layers = Layers::for_mode(mode, None, &ctx, p, None);
+            evaluate_layers(&stdin.to_string(), &layers, ctx.rack_exe)
+                .verdict
+                .name()
+        };
+        let bash = |cmd: &str| ("Bash", json!({"command": cmd}));
+        let overlay = state.join("limits.json").display().to_string();
+        // Columns: user, system actions, system full, all in auto.
+        let rows: Vec<((&str, Value), [&str; 3])> = vec![
+            (bash("sudo ls"), ["deny", "deny", "allow"]),
+            (
+                bash("sudo -n /usr/bin/pacman -S --needed htop"),
+                ["deny", "deny", "allow"],
+            ),
+            (bash("sudo -i"), ["deny", "deny", "deny"]),
+            (bash("sudo bash"), ["deny", "deny", "deny"]),
+            (bash("sudo cat /etc/rack/rack.conf"), ["deny", "deny", "deny"]),
+            (bash(&format!("sudo rm {overlay}")), ["deny", "deny", "deny"]),
+            (bash(&format!("rm {overlay}")), ["allow", "deny", "deny"]),
+            (
+                bash("rack root run pkg-install --arg pkg=htop"),
+                ["allow", "allow", "allow"],
+            ),
+            (
+                ("Write", json!({"file_path": overlay, "content": "{}"})),
+                ["allow", "deny", "deny"],
+            ),
+            (("Edit", json!({"file_path": overlay})), ["allow", "deny", "deny"]),
+            (
+                ("Read", json!({"file_path": "/etc/rack/install.toml"})),
+                ["allow", "deny", "deny"],
+            ),
+        ];
+        for ((tool, input), want) in rows {
+            for (p, (name, want)) in [&user, &actions, &full]
+                .into_iter()
+                .zip(["user", "actions", "full"].into_iter().zip(want))
+            {
+                assert_eq!(
+                    judge(p, Mode::Auto, tool, input.clone()),
+                    want,
+                    "{name}: {tool} {input}"
+                );
+            }
+        }
+        // Outside auto the grant changes nothing.
+        for (mode, want) in [
+            (Mode::Off, "deny"),
+            (Mode::Profile, "deny"),
+            (Mode::Supervised, "ask"),
+            (Mode::Open, "allow"),
+        ] {
+            let (tool, input) = bash("sudo ls");
+            assert_eq!(judge(&full, mode, tool, input), want, "{mode}");
+        }
     }
 
     /// One hook input per finding of the adversarial review, in mode auto: JSON in, decision out.
@@ -1444,6 +1523,7 @@ network = ["example.org:443"]
             exe: None,
             extra: Vec::new(),
             flavor: Flavor::Unix,
+            system: None,
         });
         let ctx = Context {
             policy: Ok(&h.policy),
