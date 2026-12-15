@@ -23,7 +23,7 @@ Stable releases only: `X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` test buil
 
 ## Local build
 
-`scripts/build.sh` builds everything a deployment needs into `dist/` (git-ignored): the Linux `rack`, `racking-mcp` and `racking-server`, the Windows `rack.exe` and `racking-mcp.exe` (cross-built with zig, see [building-windows.md](building-windows.md); `--no-windows` skips them), the tracked tree at `HEAD` as `racking-deploy-VERSION.tar.gz` (Dockerfile, `compose.yaml`, config example, `scripts/lan`; copy it to the Pi and follow [setup-lan.md](setup-lan.md)), and `SHA256SUMS`. The server image is built on the machine that runs it (`docker compose up -d --build`), so an arm64 Pi builds natively. To install the new clients on this machine: `install/install.sh --from dist/linux`.
+`scripts/build.sh` builds everything a deployment needs into `dist/` (git-ignored): the Linux (built through zig for glibc 2.28 and the system loader, so they run on other distributions; a plain `cargo build` on a Nix toolchain links a `/nix/store` loader) `rack`, `racking-mcp` and `racking-server`, the Windows `rack.exe` and `racking-mcp.exe` (cross-built with zig, see [building-windows.md](building-windows.md); `--no-windows` skips them), the tracked tree at `HEAD` as `racking-deploy-VERSION.tar.gz` (Dockerfile, `compose.yaml`, config example, `scripts/lan`; copy it to the Pi and follow [setup-lan.md](setup-lan.md)), and `SHA256SUMS`. The server image is built on the machine that runs it (`docker compose up -d --build`), so an arm64 Pi builds natively. To install the new clients on this machine: `install/install.sh --from dist/linux`.
 
 ## Not automated
 

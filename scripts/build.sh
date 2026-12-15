@@ -28,12 +28,19 @@ echo "building $version"
 rm -rf dist
 mkdir -p dist/linux dist/windows
 
-cargo build --release --locked -p rack -p racking-mcp -p racking-server
-cp target/release/rack target/release/racking-mcp target/release/racking-server dist/linux/
+# Through zig, pinned to glibc 2.28 and the system loader (/lib64/ld-linux-x86-64.so.2): a plain `cargo build` on a
+# Nix-based toolchain links against a /nix/store loader that other machines do not have ("required file not found").
+command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null \
+  || { echo "cargo-zigbuild and zig are needed (docs/building-windows.md)" >&2; exit 1; }
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 -p rack -p racking-mcp -p racking-server
+lin=target/x86_64-unknown-linux-gnu/release
+cp "$lin/rack" "$lin/racking-mcp" "$lin/racking-server" dist/linux/
+for b in rack racking-mcp racking-server; do
+  readelf -l "dist/linux/$b" | grep -q 'interpreter: /lib64/ld-linux-x86-64.so.2' \
+    || { echo "dist/linux/$b does not use the system loader" >&2; exit 1; }
+done
 
 if [ "$windows" = 1 ]; then
-  command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null \
-    || { echo "cargo-zigbuild and zig are needed for Windows (docs/building-windows.md), or pass --no-windows" >&2; exit 1; }
   cargo zigbuild --release --locked --target x86_64-pc-windows-gnu -p rack -p racking-mcp
   cp target/x86_64-pc-windows-gnu/release/rack.exe target/x86_64-pc-windows-gnu/release/racking-mcp.exe dist/windows/
 fi
