@@ -44,6 +44,51 @@ pub fn reset_at(event: &Value, now: u64) -> u64 {
     at.map_or(now + DEFAULT_PAUSE, |t| t.clamp(now + MIN_PAUSE, now + MAX_PAUSE))
 }
 
+/// Longest text of a turn's error kept in the journal and in the pause record.
+pub const TEXT_MAX: usize = 500;
+
+/// `text` with control characters as spaces, cut to `max` bytes on a char boundary.
+#[must_use]
+pub fn bounded(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let c = if c.is_control() { ' ' } else { c };
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The `result` text of an error `result` event, bounded; `None` for anything else. Only the
+/// `result` field, never an assistant message: the reply may quote a job.
+#[must_use]
+pub fn error_text(event: &Value) -> Option<String> {
+    if event["type"] != "result" || event["is_error"] != true {
+        return None;
+    }
+    Some(bounded(event["result"].as_str().unwrap_or(""), TEXT_MAX))
+}
+
+/// The journal line for a turn that ended in an error result: `child turn error: SUBTYPE TEXT`.
+#[must_use]
+pub fn error_line(event: &Value) -> Option<String> {
+    let text = error_text(event)?;
+    let subtype = bounded(event["subtype"].as_str().unwrap_or("unknown"), 64);
+    Some(format!("child turn error: {subtype} {text}"))
+}
+
+/// The message of a limit result as the owner can copy it, bounded: its `result`, else whatever
+/// `text` finds.
+#[must_use]
+pub fn limit_text(event: &Value) -> String {
+    match event["result"].as_str() {
+        Some(r) if !r.trim().is_empty() => bounded(r, TEXT_MAX),
+        _ => bounded(&text(event), TEXT_MAX),
+    }
+}
+
 /// Everything in the event that may carry the message.
 fn text(event: &Value) -> String {
     let mut parts = Vec::new();
@@ -133,6 +178,31 @@ mod tests {
         assert!(!is_limit(&other), "only result events");
         let subtype = json!({"type": "result", "is_error": true, "subtype": "error_rate_limit"});
         assert!(is_limit(&subtype));
+    }
+
+    #[test]
+    fn error_text_is_bounded_clean_and_only_for_error_results() {
+        let ev =
+            |err: bool, text: &str| json!({"type": "result", "subtype": "error_x", "is_error": err, "result": text});
+        assert_eq!(error_line(&ev(false, "fine")), None);
+        assert_eq!(
+            error_line(&json!({"type": "assistant", "is_error": true, "result": "x"})),
+            None
+        );
+        assert_eq!(
+            error_line(&ev(true, "a\u{1b}[31m\nb\tc j7")).as_deref(),
+            Some("child turn error: error_x a [31m b c j7")
+        );
+        let long = "é".repeat(400);
+        let line = error_line(&ev(true, &long)).expect("line");
+        let text = line.strip_prefix("child turn error: error_x ").expect("prefix");
+        assert_eq!(text.len(), 500, "250 chars of 2 bytes, cut on a boundary");
+        assert!(bounded("aé", 2) == "a");
+        assert_eq!(limit_text(&ev(true, "hit\u{7}limit")), "hit limit");
+        assert_eq!(
+            limit_text(&json!({"type": "result", "is_error": true, "error": "rate"})),
+            "rate"
+        );
     }
 
     #[test]

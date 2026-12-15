@@ -107,6 +107,9 @@ struct Budget {
     /// `rate_limited` or `budget`.
     #[serde(default)]
     pause_reason: Option<String>,
+    /// The first limit message seen, bounded, for the owner to copy (the matcher is unverified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit_text: Option<String>,
 }
 
 enum Line {
@@ -212,7 +215,14 @@ impl ChildSlot {
                             ""
                         }
                     );
+                    if let Some(line) = limit::error_line(&event) {
+                        eprintln!("rack: daemon: {line}");
+                    }
                     if limit::is_limit(&event) {
+                        if self.budget.limit_text.is_none() {
+                            self.budget.limit_text = Some(limit::limit_text(&event));
+                            self.save();
+                        }
                         let until = limit::reset_at(&event, now);
                         self.pause("rate_limited", until);
                         limited.push(Limited { jobs, until });
@@ -889,6 +899,34 @@ mod tests {
             Deliver::Written(_)
         ));
         assert_eq!(f.launches(2), 2, "launches resume at the reset");
+    }
+
+    #[test]
+    fn the_first_limit_text_is_kept_in_the_pause_record_across_a_restart() {
+        let f = Fake::new(
+            "limittext",
+            r#"printf '{"type":"result","subtype":"success","is_error":true,"result":"You hit your limit\\u0007 j3 %s"}\n' "$n""#,
+        );
+        f.trust();
+        let policy = f.policy();
+        let mut slot = f.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j3"]), Some(&policy), false, T0),
+            Deliver::Written(_)
+        ));
+        assert_eq!(finish(&mut slot, T0).len(), 1);
+        drop(slot);
+        let state: Value = serde_json::from_str(&f.read(STATE_FILE)).expect("json");
+        assert_eq!(state["limit_text"], "You hit your limit  j3 1");
+        let mut slot = f.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j3"]), Some(&policy), false, T0 + 2 * HOUR),
+            Deliver::Written(_)
+        ));
+        assert_eq!(finish(&mut slot, T0 + 2 * HOUR).len(), 1);
+        drop(slot);
+        let state: Value = serde_json::from_str(&f.read(STATE_FILE)).expect("json");
+        assert_eq!(state["limit_text"], "You hit your limit  j3 1", "the first one stays");
     }
 
     #[test]
