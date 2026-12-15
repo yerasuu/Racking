@@ -23,6 +23,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 [[ $server =~ ^http://[^/]+$ ]] || { echo "--server must look like http://HOST:7878" >&2; exit 2; }
+host=${server#http://}; host=${host%%:*}
+if ! [[ $host =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|169\.254\.) ]] && [[ $host != localhost && $host != *.local && $host != *.lan ]]; then
+  echo "refusing $server: Racking has no TLS and is for the local network only (private address or a .local/.lan name)" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/../.."
 run() { if [ "$dry" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi; }
 

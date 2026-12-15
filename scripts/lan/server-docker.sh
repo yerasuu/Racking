@@ -1,27 +1,39 @@
 #!/usr/bin/env bash
 # Set up racking-server in Docker on one LAN machine (a Raspberry Pi 5, say). Run it there, from a checkout.
 #
-#   scripts/lan/server-docker.sh --ip LAN_ADDRESS [--dry-run]
+#   scripts/lan/server-docker.sh --ip LAN_ADDRESS [--subnet CIDR] [--dry-run]
 #
 # - writes config/server.toml (mode 600) with fresh random tokens, only if it does not exist;
 #   the tokens are never printed, and no agent of this file is meant to be used: real machines join by pairing
 # - writes .env with RACKING_BIND_IP=LAN_ADDRESS (the only thing that decides who can reach the port)
 # - docker compose up -d --build, waits for the healthcheck and for GET /help
+# - refuses an address that is not private (10/8, 172.16/12, 192.168/16), then checks that Docker published the
+#   port on that address only, and prints the firewall rules that limit it to --subnet (default: the /24 of --ip)
 # Safe to run again. Nothing is opened to the Internet: do not forward the port (docs/deploy.md).
 set -euo pipefail
 
 ip=""
+subnet=""
 dry=0
 while [ $# -gt 0 ]; do
   case $1 in
     --ip) ip=${2:?--ip needs the LAN address of this machine}; shift 2 ;;
+    --subnet) subnet=${2:?--subnet needs a CIDR such as 192.168.1.0/24}; shift 2 ;;
     --dry-run) dry=1; shift ;;
     -h | --help) sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
 [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "--ip must be an IPv4 address (the LAN one, never 0.0.0.0)" >&2; exit 2; }
-case $ip in 0.0.0.0 | 127.*) echo "--ip must be this machine's LAN address" >&2; exit 2 ;; esac
+# LAN only: the port is published on one private address, never on every interface or a public one.
+IFS=. read -r o1 o2 _ _ <<<"$ip"
+private=0
+[ "$o1" = 10 ] && private=1
+[ "$o1" = 192 ] && [ "$o2" = 168 ] && private=1
+[ "$o1" = 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ] && private=1
+[ "$private" = 1 ] || { echo "--ip must be a private LAN address (10/8, 172.16/12, 192.168/16): Racking is for the local network only" >&2; exit 2; }
+[ -z "$subnet" ] || [[ $subnet =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || { echo "--subnet must be a CIDR such as 192.168.1.0/24" >&2; exit 2; }
+[ -n "$subnet" ] || subnet="${ip%.*}.0/24"   # the /24 of the address unless --subnet says otherwise
 
 cd "$(dirname "$0")/../.."
 run() { if [ "$dry" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi; }
@@ -68,6 +80,18 @@ if [ "$dry" = 0 ]; then
     if curl -fsS "http://$ip:7878/help" >/dev/null 2>&1; then
       echo "up: http://$ip:7878"
       docker compose ps
+      published=$(docker compose port racking 7878 2>/dev/null || true)
+      case $published in
+        "$ip:7878") echo "published only on $published" ;;
+        *) echo "WARNING: Docker published the port on '$published', not on $ip:7878: fix RACKING_BIND_IP in .env and run again" >&2; exit 1 ;;
+      esac
+      cat <<FW
+
+Optional, as root: Docker bypasses ufw, so limit the port to this network in the DOCKER-USER chain (run once; make
+it persistent with your distribution's tool, e.g. iptables-persistent):
+  iptables -I DOCKER-USER -p tcp --dport 7878 ! -s $subnet -j DROP
+Check from a machine outside $subnet that http://$ip:7878/help does not answer. Never forward the port in the router.
+FW
       cat <<NEXT
 
 Next, still on this machine (it asks on this terminal, so run it yourself):

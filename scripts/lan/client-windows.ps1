@@ -15,6 +15,10 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Server -notmatch '^http://[^/]+$') { throw '-Server must look like http://HOST:7878' }
+$hostName = ([uri]$Server).Host
+if ($hostName -notmatch '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|127\.|169\.254\.)' -and $hostName -ne 'localhost' -and $hostName -notmatch '\.(local|lan)$') {
+  throw "refusing $Server: Racking has no TLS and is for the local network only (private address or a .local/.lan name)"
+}
 Set-Location (Join-Path $PSScriptRoot '..\..')
 
 function Step([scriptblock]$Block, [string]$Text) {

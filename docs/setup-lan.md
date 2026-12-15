@@ -2,6 +2,10 @@
 
 The server runs in Docker on one machine of the network (a Raspberry Pi 5 here); this Linux PC and a Windows PC join it. Nothing is exposed to the Internet ([SECURITY.md](../SECURITY.md), decision #57). Scripts live in [scripts/lan/](../scripts/lan/).
 
+## LAN only
+
+Racking has no TLS and one token per agent, so it is meant for the local network only. The scripts enforce what they can: `server-docker.sh` refuses an `--ip` that is not private (10/8, 172.16/12, 192.168/16), publishes the port on that one address (`RACKING_BIND_IP`) and then checks that `docker compose port` reports exactly that address; the client scripts refuse a server that is neither a private address nor a `.local`/`.lan` name. Keep it that way outside the scripts: never forward port 7878 in the router, and never publish on `0.0.0.0`. Docker bypasses `ufw`, so the script also prints a `DOCKER-USER` rule limiting the port to your subnet (`--subnet`, default the /24 of `--ip`); run it as root on the Pi and make it persistent. From a phone on mobile data (not on the LAN), `http://IP:7878/help` must not answer.
+
 ## 1. The server (on the Pi)
 
 Needs Docker with the compose plugin, `openssl`, `git`. Give the Pi a fixed address (a DHCP reservation in the router), because every client stores it.
