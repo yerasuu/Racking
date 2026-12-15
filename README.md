@@ -29,6 +29,8 @@ The name is the winemaking term for moving wine from one vessel to another.
 
 ## Install
 
+Setting up a server and the machines of a LAN: [docs/setup-lan.md](docs/setup-lan.md).
+
 Requires Rust 1.89 or newer. SQLite is compiled in; there are no system libraries to install.
 
 ```sh
