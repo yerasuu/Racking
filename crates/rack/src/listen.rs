@@ -19,7 +19,8 @@
 //!
 //! The docs give no registry of sockets, so the path comes from the session itself:
 //! a `SessionStart` hook starts `rack listen` in the background with the variables it
-//! inherits.
+//! inherits, or records them with `rack session register` for `rack daemon`, which
+//! sends through this same `Inbox`.
 //!
 //! [inbox]: https://code.claude.com/docs/en/cross-session-messaging.md#the-sessions-inbox-socket
 //! [env]: https://code.claude.com/docs/en/env-vars.md
@@ -56,6 +57,11 @@ pub enum Sent {
 impl Inbox {
     /// `--socket PATH`, else `CLAUDE_CODE_MESSAGING_SOCKET`. The token is used only
     /// when the path is the one the environment names.
+    /// A session found in the registry (`rack session register`): its own socket and token.
+    pub fn new(path: PathBuf, token: Option<String>) -> Self {
+        Self { path, token }
+    }
+
     pub fn from_env(socket: Option<&str>) -> Result<Self> {
         let env_path = std::env::var_os(SOCKET_VAR)
             .filter(|p| !p.is_empty())
@@ -114,9 +120,16 @@ impl Inbox {
     }
 }
 
+/// How long one write may block: a session that stopped reading must not stall the
+/// daemon, which serves every job of the agent from one thread.
+#[cfg(unix)]
+const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[cfg(unix)]
 fn connect(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    std::os::unix::net::UnixStream::connect(path)
+    let conn = std::os::unix::net::UnixStream::connect(path)?;
+    conn.set_write_timeout(Some(WRITE_WAIT))?;
+    Ok(conn)
 }
 
 // NOTE: untested. A named pipe opens like a file (`\\.\pipe\...`); the docs say the

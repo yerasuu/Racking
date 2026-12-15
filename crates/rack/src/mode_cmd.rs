@@ -147,18 +147,19 @@ pub fn limit_apply(job: &str, connect: impl FnOnce() -> Result<Client>) -> Resul
         me: me["agent"].as_str().unwrap_or_default(),
         paused: me["paused"] == true,
     };
-    apply_job(&files, &asker, &job, journal::now())
+    apply_job(&files, &asker, &job, journal::now()).map(|done| out(&done))
 }
 
 /// Who reads the job: this agent's name and whether the server holds it paused.
-struct Asker<'a> {
-    me: &'a str,
-    paused: bool,
+pub(crate) struct Asker<'a> {
+    pub(crate) me: &'a str,
+    pub(crate) paused: bool,
 }
 
 /// Applies the job's limits, all or none, only from the main agent and only to tighten. Only the
-/// `limits` field counts: nothing in the body is read.
-fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Result<()> {
+/// `limits` field counts: nothing in the body is read. `rack daemon` calls it too, before it hands
+/// a job from main to a session. Returns the line that says what changed.
+pub(crate) fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Result<String> {
     let refuse = |why: String| {
         Err(RackError::Local(format!(
             "limit apply {}: refused, {why}; nothing changed",
@@ -226,8 +227,7 @@ fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Result<()> {
         stored.then = None;
     }
     if after == before && !to_off {
-        println!("limits: already in force, nothing changed ({})", job.id);
-        return Ok(());
+        return Ok(format!("limits: already in force, nothing changed ({})", job.id));
     }
     let show = |v: &[String]| if v.is_empty() { "none".to_owned() } else { v.join(" ") };
     let off_note = if to_off { ", mode off" } else { "" };
@@ -276,18 +276,11 @@ fn claude_session() -> Option<String> {
 fn claude_ancestor() -> Option<String> {
     let mut pid = std::process::id();
     for _ in 0..64 {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // `pid (comm) state ppid ...`: comm may hold spaces and parentheses, so read after the last `)`.
-        let ppid: u32 = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()?;
+        let ppid = proc_parent(pid)?;
         if ppid <= 1 {
             return None;
         }
-        let cmdline = std::fs::read(format!("/proc/{ppid}/cmdline")).unwrap_or_default();
-        let args: Vec<String> = cmdline
-            .split(|b| *b == 0)
-            .filter(|a| !a.is_empty())
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect();
+        let args = proc_args(ppid);
         if is_claude_code(&args) {
             return Some(format!("process {ppid} ({}) is Claude Code", args.join(" ")));
         }
@@ -296,12 +289,31 @@ fn claude_ancestor() -> Option<String> {
     None
 }
 
+/// The parent of `pid`, from `/proc/PID/stat`.
+#[cfg(target_os = "linux")]
+pub(crate) fn proc_parent(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid ...`: comm may hold spaces and parentheses, so read after the last `)`.
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The command line of `pid`; empty when it cannot be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn proc_args(pid: u32) -> Vec<String> {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .unwrap_or_default()
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
+}
+
 /// Claude Code's own command line: the `claude` executable (also as the native installer's
 /// `claude/versions/X.Y.Z`), or node running the package's `cli.js`. A comm name alone, or `claude`
 /// as some other program's argument, is not enough, so an unrelated program does not lock the owner
 /// out of `rack mode`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn is_claude_code(args: &[String]) -> bool {
+pub(crate) fn is_claude_code(args: &[String]) -> bool {
     let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_owned();
     let Some(argv0) = args.first().map(|a| base(a)) else {
         return false;
@@ -351,7 +363,7 @@ struct Change {
 
 /// Audits and writes a change. One that loosens is refused inside Claude Code and when it cannot
 /// be audited; one that only tightens goes ahead in both cases, since it only narrows the worker.
-fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str) -> Result<()> {
+fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str) -> Result<String> {
     if change.raises
         && let Some(why) = under_claude
     {
@@ -381,8 +393,7 @@ fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str
     #[cfg(test)]
     tests::widen_race();
     mode::write(&mode::mode_path(&files.dir), &change.stored).map_err(RackError::Local)?;
-    out(&change.done);
-    Ok(())
+    Ok(change.done)
 }
 
 /// `set`, with the Claude Code check and the owner's confirmation of `open` passed in so tests
@@ -429,7 +440,7 @@ fn set_with(
     // Decided again under the lock, from what is stored now.
     let planned = plan_set(files, name, secs, &extra, now)?;
     refuse_inside(&planned)?;
-    apply(files, planned.change, None, &format!("set {name}"))
+    apply(files, planned.change, None, &format!("set {name}")).map(|done| out(&done))
 }
 
 /// What `set` would write, read from the mode stored now.
@@ -577,7 +588,7 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
         stored,
         job: None,
     };
-    apply(files, change, under_claude, &what)
+    apply(files, change, under_claude, &what).map(|done| out(&done))
 }
 
 #[cfg(test)]

@@ -5,6 +5,11 @@
         "hooks": [
           {
             "type": "command",
+            "command": "rack session register",
+            "timeout": 10
+          },
+          {
+            "type": "command",
             "command": "\"$HOME\"/.config/rack/hooks/wake.sh",
             "asyncRewake": true,
             "timeout": 3600
@@ -25,6 +30,17 @@
             "type": "command",
             "command": "\"$HOME\"/.config/rack/hooks/stop-guard.sh",
             "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rack session unregister",
+            "timeout": 10
           }
         ]
       }

@@ -90,7 +90,12 @@ pub const COMMANDS: &[Command] = &[
     ),
     command!(
         "daemon",
-        "per machine, user level: store every job sent to this agent locally and confirm its delivery",
+        "per machine, user level: store every job sent to this agent locally, confirm its delivery and hand it to a session",
+        None
+    ),
+    command!(
+        "session",
+        "from Claude Code hooks: add or remove this session in the registry rack daemon hands jobs to",
         None
     ),
     command!("show", "show one job in full", Some("racking_show")),

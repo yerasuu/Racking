@@ -2,8 +2,10 @@
 //! with no agent involved. It sleeps in the server's `GET /deliveries/wait`, writes each job to a
 //! local spool (temp file, fsync, rename, fsync of the directory) and only then confirms it with
 //! `POST /jobs/{id}/delivered`, so a crash at any point either leaves the job listed on the server
-//! or stored here. It hands nothing to an agent yet (decision #92, phase 2a): in mode `off` it
-//! reports the job `held`, otherwise it only stores and confirms.
+//! or stored here. Then it hands each job to a Claude Code session of the registry (phase 2b,
+//! `handoff`), applying limits from main first, or reports it `held` in mode `off`; with
+//! `--notify` it also shows a desktop notification for each job this agent sent that goes
+//! overdue (`notify`). It never launches anything.
 //!
 //! It runs at user level only: everything lives under the user's config directory, and it refuses
 //! to start as root. Job bodies in the spool are another agent's data: never run, never printed;
@@ -21,6 +23,9 @@ use rack::client::{Client, RackError, Result, job_id, local};
 use rack::policy::{journal, mode};
 
 use crate::watch::{Backoff, Outage, is_retryable};
+
+mod handoff;
+mod notify;
 
 /// What the server waits at most per call (`limits.wait_max_secs`).
 const WAIT_SECS: u64 = 55;
@@ -55,6 +60,10 @@ pub struct Daemon<'a> {
     pub mode: Mode,
     /// `--timeout SECS`: stop quietly (exit 0) after this long.
     pub deadline: Option<Instant>,
+    /// `daemon_inject_main` of rack.conf: whether a main agent's daemon writes into its session.
+    pub inject_main: bool,
+    /// `--notify` or `daemon_notify`: a desktop notification per overdue job.
+    pub notify: bool,
 }
 
 /// One answer of `GET /deliveries/wait`. Jobs stay raw JSON so the spool keeps every field the
@@ -64,10 +73,18 @@ struct Batch {
     jobs: Vec<Value>,
     #[serde(default)]
     server_id: Option<String>,
+    #[serde(default)]
+    paused: bool,
 }
 
 #[derive(Deserialize)]
 struct WhoAmI {
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    admin: bool,
     #[serde(default)]
     server_id: Option<String>,
     #[serde(default)]
@@ -105,9 +122,9 @@ impl Daemon<'_> {
         let mut backoff = Backoff::new();
         let mut outage = Outage::default();
         // A machine often boots before its network or the server: wait for it instead of exiting.
-        let server_id = loop {
-            match self.server_id() {
-                Ok(id) => break id,
+        let me = loop {
+            match self.whoami() {
+                Ok(me) => break me,
                 Err(e) if is_retryable(&e) => {
                     if !self.pause(&e, &mut backoff, &mut outage) {
                         return Ok(());
@@ -116,19 +133,33 @@ impl Daemon<'_> {
                 Err(e) => return Err(e),
             }
         };
+        let server_id = me
+            .server_id
+            .clone()
+            .ok_or_else(|| RackError::Local(format!("the server at {} sent no server_id", self.client.base())))?;
         let mut spool = Spool::open(self.spool_root, &server_id)?;
         eprintln!("rack: daemon: receiving jobs into {}", spool.dir.display());
         let injected = fault();
         let mut pruner = Pruner::default();
+        let mut handoff = handoff::Handoff::default();
+        let mut notify = self
+            .notify
+            .then(|| notify::Notify::new(self.config_dir, me.admin || me.role.as_deref() == Some("main")));
+        let mut paused = false;
+        // Jobs a previous run spooled but did not hand off go first, before the first wait.
+        let mut next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
         loop {
             pruner.maybe_pass(self.client, &spool);
-            let Some(timeout) = self.wait_secs() else {
+            let Some(timeout) = self.wait_secs(next_due) else {
                 return Ok(());
             };
             let round = self
                 .client
                 .get::<Batch>(&format!("/deliveries/wait?timeout={timeout}"))
-                .and_then(|batch| self.store_all(&mut spool, &batch, injected));
+                .and_then(|batch| {
+                    paused = batch.paused;
+                    self.store_all(&mut spool, &batch, injected)
+                });
             match round {
                 Ok(()) => {
                     backoff = Backoff::new();
@@ -141,9 +172,41 @@ impl Daemon<'_> {
                 // A bad token (401) or a refusal (403) will not heal by waiting: the service manager sees the exit.
                 Err(e) => return Err(e),
             }
+            next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
             if self.mode == Mode::Once {
                 return Ok(());
             }
+        }
+    }
+
+    /// The hand-off pass, then the overdue poll when it is due; returns when the next of either
+    /// falls due (unix seconds), so the next wait ends in time.
+    fn after_round(
+        &self,
+        handoff: &mut handoff::Handoff,
+        notify: Option<&mut notify::Notify>,
+        me: &WhoAmI,
+        paused: bool,
+        spool: &Spool,
+    ) -> Option<u64> {
+        let next = handoff.pass(&self.ctx(me, paused), spool, journal::now());
+        match notify {
+            Some(n) => {
+                let at = n.maybe_poll(self.client, journal::now());
+                Some(next.map_or(at, |d| d.min(at)))
+            }
+            None => next,
+        }
+    }
+
+    fn ctx<'a>(&'a self, me: &'a WhoAmI, paused: bool) -> handoff::Ctx<'a> {
+        handoff::Ctx {
+            client: self.client,
+            config_dir: self.config_dir,
+            me: &me.agent,
+            role: me.role.as_deref(),
+            inject_main: self.inject_main,
+            paused,
         }
     }
 
@@ -161,8 +224,9 @@ impl Daemon<'_> {
         self.deadline.is_none_or(|d| Instant::now() < d)
     }
 
-    /// The server's id, after checking it has every route the daemon needs.
-    fn server_id(&self) -> Result<String> {
+    /// Who this agent is and the server's id, after checking the server has every route the
+    /// daemon needs.
+    fn whoami(&self) -> Result<WhoAmI> {
         let me: WhoAmI = self.client.get("/whoami")?;
         let missing: Vec<&str> = FEATURES
             .into_iter()
@@ -178,11 +242,18 @@ impl Daemon<'_> {
                 env!("CARGO_PKG_VERSION")
             )));
         }
-        me.server_id
+        Ok(me)
+    }
+
+    /// The server's id, for a spool that may belong to another database.
+    fn server_id(&self) -> Result<String> {
+        self.whoami()?
+            .server_id
             .ok_or_else(|| RackError::Local(format!("the server at {} sent no server_id", self.client.base())))
     }
 
-    /// Stores, then confirms, every job of one answer; in mode `off` also reports it held.
+    /// Stores, then confirms, every job of one answer. The hand-off pass that follows reports
+    /// `held` in mode `off`.
     fn store_all(&self, spool: &mut Spool, batch: &Batch, injected: Option<Fault>) -> Result<()> {
         if let Some(id) = batch.server_id.as_deref()
             && id != spool.server_id
@@ -205,9 +276,6 @@ impl Daemon<'_> {
             }
             if !self.confirm(spool, id)? {
                 continue;
-            }
-            if held {
-                self.report_held(id)?;
             }
             let how = match (new, held) {
                 (true, false) => "stored and confirmed",
@@ -258,29 +326,23 @@ impl Daemon<'_> {
         Ok(())
     }
 
-    /// In mode `off` the job stays on this machine: the sender sees why through the receipt.
-    fn report_held(&self, id: &str) -> Result<()> {
-        let body = json!({"via": "held", "attempt": 1, "outcome": "ok", "error": "mode_off"});
-        self.client
-            .post::<Value>(&format!("/jobs/{id}/handoff"), Some(&body))
-            .map(|_| ())
-    }
-
-    /// Seconds for the next server wait, or `None` once the deadline has passed.
-    fn wait_secs(&self) -> Option<u64> {
+    /// Seconds for the next server wait, cut so a hand-off retry or a notification poll due at
+    /// `soonest` (unix seconds) is not late; `None` once the deadline has passed.
+    fn wait_secs(&self, soonest: Option<u64>) -> Option<u64> {
+        let most = soonest.map_or(WAIT_SECS, |t| t.saturating_sub(journal::now()).clamp(1, WAIT_SECS));
         match self.deadline {
-            None => Some(WAIT_SECS),
+            None => Some(most),
             Some(d) => {
                 // Rounded up, so a last fraction of a second still makes one round.
                 let left = d.checked_duration_since(Instant::now()).filter(|l| !l.is_zero())?;
-                Some(left.as_secs() + u64::from(left.subsec_nanos() > 0)).map(|s| s.min(WAIT_SECS))
+                Some(left.as_secs() + u64::from(left.subsec_nanos() > 0)).map(|s| s.min(most))
             }
         }
     }
 }
 
 /// Whether the worker's mode in `config_dir` is `off`.
-fn mode_is_off(config_dir: &Path) -> bool {
+pub(crate) fn mode_is_off(config_dir: &Path) -> bool {
     mode::read(&mode::mode_path(config_dir), journal::now()).mode == mode::Mode::Off
 }
 
@@ -300,7 +362,7 @@ fn refuse_root(uid: Option<u32>) -> Result<()> {
 /// The process's effective uid: the owner of `/proc/self` on Linux, else of a fresh temp file.
 /// `None` where there is no uid (Windows), or when neither can be read.
 #[cfg(unix)]
-fn effective_uid() -> Option<u32> {
+pub(crate) fn effective_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
     if let Ok(meta) = fs::metadata("/proc/self") {
         return Some(meta.uid());
@@ -312,7 +374,7 @@ fn effective_uid() -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-fn effective_uid() -> Option<u32> {
+pub(crate) fn effective_uid() -> Option<u32> {
     None
 }
 
@@ -338,7 +400,7 @@ fn lock(config_dir: &Path) -> Result<File> {
 }
 
 /// Creates `dir` and its missing parents, readable by the owner only where the OS has modes.
-fn create_private_dir(dir: &Path) -> Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -349,8 +411,8 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// The jobs of one server on this machine: `<root>/<server_id>/<job id>.json`, one file per job,
-/// written once and never changed.
-struct Spool {
+/// written once and never changed, and its hand-off sidecar `<job id>.attempts.json`.
+pub(crate) struct Spool {
     dir: PathBuf,
     server_id: String,
 }
@@ -375,6 +437,28 @@ impl Spool {
 
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
+    }
+
+    fn attempts_path(&self, id: &str) -> PathBuf {
+        self.dir.join(format!("{id}.attempts.json"))
+    }
+
+    /// The ids of the spooled jobs, oldest first.
+    fn job_ids(&self) -> Vec<String> {
+        let mut ids: Vec<(u64, String)> = fs::read_dir(&self.dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        let id = name.strip_suffix(".json").filter(|i| job_id(i).is_ok())?;
+                        Some((id[1..].parse().ok()?, id.to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Writes the job durably unless it is there already; `true` when this call wrote it. The
@@ -454,9 +538,16 @@ impl Pruner {
             if !meta.is_file() {
                 continue;
             }
-            if name.starts_with('.') && name.contains(".tmp-") {
+            if name.starts_with('.') && name.contains(".tmp") {
                 if age(&meta).is_some_and(|a| a > STALE_TMP) && fs::remove_file(entry.path()).is_ok() {
                     removed += 1;
+                }
+                continue;
+            }
+            // A sidecar goes with its job; one whose job is gone is left over and removed quietly.
+            if let Some(id) = name.strip_suffix(".attempts.json") {
+                if !spool.path(id).exists() {
+                    let _ = fs::remove_file(entry.path());
                 }
                 continue;
             }
@@ -466,6 +557,7 @@ impl Pruner {
             if age(&meta).is_some_and(|a| a > RETENTION) {
                 if fs::remove_file(entry.path()).is_ok() {
                     removed += 1;
+                    let _ = fs::remove_file(spool.attempts_path(id));
                 }
                 continue;
             }
@@ -491,6 +583,7 @@ impl Pruner {
             };
             if gone && fs::remove_file(spool.path(id)).is_ok() {
                 removed += 1;
+                let _ = fs::remove_file(spool.attempts_path(id));
             }
         }
         Ok(removed)

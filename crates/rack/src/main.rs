@@ -7,6 +7,7 @@ mod mode_cmd;
 mod pairing;
 mod policy_cmd;
 mod pull;
+mod session;
 mod state;
 mod update;
 mod watch;
@@ -72,10 +73,13 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack listen [--socket PATH] [--once] [--timeout SECS]
                                                  experimental: like watch, but each batch goes into a
                                                  Claude Code session's inbox socket and wakes it
-  rack daemon [--spool DIR] [--once] [--timeout SECS]
+  rack daemon [--spool DIR] [--once] [--timeout SECS] [--notify]
                                                  per machine, user level: store every job sent to this
-                                                 agent in a local spool and confirm its delivery; run
-                                                 by a service manager (systemd user unit)
+                                                 agent in a local spool, confirm its delivery and hand
+                                                 it to a registered session; --notify: a desktop
+                                                 notification per overdue job; run by a service manager
+  rack session register|unregister [--pid PID]   from Claude Code SessionStart/SessionEnd hooks: add or
+                                                 remove this session in the registry rack daemon uses
   rack show JOB
   rack thread JOB [--full] [--limit N] [--after CURSOR]
                                                  the whole conversation JOB belongs to, oldest first
@@ -322,6 +326,8 @@ fn run(all_args: &[String]) -> Result<()> {
         "watch" => watch(rest, &state_path()?),
         "listen" => listen(&connect()?, rest, &state_path()?),
         "daemon" => daemon(rest),
+        // Before `connect()`: the registry is local, and a hook must not need the server.
+        "session" => session(rest),
         "show" => show(&connect()?, rest),
         "thread" => thread(&connect()?, rest),
         "search" => search(&connect()?, rest),
@@ -887,9 +893,10 @@ fn watch_with(
 }
 
 fn daemon(args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &["spool", "timeout"], &["once"])?;
+    let opts = Opts::parse(args, &["spool", "timeout"], &["once", "notify"])?;
     opts.positionals(0, "no arguments besides options")?;
     let config_dir = config::default_dir()?;
+    let settings = config::daemon_settings()?;
     let spool = opts
         .value("spool")
         .map_or_else(|| config_dir.join("spool"), PathBuf::from);
@@ -906,8 +913,29 @@ fn daemon(args: &[String]) -> Result<()> {
         deadline: opts
             .number("timeout")?
             .map(|s| Instant::now() + Duration::from_secs(s.unsigned_abs())),
+        inject_main: settings.inject_main,
+        notify: opts.flag("notify") || settings.notify,
     }
     .run()
+}
+
+fn session(args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &["pid"], &[])?;
+    let pid = opts
+        .value("pid")
+        .map(|p| {
+            p.parse::<u32>()
+                .ok()
+                .filter(|n| *n > 1)
+                .ok_or_else(|| RackError::Usage("--pid must be a process id above 1".to_owned()))
+        })
+        .transpose()?;
+    let config_dir = config::default_dir()?;
+    match opts.positional.as_slice() {
+        [what] if what == "register" => session::register(&config_dir, pid),
+        [what] if what == "unregister" => session::unregister(&config_dir, pid),
+        _ => Err(RackError::Usage("expected register or unregister".to_owned())),
+    }
 }
 
 fn wait(c: &Client, args: &[String], state_path: &Path) -> Result<()> {

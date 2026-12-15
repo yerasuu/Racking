@@ -59,6 +59,67 @@ fn credentials_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<(String, S
     Ok((url, token))
 }
 
+/// The `rack daemon` switches of `rack.conf`: `daemon_inject_main` and `daemon_notify`, or
+/// `inject_main` and `notify` under a `[daemon]` header. Both default to false.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct DaemonSettings {
+    /// Whether a daemon whose agent is `main` writes hand-offs into its session; the owner's
+    /// call (an open question of decision #92), so off unless the owner sets it.
+    pub inject_main: bool,
+    pub notify: bool,
+}
+
+/// The daemon switches, from the file in `RACK_CONFIG` if set, else the default `rack.conf`.
+pub fn daemon_settings() -> Result<DaemonSettings> {
+    daemon_settings_with(&|name| std::env::var_os(name))
+}
+
+fn daemon_settings_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<DaemonSettings> {
+    let path = match env("RACK_CONFIG").filter(|v| !v.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => match default_dir_with(env) {
+            Ok(dir) => dir.join("rack.conf"),
+            Err(_) => return Ok(DaemonSettings::default()),
+        },
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DaemonSettings::default()),
+        Err(e) => return Err(local(&format!("read {}", path.display()), e)),
+    };
+    parse_daemon_settings(&text).map_err(|why| RackError::Local(format!("{}: {why}", path.display())))
+}
+
+fn parse_daemon_settings(text: &str) -> std::result::Result<DaemonSettings, String> {
+    let mut settings = DaemonSettings::default();
+    let mut section = String::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            name.trim().clone_into(&mut section);
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = match (section.as_str(), key.trim()) {
+            ("", k) => k.to_owned(),
+            ("daemon", k) => format!("daemon_{k}"),
+            _ => continue,
+        };
+        let slot = match key.as_str() {
+            "daemon_inject_main" => &mut settings.inject_main,
+            "daemon_notify" => &mut settings.notify,
+            _ => continue,
+        };
+        *slot = match value.trim().trim_matches('"') {
+            "true" => true,
+            "false" => false,
+            other => return Err(format!("{key} must be true or false, not `{other}`")),
+        };
+    }
+    Ok(settings)
+}
+
 fn read_default(path: &Path, url: &mut Option<String>, token: &mut Option<String>) -> Result<()> {
     match std::fs::read_to_string(path) {
         Ok(text) => fill(&text, url, token),
@@ -171,6 +232,37 @@ mod tests {
         fs::create_dir(home.0.join("rack/rack.conf")).expect("mkdir");
         let err = home.resolve(&[]).expect_err("unreadable");
         assert!(matches!(err, RackError::Local(_)), "{err}");
+    }
+
+    #[test]
+    fn daemon_settings_read_flat_keys_and_a_daemon_section() {
+        assert_eq!(parse_daemon_settings("url = \"x\"\n"), Ok(DaemonSettings::default()));
+        let flat = parse_daemon_settings("daemon_notify = true\ndaemon_inject_main = \"false\"\n").expect("flat");
+        assert_eq!(
+            flat,
+            DaemonSettings {
+                inject_main: false,
+                notify: true
+            }
+        );
+        let section = parse_daemon_settings("token = \"t\"\n[daemon]\ninject_main = true\n[other]\nnotify = true\n")
+            .expect("section");
+        assert_eq!(
+            section,
+            DaemonSettings {
+                inject_main: true,
+                notify: false
+            }
+        );
+        let err = parse_daemon_settings("daemon_notify = yes\n").expect_err("bad");
+        assert!(err.contains("daemon_notify must be true or false"), "{err}");
+        let home = Home::new("daemon-settings");
+        home.write_default("daemon_notify = true\n");
+        let map: HashMap<String, OsString> = [("XDG_CONFIG_HOME", home.0.clone()), ("APPDATA", home.0.clone())]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.into()))
+            .collect();
+        assert!(daemon_settings_with(&|n| map.get(n).cloned()).expect("read").notify);
     }
 
     #[test]
