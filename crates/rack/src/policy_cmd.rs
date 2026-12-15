@@ -125,11 +125,7 @@ pub fn init(layout: &Layout, workdir: Option<&str>) -> Result<()> {
     }
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    rack::platform::private_mode(&mut opts);
     let mut file = match opts.open(&files.policy) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -151,7 +147,7 @@ pub fn init(layout: &Layout, workdir: Option<&str>) -> Result<()> {
 }
 
 fn default_workdir() -> Result<PathBuf> {
-    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = rack::platform::HOME_VAR;
     std::env::var_os(home)
         .map(|h| PathBuf::from(h).join("rack-work"))
         .ok_or_else(|| RackError::Usage(format!("{home} is not set; pass --workdir DIR")))

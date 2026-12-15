@@ -111,16 +111,14 @@ pub(crate) trait Facts {
     fn now(&self) -> u64;
 }
 
-/// The real machine, under `root`'s prefix for the fixed paths it reads itself.
-#[cfg(unix)]
+/// The real machine, under `root`'s prefix for the fixed paths it reads itself. Only used where
+/// files have owners (`platform::FILE_MODES`); elsewhere every stat is `Unsupported`.
 pub(crate) struct Machine<'a> {
     pub(crate) root: &'a SystemRoot,
 }
 
-#[cfg(unix)]
 impl Machine<'_> {
-    fn meta(m: &std::fs::Metadata) -> Meta {
-        use std::os::unix::fs::MetadataExt;
+    fn meta(m: &std::fs::Metadata) -> io::Result<Meta> {
         let t = m.file_type();
         let kind = if t.is_symlink() {
             Kind::Link
@@ -131,10 +129,16 @@ impl Machine<'_> {
         } else {
             Kind::Other
         };
-        Meta {
-            kind,
-            uid: m.uid(),
-            mode: m.mode() & 0o7777,
+        match (crate::platform::file_uid(m), crate::platform::file_mode(m)) {
+            (Some(uid), Some(mode)) => Ok(Meta {
+                kind,
+                uid,
+                mode: mode & 0o7777,
+            }),
+            _ => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "files have no owner uid on this system",
+            )),
         }
     }
 
@@ -144,30 +148,17 @@ impl Machine<'_> {
     }
 }
 
-#[cfg(unix)]
 impl Facts for Machine<'_> {
     fn euid(&self) -> Option<u32> {
-        use std::os::unix::fs::MetadataExt;
-        // The owner of `/proc/self` is the effective uid, so no libc call is needed; where /proc is
-        // missing, a fresh file is owned by the (file-system) uid, the same for a plain process.
-        if let Ok(meta) = std::fs::metadata("/proc/self") {
-            return Some(meta.uid());
-        }
-        let probe = std::env::temp_dir().join(format!("rack-layout-uid-{}", std::process::id()));
-        let uid = std::fs::File::create(&probe)
-            .and_then(|f| f.metadata())
-            .map(|m| m.uid())
-            .ok();
-        let _ = std::fs::remove_file(&probe);
-        uid
+        crate::platform::effective_uid()
     }
 
     fn lstat(&self, path: &Path) -> io::Result<Meta> {
-        std::fs::symlink_metadata(path).map(|m| Self::meta(&m))
+        Self::meta(&std::fs::symlink_metadata(path)?)
     }
 
     fn stat(&self, path: &Path) -> io::Result<Meta> {
-        std::fs::metadata(path).map(|m| Self::meta(&m))
+        Self::meta(&std::fs::metadata(path)?)
     }
 
     fn read(&self, path: &Path) -> io::Result<String> {

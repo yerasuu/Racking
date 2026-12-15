@@ -197,7 +197,7 @@ fn install(c: &Client, release: &Release, exe: &Path, tmp: &Path) -> std::result
             hint: "ask the owner to publish the binary with its own version",
         });
     }
-    let replaced = if cfg!(windows) {
+    let replaced = if rack::platform::RUNNING_EXE_LOCKED {
         let old = exe.with_file_name("rack.old");
         replace::replace_windows(tmp, exe, &old)
     } else {

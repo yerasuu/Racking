@@ -161,7 +161,7 @@ fn wait(child: &mut Child, timeout: Duration) -> std::io::Result<Option<std::pro
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    terminate(child.id());
+    crate::platform::terminate(child.id());
     let grace = Instant::now() + TERM_GRACE;
     while Instant::now() < grace {
         if child.try_wait()?.is_some() {
@@ -173,19 +173,6 @@ fn wait(child: &mut Child, timeout: Duration) -> std::io::Result<Option<std::pro
     let _ = child.kill();
     let _ = child.wait();
     Ok(None)
-}
-
-/// SIGTERM through the system's `kill`, argv only: std offers SIGKILL alone.
-fn terminate(pid: u32) {
-    if let Some(kill) = ["/usr/bin/kill", "/bin/kill"].iter().find(|p| Path::new(p).is_file()) {
-        let _ = Command::new(kill)
-            .args(["-TERM", "--", &pid.to_string()])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
 }
 
 #[cfg(all(test, unix))]

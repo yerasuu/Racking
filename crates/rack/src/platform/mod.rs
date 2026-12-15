@@ -1,0 +1,227 @@
+//! Everything `rack` does differently per operating system, behind one set of names
+//! (`docs/architecture.md`). `unix.rs` (Linux and macOS) and `windows.rs` implement the same
+//! signatures; the documented wrappers below are the only way the rest of the crate reaches them,
+//! so a missing or mistyped implementation fails the build of that target. No file outside this
+//! directory may test the operating system with `cfg` (`tests/platform_gate.rs`).
+//!
+//! Where Windows has no implementation yet, its module returns what `rack` always did there: no
+//! check, an `Unsupported` error, or the message the caller shows.
+
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
+use crate::client::Result;
+
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod imp;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod imp;
+
+/// Where the per-user configuration directory is found (`rack::layout`, which owns the variable
+/// names and reads them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigBase {
+    /// `$XDG_CONFIG_HOME` (absolute only), else `$HOME/.config`.
+    Xdg,
+    /// `%APPDATA%`.
+    AppData,
+}
+
+/// This system's configuration base.
+pub const CONFIG_BASE: ConfigBase = imp::CONFIG_BASE;
+
+/// The variable that names the user's home directory: `HOME`, or `USERPROFILE` on Windows.
+pub const HOME_VAR: &str = imp::HOME_VAR;
+
+/// Files carry a Unix owner uid and permission bits, so `file_uid` and `file_mode` answer and the
+/// ownership rules (`Trust`, root actions, the system install) can be checked. False on Windows,
+/// where files have ACLs that `rack` does not read.
+pub const FILE_MODES: bool = imp::FILE_MODES;
+
+/// Paths and the variables a command line uses for them are spelled the Windows way (drive
+/// letters, `\`, `%USERPROFILE%`, `%APPDATA%`): the policy compares them without case and the
+/// protected set looks for those spellings.
+pub const WINDOWS_PATHS: bool = imp::WINDOWS_PATHS;
+
+/// The file systems of this system ignore case by default (Windows and macOS, not Linux), so the
+/// protected set and the limits compare paths folded.
+pub const FOLDS_CASE: bool = imp::FOLDS_CASE;
+
+/// `rack root` can run actions here (through `sudo`); Windows has no implementation yet and gets
+/// `root_cmd::WINDOWS`.
+pub const ROOT_ACTIONS: bool = imp::ROOT_ACTIONS;
+
+/// The system refuses to overwrite or delete a running executable (Windows), so `rack update`
+/// moves the old one aside instead of renaming over it.
+pub const RUNNING_EXE_LOCKED: bool = imp::RUNNING_EXE_LOCKED;
+
+/// A Claude Code session's inbox needs its token on the auth line (Windows' named pipe); on Unix
+/// the socket's owner is the check and the token is optional.
+pub const INBOX_NEEDS_TOKEN: bool = imp::INBOX_NEEDS_TOKEN;
+
+/// The desktop notifier's executable, looked up on `PATH`.
+pub const NOTIFIER: &str = imp::NOTIFIER;
+/// How `rack daemon --notify` names the notifier when it finds none.
+pub const NOTIFIER_NAME: &str = imp::NOTIFIER_NAME;
+
+/// A connection to a session's inbox: a Unix socket, or a named pipe opened as a file on Windows.
+pub type InboxConn = imp::InboxConn;
+
+/// Makes a file `opts` creates readable and writable by its owner only (mode 600). On Windows the
+/// file inherits the ACL of its folder, which in the user's profile is private to that user.
+pub fn private_mode(opts: &mut OpenOptions) -> &mut OpenOptions {
+    imp::private_mode(opts)
+}
+
+/// Makes the directories `builder` creates private to their owner (mode 700); nothing on Windows.
+pub fn private_dir_mode(builder: &mut DirBuilder) -> &mut DirBuilder {
+    imp::private_dir_mode(builder)
+}
+
+/// Sets the permission bits of `path`; succeeds without doing anything on Windows.
+///
+/// # Errors
+///
+/// The permissions could not be changed.
+pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    imp::set_mode(path, mode)
+}
+
+/// The owner uid of a file; `None` where files have none (`FILE_MODES` false).
+#[must_use]
+pub fn file_uid(meta: &Metadata) -> Option<u32> {
+    imp::file_uid(meta)
+}
+
+/// The raw Unix mode of a file (type and permission bits: mask what you compare); `None` where
+/// files have none (`FILE_MODES` false).
+#[must_use]
+pub fn file_mode(meta: &Metadata) -> Option<u32> {
+    imp::file_mode(meta)
+}
+
+/// Whether any execute bit is set; always false on Windows, where nothing marks a file executable.
+#[must_use]
+pub fn is_executable(meta: &Metadata) -> bool {
+    imp::is_executable(meta)
+}
+
+/// `(device, inode)` of a file with more than one hard link, which may be another file under a
+/// second name; `None` for a single link, and always on Windows (std has no file id there).
+#[must_use]
+pub fn hard_link_id(meta: &Metadata) -> Option<(u64, u64)> {
+    imp::hard_link_id(meta)
+}
+
+/// Makes a rename in `dir` durable. Windows cannot open a directory as a file; NTFS journals the
+/// rename itself, so it does nothing there.
+///
+/// # Errors
+///
+/// The directory could not be opened or synced.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    imp::sync_dir(dir)
+}
+
+/// The process's effective uid: the owner of `/proc/self` on Linux, else of a fresh temp file.
+/// `None` where there is no uid (Windows), or when neither can be read.
+#[must_use]
+pub fn effective_uid() -> Option<u32> {
+    imp::effective_uid()
+}
+
+/// This process's uid (the owner of `/proc/self`) and the text of `/etc/passwd`, for the callers
+/// that look up its user's name or home there. Linux only; `None` elsewhere.
+#[must_use]
+pub fn own_passwd() -> Option<(u32, String)> {
+    imp::own_passwd()
+}
+
+/// The parent of `pid`, from `/proc/PID/stat`. Linux only: `None` elsewhere, which ends any walk
+/// up the process tree at once.
+#[must_use]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    imp::parent_pid(pid)
+}
+
+/// The command line of `pid`; empty when it cannot be read, and always outside Linux.
+#[must_use]
+pub fn process_args(pid: u32) -> Vec<String> {
+    imp::process_args(pid)
+}
+
+/// This process's parent pid.
+///
+/// # Errors
+///
+/// Linux: `/proc` cannot be read. Windows: always (no parent pid without an API `rack` does not
+/// bind), a usage error that asks for `--pid PID`.
+pub fn own_parent() -> Result<u32> {
+    imp::own_parent()
+}
+
+/// Whether `pid` runs, as `uid` where that can be told: `/proc/PID` on Linux, `kill -0` on other
+/// Unix systems; Windows cannot tell and answers yes. The error is the reason, for a log line.
+///
+/// # Errors
+///
+/// `"process gone"`, or `"process of another user"` (Linux).
+pub fn process_alive(pid: u32, uid: Option<u32>) -> std::result::Result<(), &'static str> {
+    imp::process_alive(pid, uid)
+}
+
+/// Asks `pid` to end (SIGTERM through the system's `kill`, argv only: std offers SIGKILL alone).
+/// Nothing on Windows, where the caller's `Child::kill` after its grace period is all there is.
+pub fn terminate(pid: u32) {
+    imp::terminate(pid);
+}
+
+/// The controlling terminal, for reading and writing, so a question is answered by the person at it
+/// and never by stdin (a script or an agent): `/dev/tty`, or `CONIN$` and `CONOUT$` on Windows.
+///
+/// # Errors
+///
+/// There is no terminal (a service, a detached process).
+pub fn open_terminal() -> io::Result<(File, File)> {
+    imp::open_terminal()
+}
+
+/// The notifier at `program` (found from `NOTIFIER`) showing `title` and `text`, as an argument
+/// list, never a shell. On Windows the text reaches a constant toast script through the
+/// environment, not the script text.
+#[must_use]
+pub fn notifier_command(program: &Path, title: &str, text: &str) -> Command {
+    imp::notifier_command(program, title, text)
+}
+
+/// Connects to a session's inbox; on Unix a write blocks at most 5 s, so a session that stopped
+/// reading cannot stall the daemon.
+///
+/// # Errors
+///
+/// `NotFound` or `ConnectionRefused` when the session is gone; any other connection error.
+pub fn connect_inbox(path: &Path) -> io::Result<InboxConn> {
+    imp::connect_inbox(path)
+}
+
+/// Cheap check between waits that a session's inbox is still there. On Windows a probe would take
+/// one of the pipe's instances, so it answers yes and the next write finds out.
+#[must_use]
+pub fn inbox_alive(path: &Path) -> bool {
+    imp::inbox_alive(path)
+}
+
+/// A Unix socket at an absolute path, owned by `uid` where given: a socket planted by another
+/// user, or a path that is something else, is never written to. Windows' named pipes are not
+/// checked.
+///
+/// # Errors
+///
+/// Why the socket is not usable, for the caller's message or log.
+pub fn usable_socket(path: &Path, uid: Option<u32>) -> std::result::Result<(), &'static str> {
+    imp::usable_socket(path, uid)
+}

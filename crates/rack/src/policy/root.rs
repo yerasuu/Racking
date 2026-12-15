@@ -19,6 +19,7 @@ use super::journal::Active;
 use super::limits::{Kind, Limit};
 use super::mode::Mode;
 use super::{Policy, shell_name};
+use crate::platform;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
 pub const MAX_TIMEOUT_SECS: u64 = 3600;
@@ -312,10 +313,12 @@ fn program_problem(program: &Path, enabled: bool) -> Option<String> {
 }
 
 /// On Unix the program and its directory must be root's and writable by root only: otherwise the
-/// worker, as the owner's user, could replace the program and run anything as root.
-#[cfg(unix)]
+/// worker, as the owner's user, could replace the program and run anything as root. Not checked
+/// where files have no owner (`platform::FILE_MODES`, Windows).
 fn owned_by_root(program: &Path, enabled: bool) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
+    if !platform::FILE_MODES {
+        return None;
+    }
     let meta = match std::fs::metadata(program) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -331,18 +334,13 @@ fn owned_by_root(program: &Path, enabled: bool) -> Option<String> {
         let Some(m) = m else {
             return Some("has a directory that cannot be read".to_owned());
         };
-        if m.uid() != 0 || m.mode() & 0o022 != 0 {
+        if platform::file_uid(m) != Some(0) || platform::file_mode(m).is_some_and(|mode| mode & 0o022 != 0) {
             return Some(format!(
                 "is not safe: {what} must be owned by root and writable by root only, or the worker could \
                  replace the program"
             ));
         }
     }
-    None
-}
-
-#[cfg(not(unix))]
-fn owned_by_root(_program: &Path, _enabled: bool) -> Option<String> {
     None
 }
 

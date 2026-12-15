@@ -7,14 +7,15 @@ use std::path::{Component, Path, PathBuf};
 
 use super::glob;
 
-/// How paths compare: Windows file systems ignore case, Unix ones do not.
+/// How paths compare: Windows file systems ignore case, Unix ones do not (macOS ones too, but the
+/// policy has always compared them with case; the protected set folds them, `platform::FOLDS_CASE`).
 #[derive(Clone, Copy)]
 pub enum Case {
     Sensitive,
     Insensitive,
 }
 
-pub const CASE: Case = if cfg!(windows) {
+pub const CASE: Case = if crate::platform::WINDOWS_PATHS {
     Case::Insensitive
 } else {
     Case::Sensitive

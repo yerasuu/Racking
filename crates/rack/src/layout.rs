@@ -9,15 +9,14 @@
 //! variable moves anything. A broken install: `install.toml` exists but fails a check, so nothing
 //! can say where the files are; every file accessor fails and the mode reads as `off`.
 
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod facts;
-#[cfg(unix)]
 pub(crate) mod system;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::client::{RackError, Result, with_suffix};
+use crate::platform::{self, ConfigBase};
 use crate::policy::mode::Effective;
 
 pub use facts::SystemRoot;
@@ -102,41 +101,28 @@ impl Trust {
     }
 }
 
+/// Nothing is checked where files have no mode (`platform::FILE_MODES`, Windows).
 fn owner_private(path: &Path) -> Option<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
-        (mode & 0o077 != 0).then(|| {
-            format!(
-                "{} has mode {mode:o}: only its owner may read or write it (chmod 600)",
-                path.display()
-            )
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
+    let mode = platform::file_mode(&std::fs::metadata(path).ok()?)? & 0o777;
+    (mode & 0o077 != 0).then(|| {
+        format!(
+            "{} has mode {mode:o}: only its owner may read or write it (chmod 600)",
+            path.display()
+        )
+    })
 }
 
 fn root_owned(root: &SystemRoot, path: &Path) -> Option<String> {
-    #[cfg(unix)]
-    {
-        if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-            return None;
-        }
-        system::root_owned(&facts::Machine { root }, root, path).err()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = root;
-        Some(format!(
+    if !platform::FILE_MODES {
+        return Some(format!(
             "{}: root ownership cannot be checked on this system",
             path.display()
-        ))
+        ));
     }
+    if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    system::root_owned(&facts::Machine { root }, root, path).err()
 }
 
 /// Whether `rack` may create the directories its layout names when they are missing.
@@ -181,7 +167,6 @@ struct Overrides {
 
 /// What the `install:` line says beyond the install itself.
 // The system and broken installs are resolved on Unix only; Windows always gets the user install.
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug)]
 enum Detail {
     User,
@@ -219,16 +204,14 @@ impl Layout {
     #[must_use]
     pub fn resolve() -> Self {
         let env = |name: &str| std::env::var_os(name);
-        #[cfg(unix)]
-        {
-            let root = SystemRoot::from_env(&env);
-            Self::resolve_with(&facts::Machine { root: &root }, &root, &env)
+        // The system install's checks are file owners and modes, which only Unix has.
+        if !platform::FILE_MODES {
+            return Self::user_with(&env);
         }
-        #[cfg(not(unix))]
-        Self::user_with(&env)
+        let root = SystemRoot::from_env(&env);
+        Self::resolve_with(&facts::Machine { root: &root }, &root, &env)
     }
 
-    #[cfg(unix)]
     pub(crate) fn resolve_with(
         facts: &dyn facts::Facts,
         root: &SystemRoot,
@@ -268,7 +251,6 @@ impl Layout {
         }
     }
 
-    #[cfg(unix)]
     fn broken(why: String, root: &SystemRoot) -> Self {
         Self {
             install: Install::Broken,
@@ -587,14 +569,13 @@ impl Layout {
 
 /// `~/.config/rack` on Unix (or `$XDG_CONFIG_HOME/rack`), `%APPDATA%\rack` on Windows.
 fn user_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        env("APPDATA").map(PathBuf::from)
-    } else {
+    let base = match platform::CONFIG_BASE {
+        ConfigBase::AppData => env("APPDATA").map(PathBuf::from),
         // A relative value is ignored, as the XDG Base Directory spec asks.
-        env("XDG_CONFIG_HOME")
+        ConfigBase::Xdg => env("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config"))),
     };
     base.map(|b| b.join("rack"))
 }

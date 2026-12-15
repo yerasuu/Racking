@@ -22,6 +22,13 @@ use super::paths;
 use super::protected::{Access, Flavor, Protected};
 use super::{NoProfile, Policy, Problems, Profile, shell};
 
+mod settings;
+mod shape;
+
+pub use settings::{settings, settings_for};
+pub(super) use shape::{COMMAND_FIELDS, Call, KNOWN_TOOLS, collect_strings, host_port};
+use shape::{call, racking_tool};
+
 /// Tools that act only inside the session (questions to the owner, plans, the to-do list): the
 /// hook leaves them to Claude Code's own permissions.
 const SESSION_TOOLS: &[&str] = &["AskUserQuestion", "ExitPlanMode", "TodoWrite"];
@@ -52,7 +59,9 @@ pub(super) const RACK_PROTOCOL: &[&str] = &[
     "mode",
     "root",
 ];
+
 pub(super) const RACK_POLICY_SUBCOMMANDS: &[&str] = &["decide", "show", "check", "release"];
+
 /// What `off` still lets a worker run: `rack` commands that only read, so it can see what is
 /// waiting and tell the owner, but accepts and answers nothing.
 const RACK_READ_ONLY: &[&str] = &[
@@ -69,7 +78,9 @@ const RACK_READ_ONLY: &[&str] = &[
     "-V",
     "policy",
 ];
+
 const RACK_POLICY_READ_ONLY: &[&str] = &["show", "check"];
+
 const RACKING_MCP_READ_ONLY: &[&str] = &[
     "racking_whoami",
     "racking_agents",
@@ -78,6 +89,7 @@ const RACKING_MCP_READ_ONLY: &[&str] = &[
     "racking_show",
     "racking_guide",
 ];
+
 /// `racking-mcp` tools with the same scope, minus those that move files.
 const RACKING_MCP_TOOLS: &[&str] = &[
     "racking_whoami",
@@ -171,27 +183,6 @@ pub struct Context<'a> {
 pub struct Judged {
     pub verdict: Verdict,
     pub tool: Option<String>,
-}
-
-/// The tool call as the hooks reference documents it.
-pub(super) struct Call<'a> {
-    pub(super) tool: &'a str,
-    pub(super) input: &'a serde_json::Map<String, Value>,
-    pub(super) cwd: &'a str,
-}
-
-fn call(input: &Value) -> Result<Call<'_>, String> {
-    if input["hook_event_name"] != "PreToolUse" {
-        return Err("the input is not a PreToolUse event".to_owned());
-    }
-    let tool = input["tool_name"].as_str().ok_or("tool_name is missing")?;
-    let tool_input = input["tool_input"].as_object().ok_or("tool_input is missing")?;
-    let cwd = input["cwd"].as_str().ok_or("cwd is missing")?;
-    Ok(Call {
-        tool,
-        input: tool_input,
-        cwd,
-    })
 }
 
 /// Judges one hook input (the JSON Claude Code writes on stdin) in mode `profile`, as the hook
@@ -630,30 +621,6 @@ fn read_only(c: &Call, why: &str, rack_exe: Option<&str>) -> Verdict {
     }
 }
 
-/// The tool name of the `racking` MCP server (`mcp__racking__NAME`), so another server cannot
-/// borrow a Racking tool's name.
-pub(super) fn racking_tool(tool: &str) -> Option<&str> {
-    tool.strip_prefix("mcp__racking__")
-}
-
-/// Input fields that hold a command line, in any tool (Bash, PowerShell, Monitor, an MCP shell...).
-pub(super) const COMMAND_FIELDS: &[&str] = &["command", "script", "cmd"];
-/// Tools whose input is judged by its fields alone; any other tool also has every string scanned.
-pub(super) const KNOWN_TOOLS: &[&str] = &[
-    "Bash",
-    "Read",
-    "Edit",
-    "Write",
-    "MultiEdit",
-    "NotebookEdit",
-    "Glob",
-    "Grep",
-    "WebFetch",
-    "WebSearch",
-    "Agent",
-    "Task",
-];
-
 /// The `auto` layer: judged by the shape of the input, not the tool's name, so a tool this code does
 /// not know is held to the same checks. File fields by resolved path, search roots by what they
 /// would cover, command fields by a scan of their text (a tripwire, see `super::protected`), and
@@ -725,19 +692,6 @@ fn protected_reason(c: &Call, p: &Protected, rack_exe: Option<&str>) -> Option<S
     strings.into_iter().find_map(|s| p.text(s, c.cwd))
 }
 
-/// Every string in a JSON value, keys included, depth first.
-pub(super) fn collect_strings<'v>(value: &'v Value, out: &mut Vec<&'v str>) {
-    match value {
-        Value::String(s) => out.push(s),
-        Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
-        Value::Object(map) => map.iter().for_each(|(k, v)| {
-            out.push(k);
-            collect_strings(v, out);
-        }),
-        _ => {}
-    }
-}
-
 fn web_fetch(scope: &Scope, url: Option<&str>) -> Verdict {
     let Some(url) = url else {
         return Verdict::Deny("WebFetch without a url".to_owned());
@@ -754,90 +708,14 @@ fn web_fetch(scope: &Scope, url: Option<&str>) -> Verdict {
     }
 }
 
-/// `host:port` of an http(s) URL, the port filled in from the scheme.
-pub(super) fn host_port(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let default = match scheme.to_ascii_lowercase().as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    if authority.contains('@') || authority.is_empty() {
-        return None;
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) => Some(format!("{host}:{}", port.parse::<u16>().ok()?)),
-        None => Some(format!("{authority}:{default}")),
-    }
-}
-
-/// The `--settings` file for a worker's Claude Code session with a policy: see `settings_for`.
-#[must_use]
-pub fn settings(policy: &Policy, rack_exe: &str) -> Value {
-    settings_for(Some(policy), rack_exe)
-}
-
-/// The `--settings` file for a worker's Claude Code session: this hook on every tool call, mode
-/// `default`, allow rules for the exact commands of enabled profiles, and the owner's choice to
-/// accept messages from their other sessions in this session only. It is the same in every mode:
-/// the hook reads the mode on each call, so switching needs no restart. Without a policy there are
-/// no allow rules and only `sudo` is denied outright. Keys:
-/// <https://code.claude.com/docs/en/settings-reference.md> (`hooks`, `permissions`,
-/// `crossSessionInbound`) and <https://code.claude.com/docs/en/permissions.md>.
-///
-/// Why `default` and not `bypassPermissions`, even in `auto`: per the hooks reference, a command hook
-/// that crashes or times out is a non-blocking error and the call goes on as if there were no
-/// hook. Under `bypassPermissions` that runs the call unchecked (fail open); under `default` the
-/// call falls back to Claude Code's own prompt (fail towards the owner). So the hook answers
-/// `allow` itself to keep `auto` free of prompts. Checked on 2026-12-12 against Claude Code 2.1.337 (Linux, `claude -p`): a hook that is missing or exits 1 falls back to Claude Code's own check.
-#[must_use]
-pub fn settings_for(policy: Option<&Policy>, rack_exe: &str) -> Value {
-    let enabled = || {
-        policy
-            .into_iter()
-            .flat_map(|p| p.profiles.values())
-            .filter(|p| p.enabled)
-    };
-    let allow: Vec<String> = enabled()
-        .flat_map(|p| &p.run)
-        // A rule with a wildcard is wider in Claude Code's syntax than in ours; the hook allows those.
-        .filter(|r| !r.args.iter().any(|a| super::glob::is_pattern(a)))
-        .map(|r| format!("Bash({})", r.display()))
-        .collect();
-    let mut deny = vec!["Bash(sudo *)".to_owned()];
-    // With a policy, its static denials stay as before; settings are read once, so they hold in every mode.
-    if policy.is_some() {
-        deny.push("WebSearch".to_owned());
-        if enabled().all(|p| p.network.is_empty()) {
-            deny.push("WebFetch".to_owned());
-        }
-    }
-    json!({
-        "hooks": {
-            "PreToolUse": [{
-                "matcher": "*",
-                "hooks": [{
-                    "type": "command",
-                    "command": rack_exe,
-                    "args": ["policy", "hook"],
-                    "timeout": 30
-                }]
-            }]
-        },
-        "permissions": { "defaultMode": "default", "allow": allow, "deny": deny },
-        "crossSessionInbound": "accept"
-    })
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
 
     use super::*;
     use crate::policy::tests::Fixture;
 
-    const POLICY: &str = r#"
+    pub(super) const POLICY: &str = r#"
 version = 1
 [worker]
 workdir = "@WORK@"
@@ -850,13 +728,13 @@ timeout_secs = 60
 network = ["example.org:443"]
 "#;
 
-    struct Hook {
+    pub(super) struct Hook {
         f: Fixture,
-        policy: Policy,
+        pub(super) policy: Policy,
     }
 
     impl Hook {
-        fn new(name: &str, text: &str) -> Self {
+        pub(super) fn new(name: &str, text: &str) -> Self {
             let f = Fixture::new(name);
             let policy = f.load(text).expect("policy");
             Self { f, policy }
@@ -1132,27 +1010,6 @@ network = ["example.org:443"]
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
         assert_eq!(out["hookSpecificOutput"]["permissionDecisionReason"], "rack policy: no");
         assert_eq!(Verdict::Abstain.render(), None);
-    }
-
-    #[test]
-    fn settings_register_the_hook_and_exact_rules() {
-        let h = Hook::new(
-            "hook-settings",
-            &POLICY.replace("allow_run = [", "allow_run = [ { cmd = \"/usr/bin/uptime\" }, "),
-        );
-        let s = settings(&h.policy, "/opt/rack/rack");
-        assert_eq!(
-            s["hooks"]["PreToolUse"][0]["hooks"][0]["args"],
-            json!(["policy", "hook"])
-        );
-        assert_eq!(s["permissions"]["allow"], json!(["Bash(/usr/bin/uptime)"]));
-        assert_eq!(s["crossSessionInbound"], "accept");
-        assert!(
-            !s["permissions"]["deny"]
-                .as_array()
-                .expect("deny")
-                .contains(&json!("WebFetch"))
-        );
     }
 
     /// The protected set of a fixture: its config dir, a home under its root, no extras.
@@ -1703,23 +1560,5 @@ network = ["example.org:443"]
                 );
             }
         }
-    }
-
-    #[test]
-    fn settings_need_no_policy() {
-        let s = settings_for(None, "/opt/rack/rack");
-        assert_eq!(s["hooks"]["PreToolUse"][0]["hooks"][0]["command"], "/opt/rack/rack");
-        assert_eq!(s["permissions"]["defaultMode"], "default");
-        assert_eq!(s["permissions"]["allow"], json!([]));
-        assert_eq!(s["permissions"]["deny"], json!(["Bash(sudo *)"]));
-        assert_eq!(s["crossSessionInbound"], "accept");
-    }
-
-    #[test]
-    fn host_port_of_urls() {
-        assert_eq!(host_port("https://a.b/x").as_deref(), Some("a.b:443"));
-        assert_eq!(host_port("http://a.b:8080?x").as_deref(), Some("a.b:8080"));
-        assert_eq!(host_port("ftp://a.b/"), None);
-        assert_eq!(host_port("https://u@a.b/"), None);
     }
 }

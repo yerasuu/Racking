@@ -91,15 +91,8 @@ fn add_file(path: &Path, name: &str, size: u64, exec: bool, out: &mut dyn Write)
         .map_err(|e| format!("write the archive: {e}"))
 }
 
-#[cfg(unix)]
 fn executable(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(not(unix))]
-fn executable(_meta: &fs::Metadata) -> bool {
-    false
+    crate::platform::is_executable(meta)
 }
 
 fn write_header(out: &mut dyn Write, name: &str, kind: u8, mode: u32, size: u64) -> Result<(), String> {

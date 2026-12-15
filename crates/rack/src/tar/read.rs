@@ -384,16 +384,8 @@ fn write_file(target: &Path, entry: &Entry, data: &mut dyn Read, overwrite: Over
     }
 }
 
-#[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
-        .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))
-}
-
-#[cfg(not(unix))]
-fn set_mode(_path: &Path, _mode: u32) -> Result<(), String> {
-    Ok(())
+    crate::platform::set_mode(path, mode).map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))
 }
 
 #[cfg(test)]

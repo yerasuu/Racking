@@ -237,7 +237,7 @@ impl Roots {
     #[must_use]
     pub fn new(values: &[String], flavor: Flavor) -> Self {
         let windows = matches!(flavor, Flavor::Windows);
-        let case = if windows || cfg!(target_os = "macos") {
+        let case = if windows || crate::platform::FOLDS_CASE {
             Case::Insensitive
         } else {
             Case::Sensitive

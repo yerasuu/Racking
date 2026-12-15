@@ -111,15 +111,7 @@ pub fn clear_active(path: &Path) -> Result<(), String> {
 }
 
 fn private(opts: &mut OpenOptions) -> &mut OpenOptions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-    }
-    #[cfg(not(unix))]
-    {
-        opts
-    }
+    crate::platform::private_mode(opts)
 }
 
 /// One line of the audit log. Never a job body, a command line or a token.

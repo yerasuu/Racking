@@ -1,0 +1,310 @@
+//! Linux and macOS. Where the two differ, the item says so: `/proc` is Linux only (the parent
+//! process, a command line, the uid behind `/etc/passwd`), so macOS takes the fallback the code
+//! always had there; the notifier is `notify-send` on Linux and `osascript` on macOS.
+
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use super::ConfigBase;
+use crate::client::Result;
+
+pub const CONFIG_BASE: ConfigBase = ConfigBase::Xdg;
+pub const HOME_VAR: &str = "HOME";
+pub const FILE_MODES: bool = true;
+pub const WINDOWS_PATHS: bool = false;
+/// macOS file systems ignore case by default, like Windows ones; Linux ones do not.
+pub const FOLDS_CASE: bool = cfg!(target_os = "macos");
+pub const ROOT_ACTIONS: bool = true;
+pub const RUNNING_EXE_LOCKED: bool = false;
+pub const INBOX_NEEDS_TOKEN: bool = false;
+
+#[cfg(not(target_os = "macos"))]
+pub const NOTIFIER: &str = "notify-send";
+#[cfg(not(target_os = "macos"))]
+pub const NOTIFIER_NAME: &str = "notify-send on PATH";
+#[cfg(target_os = "macos")]
+pub const NOTIFIER: &str = "osascript";
+#[cfg(target_os = "macos")]
+pub const NOTIFIER_NAME: &str = "osascript on PATH";
+
+pub type InboxConn = UnixStream;
+
+/// How long one write to an inbox may block: a session that stopped reading must not stall the
+/// daemon, which serves every job of the agent from one thread.
+const WRITE_WAIT: Duration = Duration::from_secs(5);
+
+pub fn private_mode(opts: &mut OpenOptions) -> &mut OpenOptions {
+    opts.mode(0o600)
+}
+
+pub fn private_dir_mode(builder: &mut DirBuilder) -> &mut DirBuilder {
+    builder.mode(0o700)
+}
+
+pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+pub fn file_uid(meta: &Metadata) -> Option<u32> {
+    Some(meta.uid())
+}
+
+pub fn file_mode(meta: &Metadata) -> Option<u32> {
+    Some(meta.mode())
+}
+
+pub fn is_executable(meta: &Metadata) -> bool {
+    meta.permissions().mode() & 0o111 != 0
+}
+
+pub fn hard_link_id(meta: &Metadata) -> Option<(u64, u64)> {
+    (meta.nlink() > 1).then(|| (meta.dev(), meta.ino()))
+}
+
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+pub fn effective_uid() -> Option<u32> {
+    // The owner of `/proc/self` is the effective uid, so no libc call is needed; where /proc is
+    // missing (macOS), a fresh file is owned by the (file-system) uid, the same for a plain process.
+    if let Ok(meta) = fs::metadata("/proc/self") {
+        return Some(meta.uid());
+    }
+    let probe = std::env::temp_dir().join(format!("rack-uid-{}", std::process::id()));
+    let uid = File::create(&probe).and_then(|f| f.metadata()).map(|m| m.uid()).ok();
+    let _ = fs::remove_file(&probe);
+    uid
+}
+
+#[cfg(target_os = "linux")]
+pub fn own_passwd() -> Option<(u32, String)> {
+    let uid = fs::metadata("/proc/self").ok()?.uid();
+    Some((uid, fs::read_to_string("/etc/passwd").ok()?))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn own_passwd() -> Option<(u32, String)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid ...`: comm may hold spaces and parentheses, so read after the last `)`.
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn parent_pid(_pid: u32) -> Option<u32> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_args(pid: u32) -> Vec<String> {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .unwrap_or_default()
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_args(_pid: u32) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+pub fn own_parent() -> Result<u32> {
+    parent_pid(std::process::id())
+        .ok_or_else(|| crate::client::RackError::Local("cannot read this process's parent from /proc".to_owned()))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn own_parent() -> Result<u32> {
+    Ok(std::os::unix::process::parent_id())
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_alive(pid: u32, uid: Option<u32>) -> std::result::Result<(), &'static str> {
+    let meta = fs::metadata(format!("/proc/{pid}")).map_err(|_| "process gone")?;
+    if uid.is_some_and(|u| u != meta.uid()) {
+        return Err("process of another user");
+    }
+    Ok(())
+}
+
+// NOTE: untested (macOS, BSD): `kill -0` from the system, with argv only.
+#[cfg(not(target_os = "linux"))]
+pub fn process_alive(pid: u32, _uid: Option<u32>) -> std::result::Result<(), &'static str> {
+    let ran = Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match ran {
+        Ok(s) if s.success() => Ok(()),
+        _ => Err("process gone"),
+    }
+}
+
+pub fn terminate(pid: u32) {
+    if let Some(kill) = ["/usr/bin/kill", "/bin/kill"].iter().find(|p| Path::new(p).is_file()) {
+        let _ = Command::new(kill)
+            .args(["-TERM", "--", &pid.to_string()])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn open_terminal() -> io::Result<(File, File)> {
+    Ok((
+        File::open("/dev/tty")?,
+        OpenOptions::new().write(true).open("/dev/tty")?,
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn notifier_command(program: &Path, title: &str, text: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(["--app-name=rack", "--", title, text]);
+    cmd
+}
+
+#[cfg(target_os = "macos")]
+pub fn notifier_command(program: &Path, title: &str, text: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        title,
+        text,
+    ]);
+    cmd
+}
+
+pub fn connect_inbox(path: &Path) -> io::Result<InboxConn> {
+    let conn = UnixStream::connect(path)?;
+    conn.set_write_timeout(Some(WRITE_WAIT))?;
+    Ok(conn)
+}
+
+pub fn inbox_alive(path: &Path) -> bool {
+    path.exists()
+}
+
+pub fn usable_socket(path: &Path, uid: Option<u32>) -> std::result::Result<(), &'static str> {
+    if !path.is_absolute() {
+        return Err("socket path not absolute");
+    }
+    let meta = fs::symlink_metadata(path).map_err(|_| "socket gone")?;
+    if !meta.file_type().is_socket() {
+        return Err("not a socket");
+    }
+    if uid.is_some_and(|u| u != meta.uid()) {
+        return Err("socket of another user");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("rack-platform-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    #[test]
+    fn private_files_and_dirs_get_their_modes() {
+        let dir = temp("modes");
+        let file = dir.join("f");
+        private_mode(OpenOptions::new().write(true).create_new(true))
+            .open(&file)
+            .expect("create");
+        let mode = |p: &Path| file_mode(&fs::metadata(p).expect("meta")).expect("mode") & 0o777;
+        assert_eq!(mode(&file), 0o600);
+        let sub = dir.join("a/b");
+        private_dir_mode(DirBuilder::new().recursive(true))
+            .create(&sub)
+            .expect("mkdir");
+        assert_eq!(mode(&sub), 0o700);
+        set_mode(&file, 0o755).expect("chmod");
+        assert_eq!(mode(&file), 0o755);
+        assert!(is_executable(&fs::metadata(&file).expect("meta")));
+        assert_eq!(
+            file_uid(&fs::metadata(&file).expect("meta")),
+            effective_uid(),
+            "a new file is the process's"
+        );
+        assert!(sync_dir(&dir).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_file_with_several_links_has_a_link_id() {
+        let dir = temp("links");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, "x").expect("a");
+        assert_eq!(hard_link_id(&fs::metadata(&a).expect("meta")), None);
+        fs::hard_link(&a, &b).expect("link");
+        let id = hard_link_id(&fs::metadata(&a).expect("meta")).expect("linked");
+        assert_eq!(hard_link_id(&fs::metadata(&b).expect("meta")), Some(id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn this_process_is_alive_and_has_a_parent() {
+        assert_eq!(process_alive(std::process::id(), effective_uid()), Ok(()));
+        let parent = own_parent().expect("parent");
+        assert_eq!(parent, std::os::unix::process::parent_id());
+        if cfg!(target_os = "linux") {
+            assert_eq!(parent_pid(std::process::id()), Some(parent));
+            assert!(!process_args(std::process::id()).is_empty());
+            assert_eq!(
+                process_alive(std::process::id(), effective_uid().map(|u| u + 1)),
+                Err("process of another user")
+            );
+        } else {
+            assert_eq!(parent_pid(std::process::id()), None);
+            assert!(process_args(std::process::id()).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_socket_must_be_absolute_a_socket_and_its_owners() {
+        let dir = temp("sock");
+        let sock = dir.join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        let me = effective_uid();
+        assert_eq!(usable_socket(&sock, me), Ok(()));
+        assert!(inbox_alive(&sock));
+        assert!(connect_inbox(&sock).is_ok());
+        assert_eq!(usable_socket(&sock, me.map(|u| u + 1)), Err("socket of another user"));
+        assert_eq!(usable_socket(&dir, me), Err("not a socket"));
+        assert_eq!(
+            usable_socket(Path::new("rel.sock"), me),
+            Err("socket path not absolute")
+        );
+        assert_eq!(usable_socket(&dir.join("gone.sock"), me), Err("socket gone"));
+        assert!(!inbox_alive(&dir.join("gone.sock")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

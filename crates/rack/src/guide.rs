@@ -254,6 +254,34 @@ mod tests {
     /// Source of the `rack` binary, read so a command added there cannot escape these tests.
     const MAIN: &str = include_str!("main.rs");
 
+    /// The command modules `main.rs` dispatches to, where each command parses its options; a file
+    /// missing here fails `every_command_module_is_scanned`.
+    const COMMAND_SOURCES: &[(&str, &str)] = &[
+        ("agents.rs", include_str!("commands/agents.rs")),
+        ("attachments.rs", include_str!("commands/attachments.rs")),
+        ("binary.rs", include_str!("commands/binary.rs")),
+        ("delivery.rs", include_str!("commands/delivery.rs")),
+        ("inbox.rs", include_str!("commands/inbox.rs")),
+        ("jobs.rs", include_str!("commands/jobs.rs")),
+        ("links.rs", include_str!("commands/links.rs")),
+        ("local.rs", include_str!("commands/local.rs")),
+        ("mod.rs", include_str!("commands/mod.rs")),
+        ("send.rs", include_str!("commands/send.rs")),
+    ];
+
+    #[test]
+    fn every_command_module_is_scanned() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .expect("commands dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rs"))
+            .collect();
+        on_disk.sort();
+        let listed: Vec<&str> = COMMAND_SOURCES.iter().map(|(n, _)| *n).collect();
+        assert_eq!(on_disk, listed, "list every file of src/commands in COMMAND_SOURCES");
+    }
+
     /// The `USAGE` text of the binary.
     fn usage() -> &'static str {
         let usage = MAIN.split("const USAGE: &str = \"\\\n").nth(1).expect("USAGE");
@@ -380,10 +408,22 @@ mod tests {
             "update" => "self_update".to_owned(),
             other => other.replace('-', "_"),
         };
-        let Some(body) = MAIN.split(&format!("\nfn {function}(")).nth(1) else {
+        // A command's function is a private `fn` of `main.rs` or a `pub(crate) fn` of its module.
+        let found = std::iter::once(MAIN)
+            .chain(COMMAND_SOURCES.iter().map(|(_, text)| *text))
+            .find_map(|text| {
+                [format!("\nfn {function}("), format!("\npub(crate) fn {function}(")]
+                    .iter()
+                    .find_map(|start| text.split(start.as_str()).nth(1))
+            });
+        let Some(body) = found else {
             return Vec::new();
         };
-        let body = body.split("\nfn ").next().expect("function end");
+        let body = body
+            .split("\nfn ")
+            .next()
+            .and_then(|b| b.split("\npub(crate) fn ").next())
+            .expect("function end");
         let Some(call) = body.split("Opts::parse(").nth(1) else {
             return Vec::new();
         };

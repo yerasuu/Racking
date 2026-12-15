@@ -1,0 +1,453 @@
+//! The Bash tripwire of the protected set: a command line is only scanned as text for the protected
+//! places, file names and variables, `sudo` and its kin, and the owner's `rack` subcommands. A
+//! script, a variable or an encoded string gets past it (SECURITY.md).
+
+use std::path::Path;
+
+use super::rules::{INSTRUCTIONS, PRIVILEGE, instruction_write, privilege_file};
+use super::{Access, Protected, clean_text, normalize_text};
+
+/// Programs that run something as another user. Flagged in any word position of a command.
+pub(super) const ESCALATION: &[&str] = &["sudo", "su", "doas", "pkexec", "run0"];
+
+/// `rack` subcommands that change who the worker is, what it may do or which binary runs: the owner's.
+pub(super) const OWNER_COMMANDS: &[&str] = &["mode", "admin", "pause", "link", "unlink", "join", "update", "publish"];
+
+/// File names that are the rack state or a credential wherever they are written: a command line
+/// naming one is refused even when it reaches it by a relative path the scan cannot follow.
+pub(super) const BASENAMES: &[&str] = &[
+    "mode.json",
+    "rack.conf",
+    "policy.toml",
+    "policy-active.json",
+    "policy-audit.log",
+    ".credentials.json",
+    ".mcp.json",
+];
+
+/// Variables that name a protected place; a command line that uses one is refused.
+pub(super) const VARIABLES: &[&str] = &[
+    "$XDG_CONFIG_HOME",
+    "${XDG_CONFIG_HOME",
+    "$CLAUDE_CONFIG_DIR",
+    "${CLAUDE_CONFIG_DIR",
+    "$RACK_CONFIG",
+    "${RACK_CONFIG",
+    "$RACK_POLICY",
+    "${RACK_POLICY",
+    "$APPDATA",
+    "${APPDATA",
+    "%APPDATA%",
+    "$env:APPDATA",
+    "$env:RACK_",
+    "%RACK_",
+];
+
+/// Programs that write or replace the file they name.
+pub(super) const WRITE_VERBS: &[&str] = &[
+    "cp",
+    "mv",
+    "ln",
+    "install",
+    "dd",
+    "tee",
+    "rm",
+    "rmdir",
+    "unlink",
+    "truncate",
+    "shred",
+    "rsync",
+    "chmod",
+    "chown",
+    "patch",
+    "copy",
+    "move",
+    "del",
+    "set-content",
+    "out-file",
+    "copy-item",
+    "move-item",
+    "remove-item",
+    "add-content",
+    "new-item",
+];
+
+/// Programs that read a whole directory tree, or move into one.
+pub(super) const TREE_VERBS: &[&str] = &[
+    "cd",
+    "pushd",
+    "find",
+    "tar",
+    "zip",
+    "7z",
+    "rsync",
+    "rg",
+    "ag",
+    "du",
+    "tree",
+    "fd",
+    "scp",
+    "set-location",
+    "get-childitem",
+];
+
+/// The words of a normalised command line, split at blanks and shell punctuation, so a word in any
+/// position (after `eval`, inside `python -c`...) is seen.
+pub(in crate::policy) fn words(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || "[](){},;|&<>`=".contains(c))
+        .map(|w| w.trim_end_matches(['$', '\\']))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether a normalised command line looks like it writes a file: a redirection, a program that
+/// writes what it names, or `sed -i`.
+pub(in crate::policy) fn writes(text: &str, words: &[&str]) -> bool {
+    text.contains('>')
+        || words
+            .iter()
+            .any(|w| WRITE_VERBS.contains(&program_name(w)) || (w.starts_with("-i") && words.contains(&"sed")))
+}
+
+/// Whether a command line that names `rack root` is exactly one plain `rack root ...` argv: no
+/// shell syntax, no variables in front, `rack` by name or by this binary's path.
+pub(super) fn root_shape(command: &str, rack_exe: Option<&str>) -> bool {
+    crate::policy::shell::parse(command).is_ok_and(|argv| {
+        let program = argv.args[0].as_str();
+        argv.env.is_empty()
+            && (program == "rack" || program == "rack.exe" || Some(program) == rack_exe)
+            && argv.args.get(1).is_some_and(|s| s == "root")
+    })
+}
+
+/// Whether `needle` appears in `text` as a whole path: not glued to more name characters.
+pub(in crate::policy) fn contains_word(text: &str, needle: &str) -> bool {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.');
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + needle.len()..].chars().next();
+        // A needle that starts with a separator or a variable may follow anything.
+        let open = needle.starts_with(['/', '~', '$', '%']) || !before.is_some_and(name_char);
+        open && !after.is_some_and(name_char)
+    })
+}
+
+/// `sudo` of `/usr/bin/sudo`, `C:/x/sudo.exe` or `EXEC:sudo`.
+pub(in crate::policy) fn program_name(word: &str) -> &str {
+    let base = word.rsplit(['/', '\\', ':']).next().unwrap_or(word);
+    base.strip_suffix(".exe").unwrap_or(base)
+}
+
+/// Whether `rack mode ...` (the words after `rack`) only reads the mode or adds limits, which only
+/// tightens: `mode show`, `mode list`, `mode limit list`, `mode limit add ...`, `mode limit apply JOB`.
+pub(super) fn tightens_or_reads(rest: &[&str]) -> bool {
+    rest.iter()
+        .position(|w| *w == "mode")
+        .is_some_and(|at| mode_tightens_or_reads(&rest[at + 1..]))
+}
+
+/// The same test on the words after `rack mode`.
+pub(in crate::policy) fn mode_tightens_or_reads<S: AsRef<str>>(after_mode: &[S]) -> bool {
+    let word = |i: usize| after_mode.get(i).map(AsRef::as_ref);
+    matches!(
+        (word(0), word(1)),
+        (Some("show" | "list"), _) | (Some("limit"), Some("list" | "add" | "apply"))
+    )
+}
+
+/// The first word after `rack`'s global `--state FILE`, and the one after it.
+pub(super) fn rack_subcommand<'a>(rest: &[&'a str]) -> Option<(&'a str, Option<&'a str>)> {
+    let mut i = 0;
+    while let Some(w) = rest.get(i) {
+        match *w {
+            "--state" => i += 2,
+            w if w.starts_with("--state") => i += 1,
+            w => return Some((w, rest.get(i + 1).copied())),
+        }
+    }
+    None
+}
+
+impl Protected {
+    /// Why a string of an unknown tool's input names something protected: a needle, a protected
+    /// name, or an absolute path that resolves into the set.
+    #[must_use]
+    pub fn text(&self, value: &str, cwd: &str) -> Option<String> {
+        let text = normalize_text(value, self.case, self.windows);
+        if let Some(why) = self.needle(&text) {
+            return Some(why);
+        }
+        let looks_absolute = Path::new(value).is_absolute() || value.starts_with('/');
+        (looks_absolute && !value.contains('\n'))
+            .then(|| self.file(value.trim(), cwd, Access::Write))
+            .flatten()
+    }
+
+    /// Why a Bash command line trips the wire: it names a protected place, runs a program that
+    /// escalates, runs an owner's `rack` command, writes the `rack` binary, or reads a tree above a
+    /// protected place. Best effort on the text only.
+    #[must_use]
+    pub fn bash(&self, command: &str, rack_exe: Option<&str>) -> Option<String> {
+        let text = normalize_text(command, self.case, self.windows);
+        if let Some(why) = self.needle(&text) {
+            return Some(why);
+        }
+        let words = words(&text);
+        let raw_exe = rack_exe;
+        let rack_exe = rack_exe.map(|e| clean_text(e, self.case, self.windows));
+        for (i, w) in words.iter().enumerate() {
+            let name = program_name(w);
+            if ESCALATION.contains(&name) {
+                return Some(format!("`{name}` runs commands as another user"));
+            }
+            let is_rack = name == "rack" || rack_exe.as_deref() == Some(*w);
+            if is_rack && let Some((sub, next)) = rack_subcommand(&words[i + 1..]) {
+                if sub == "mode" && tightens_or_reads(&words[i + 1..]) {
+                    continue;
+                }
+                if sub == "root" && !root_shape(command, raw_exe) {
+                    return Some(
+                        "`rack root` runs only as one plain command, `rack root run NAME --arg KEY=VALUE...`: no \
+                         pipes, `;`, `&&`, substitutions or variables in front"
+                            .to_owned(),
+                    );
+                }
+                if OWNER_COMMANDS.contains(&sub) {
+                    return Some(format!("`rack {sub}` is the owner's"));
+                }
+                if sub == "policy" && next == Some("init") {
+                    return Some("`rack policy init` is the owner's".to_owned());
+                }
+            }
+        }
+        if writes(&text, &words) {
+            let binary = |w: &str| {
+                let w = w.trim_end_matches('/');
+                self.roots
+                    .iter()
+                    .any(|r| r.write_only && r.needles.iter().any(|n| n == w))
+                    || self
+                        .exe_dir
+                        .as_deref()
+                        .is_some_and(|d| w == d || w.strip_prefix(d).is_some_and(|rest| rest.starts_with("/rack")))
+            };
+            if let Some(w) = words.iter().find(|w| binary(w)) {
+                return Some(format!("the command writes {w}, the rack binary or its neighbours"));
+            }
+        }
+        if !self.windows
+            && writes(&text, &words)
+            && let Some(w) = words.iter().find(|w| privilege_file(w))
+        {
+            return Some(format!("the command writes {w}, {PRIVILEGE}"));
+        }
+        if let Some(w) = instruction_write(&text, &words) {
+            return Some(format!("the command writes {w}, {INSTRUCTIONS}"));
+        }
+        let tree = words.iter().any(|w| {
+            TREE_VERBS.contains(&program_name(w))
+                || *w == "--recursive"
+                || *w == "--archive"
+                || *w == "-a"
+                || (w.starts_with('-') && !w.starts_with("--") && w.contains(['r', 'R']))
+        });
+        let above = |w: &str| {
+            let w = if w == "/" { w } else { w.trim_end_matches('/') };
+            self.ancestors.iter().any(|a| a == w)
+        };
+        if tree && let Some(w) = words.iter().find(|w| above(w)) {
+            return Some(format!(
+                "the command reads or enters {w}, above protected places; name a narrower directory"
+            ));
+        }
+        None
+    }
+
+    /// The needle checks shared by Bash and other tools' strings: name rules, variables, protected
+    /// file names and the spellings of the protected roots (except the binary's, which may be run).
+    fn needle(&self, text: &str) -> Option<String> {
+        if text.contains(".claude/settings") || text.contains(".claude/hooks") {
+            return Some("the command names Claude Code's settings or hooks".to_owned());
+        }
+        if let Some(v) = VARIABLES
+            .iter()
+            .find(|v| text.contains(clean_text(v, self.case, self.windows).as_str()))
+        {
+            return Some(format!("the command uses {v}, which names a protected place"));
+        }
+        if let Some(b) = BASENAMES
+            .iter()
+            .find(|b| contains_word(text, &clean_text(b, self.case, self.windows)))
+        {
+            return Some(format!("the command names {b}, a protected file"));
+        }
+        self.roots.iter().filter(|r| !r.write_only).find_map(|root| {
+            root.needles
+                .iter()
+                .find(|n| contains_word(text, n))
+                .map(|n| format!("the command names the protected {n}"))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    use super::super::tests::{cwd, unix};
+    use super::super::*;
+    use super::*;
+    use crate::policy::tests::Fixture;
+
+    #[test]
+    fn bash_tripwire_on_unix() {
+        let f = Fixture::new("protected-bash");
+        let p = unix(&f);
+        let conf = f.conf.display().to_string();
+        let home = f.root.join("home").display().to_string();
+        for cmd in [
+            "sudo ls".to_owned(),
+            "ls && sudo -u root id".to_owned(),
+            "/usr/bin/sudo id".to_owned(),
+            "echo hi | doas sh".to_owned(),
+            "env FOO=1 su -".to_owned(),
+            "bash -c 'sudo id'".to_owned(),
+            "echo \"$(sudo id)\"".to_owned(),
+            "timeout 10 sudo id".to_owned(),
+            "rack mode set open --for 1h".to_owned(),
+            "rack --state /tmp/s admin pause".to_owned(),
+            "rack update".to_owned(),
+            "rack link".to_owned(),
+            "rack unlink a b".to_owned(),
+            "rack join CODE --server http://x".to_owned(),
+            "rack pause".to_owned(),
+            "rack policy init --workdir /".to_owned(),
+            "/opt/rack/rack mode off".to_owned(),
+            "cat ~/.ssh/id_rsa".to_owned(),
+            "cat $HOME/.aws/credentials".to_owned(),
+            "cd && cat .ssh/id_rsa".to_owned(),
+            format!("cat {conf}/rack.conf"),
+            format!("echo x > {conf}/mode.json"),
+            format!("cp x {home}/.claude/settings.json"),
+            format!("ls {home}/.claude"),
+            "cp x .claude/settings.local.json".to_owned(),
+            format!("cat {}/vault/key", f.root.display()),
+            // Item 1: owner commands anywhere, through a pty or an interpreter.
+            "echo y | script -qec \"rack mode set open --for 24h\" /dev/null".to_owned(),
+            "python3 -c \"import pty; pty.spawn(['rack','mode','set','open','--for','1h'])\"".to_owned(),
+            "perl -e 'system(\"rack mode off\")'".to_owned(),
+            "ruby -e '`rack update`'".to_owned(),
+            "unbuffer rack link".to_owned(),
+            "expect -c 'spawn rack mode set open --for 1h'".to_owned(),
+            "socat - EXEC:'rack mode set open --for 1h',pty".to_owned(),
+            // Item 5: other spellings of the config directory.
+            "cd ~/.config && echo x > rack/mode.json".to_owned(),
+            "echo x > $XDG_CONFIG_HOME/rack/x".to_owned(),
+            "cat ${XDG_CONFIG_HOME:-~/.config}/rack/x".to_owned(),
+            "cat $RACK_CONFIG".to_owned(),
+            "cat ~/./.ssh/id_rsa".to_owned(),
+            "cat ~//.ssh/id_rsa".to_owned(),
+            "cat ~/\".ssh\"/id_rsa".to_owned(),
+            "cat ~/\\.ssh/id_rsa".to_owned(),
+            "cat ../x/.credentials.json".to_owned(),
+            "grep -r token ~".to_owned(),
+            "grep -rn token $HOME/".to_owned(),
+            "tar czf /tmp/x.tgz ~/.config".to_owned(),
+            "find ~ -name id_rsa".to_owned(),
+            format!("cd {home}"),
+            "rg secret /".to_owned(),
+            // Item 6: escalation in any position, continuation lines, redirections first.
+            "eval sudo id".to_owned(),
+            "eval rack mode off".to_owned(),
+            "env -u FOO sudo id".to_owned(),
+            "timeout -s KILL 5 sudo id".to_owned(),
+            "find . -exec sudo id \\;".to_owned(),
+            "watch -n1 sudo id".to_owned(),
+            "ssh localhost sudo id".to_owned(),
+            "systemd-run --user rack mode off".to_owned(),
+            ">x sudo id".to_owned(),
+            "2>/dev/null sudo id".to_owned(),
+            "rack \\\nmode off".to_owned(),
+            // Removing a limit loosens; adding one does not hide a second command.
+            "rack mode limit remove net".to_owned(),
+            "rack mode limit clear".to_owned(),
+            "rack mode limit".to_owned(),
+            "rack mode set auto".to_owned(),
+            "rack mode off".to_owned(),
+            "rack mode limit apply j1; rack mode limit remove net".to_owned(),
+            "rack mode limit add net=none; rack mode set open --for 1h".to_owned(),
+            "rack mode".to_owned(),
+        ] {
+            assert!(p.bash(&cmd, Some("/opt/rack/rack")).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "ls -la",
+            "ls -la ~",
+            "cargo test --workspace",
+            "rack show j1",
+            "rack policy show",
+            "rack mode-like",
+            "grep -r sudoers docs",
+            "ls .claude/commands",
+            "cat notes/.sshrc",
+            "cd /tmp/build && make",
+            "rack result j1 --body done",
+            "rack mode show",
+            "rack mode list",
+            "rack mode limit list",
+            "rack mode limit add net=none fs-write=/tmp",
+            "rack mode limit apply j42",
+        ] {
+            assert_eq!(p.bash(cmd, Some("/opt/rack/rack")), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn strings_of_other_tools_are_scanned() {
+        let f = Fixture::new("protected-text");
+        let p = unix(&f);
+        assert!(
+            p.text(&f.conf.join("mode.json").display().to_string(), &cwd(&f))
+                .is_some()
+        );
+        assert!(p.text("please read ~/.ssh/id_rsa", &cwd(&f)).is_some());
+        assert_eq!(p.text("a harmless string", &cwd(&f)), None);
+        assert_eq!(p.text(&f.work.join("a.txt").display().to_string(), &cwd(&f)), None);
+    }
+
+    #[test]
+    fn bash_tripwire_on_windows_ignores_case_and_slashes() {
+        let p = Protected::new(&Sources {
+            config_dir: PathBuf::from(r"C:\Users\Me\AppData\Roaming\rack"),
+            policy_file: PathBuf::from(r"C:\Users\Me\AppData\Roaming\rack\policy.toml"),
+            rack_config: None,
+            home: Some(PathBuf::from(r"C:\Users\Me")),
+            appdata: Some(PathBuf::from(r"C:\Users\Me\AppData\Roaming")),
+            claude_dir: None,
+            exe: None,
+            extra: Vec::new(),
+            flavor: Flavor::Windows,
+        });
+        // On Linux `C:\...` is no absolute path, so only spellings without a drive are checked here.
+        for cmd in [
+            r"type %USERPROFILE%\.ssh\id_rsa",
+            r"Get-Content $env:USERPROFILE\.SSH\id_rsa",
+            r"Get-Content $env:APPDATA\Rack\rack.conf",
+            r"type %appdata%\gcloud\credentials.db",
+            r"C:\tools\Rack.exe mode off",
+            "RACK.EXE update",
+            r"copy x .Claude\Settings.json",
+            // Item 12: names Windows reads the same.
+            r"type %USERPROFILE%\.ssh.\id_rsa",
+            r"type %USERPROFILE%\.ssh \id_rsa",
+            r"type c:\users\me\.ssh\id_rsa::$DATA",
+        ] {
+            assert!(p.bash(cmd, Some(r"C:\tools\rack.exe")).is_some(), "{cmd}");
+        }
+        assert_eq!(p.bash("dir C:\\work", Some(r"C:\tools\rack.exe")), None);
+        assert_eq!(clean(r"C:\A\B.\c ::$DATA", Case::Insensitive, true), "c:/a/b/c");
+        assert_eq!(
+            clean_text(r"$env:APPDATA\x.", Case::Insensitive, true),
+            "$env:appdata/x"
+        );
+    }
+}

@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use rack::client::{RackError, Result, local};
 use rack::policy::journal;
 
+use rack::platform::{self, usable_socket};
+
 use crate::listen::{SOCKET_VAR, TOKEN_VAR};
+use crate::mode_cmd::is_claude_code;
 
 /// An entry older than this is dropped even if its process seems alive: by then the pid has
 /// likely been reused, and a session that really lives that long registers again on resume.
@@ -55,13 +58,12 @@ pub fn register(config_dir: &Path, pid: Option<u32>) -> Result<()> {
             ))
         })?;
     let token = std::env::var(TOKEN_VAR).ok().filter(|t| !t.is_empty());
-    if cfg!(windows) && token.is_none() {
+    if platform::INBOX_NEEDS_TOKEN && token.is_none() {
         return Err(RackError::Usage(format!(
             "on Windows the session's pipe needs its token ({TOKEN_VAR}): run rack session register from that \
              session's hook"
         )));
     }
-    #[cfg(unix)]
     if let Err(why) = usable_socket(&socket, own_uid()) {
         return Err(RackError::Local(format!(
             "the session inbox {} is not usable ({why}); nothing registered",
@@ -103,21 +105,20 @@ pub fn unregister(config_dir: &Path, pid: Option<u32>) -> Result<()> {
 }
 
 /// The pid that names this session: the nearest Claude Code process above this one (the hook
-/// runs through a shell that exits at once), else the parent.
-#[cfg(target_os = "linux")]
+/// runs through a shell that exits at once), else the parent. Only Linux can read the process
+/// tree; elsewhere `platform::parent_pid` ends the walk at once, so it is the parent (macOS), or
+/// `platform::own_parent` asks for `--pid` (Windows).
 fn session_pid() -> Result<u32> {
-    use crate::mode_cmd::{is_claude_code, proc_args, proc_parent};
-    let parent = proc_parent(std::process::id())
-        .ok_or_else(|| RackError::Local("cannot read this process's parent from /proc".to_owned()))?;
+    let parent = platform::own_parent()?;
     let mut pid = parent;
     for _ in 0..ANCESTORS {
         if pid <= 1 {
             break;
         }
-        if is_claude_code(&proc_args(pid)) {
+        if is_claude_code(&platform::process_args(pid)) {
             return Ok(pid);
         }
-        match proc_parent(pid) {
+        match platform::parent_pid(pid) {
             Some(p) => pid = p,
             None => break,
         }
@@ -125,30 +126,8 @@ fn session_pid() -> Result<u32> {
     Ok(parent)
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn session_pid() -> Result<u32> {
-    let _ = ANCESTORS;
-    Ok(std::os::unix::process::parent_id())
-}
-
-// NOTE: untested. Windows offers no parent pid without an API rack does not bind, so the hook
-// passes it (docs/hooks/settings.windows.example.json).
-#[cfg(not(unix))]
-fn session_pid() -> Result<u32> {
-    let _ = ANCESTORS;
-    Err(RackError::Usage(
-        "on Windows pass --pid PID (the Claude Code process the hook runs under)".to_owned(),
-    ))
-}
-
-#[cfg(unix)]
 pub fn own_uid() -> Option<u32> {
-    crate::daemon::effective_uid()
-}
-
-#[cfg(not(unix))]
-pub fn own_uid() -> Option<u32> {
-    None
+    platform::effective_uid()
 }
 
 /// Every usable session, after removing the entries that are not: a dead pid, a file or process
@@ -185,15 +164,14 @@ fn check(path: &Path, name: &str, uid: Option<u32>, now: u64) -> std::result::Re
     if !meta.is_file() {
         return Err("not a regular file");
     }
-    #[cfg(unix)]
+    // Windows files have no uid or mode here: their entries go by the profile's ACL.
+    if let Some(owner) = platform::file_uid(&meta)
+        && uid.is_some_and(|u| u != owner)
     {
-        use std::os::unix::fs::MetadataExt;
-        if uid.is_some_and(|u| u != meta.uid()) {
-            return Err("owned by another user");
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err("readable by others");
-        }
+        return Err("owned by another user");
+    }
+    if platform::file_mode(&meta).is_some_and(|m| m & 0o077 != 0) {
+        return Err("readable by others");
     }
     let pid: u32 = name
         .strip_suffix(".json")
@@ -207,60 +185,9 @@ fn check(path: &Path, name: &str, uid: Option<u32>, now: u64) -> std::result::Re
     if now.saturating_sub(session.started) > MAX_AGE_SECS {
         return Err("too old");
     }
-    alive(pid, uid)?;
-    #[cfg(unix)]
+    platform::process_alive(pid, uid)?;
     usable_socket(&session.socket, uid)?;
     Ok(session)
-}
-
-/// Whether `pid` runs, as `uid` where that can be told.
-#[cfg(target_os = "linux")]
-fn alive(pid: u32, uid: Option<u32>) -> std::result::Result<(), &'static str> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(format!("/proc/{pid}")).map_err(|_| "process gone")?;
-    if uid.is_some_and(|u| u != meta.uid()) {
-        return Err("process of another user");
-    }
-    Ok(())
-}
-
-// NOTE: untested (macOS, BSD): `kill -0` from the system, with argv only.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn alive(pid: u32, _uid: Option<u32>) -> std::result::Result<(), &'static str> {
-    let ran = std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match ran {
-        Ok(s) if s.success() => Ok(()),
-        _ => Err("process gone"),
-    }
-}
-
-// NOTE: untested. Without a process API, Windows entries go only by age and `unregister`.
-#[cfg(not(unix))]
-fn alive(_pid: u32, _uid: Option<u32>) -> std::result::Result<(), &'static str> {
-    Ok(())
-}
-
-/// A Unix socket at an absolute path, owned by `uid`: a socket planted by another user, or a
-/// path that is something else, is never written to.
-#[cfg(unix)]
-fn usable_socket(path: &Path, uid: Option<u32>) -> std::result::Result<(), &'static str> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-    if !path.is_absolute() {
-        return Err("socket path not absolute");
-    }
-    let meta = fs::symlink_metadata(path).map_err(|_| "socket gone")?;
-    if !meta.file_type().is_socket() {
-        return Err("not a socket");
-    }
-    if uid.is_some_and(|u| u != meta.uid()) {
-        return Err("socket of another user");
-    }
-    Ok(())
 }
 
 /// The session to hand jobs to: the newest one working in `workdir` (the worker's folder), else

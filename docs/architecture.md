@@ -1,0 +1,90 @@
+# Architecture (developer note)
+
+Internal note for people changing the code; not a command, so it is not in `rack guide`. Where files live and who must own them is in [layout.md](layout.md); the wire protocol in [protocol.md](protocol.md).
+
+## Crates
+
+| Crate | What it is |
+|---|---|
+| `crates/racking-server` | The HTTP server (lib + `racking-server` binary): jobs, agents, links, uploads, the release store. Runs on Unix. |
+| `crates/rack` | The client: a library (`rack::...`, also used by `racking-mcp`) and the `rack` binary. Runs on Linux, macOS and Windows. |
+| `crates/racking-mcp` | An MCP stdio server over `rack::client`; stdout is the protocol, logs go to stderr. |
+
+## `rack`: the library (`src/lib.rs`)
+
+| Module | Purpose |
+|---|---|
+| `client.rs` | Blocking HTTP client over the Racking API, errors (`RackError`) and job types. |
+| `config.rs` | The server URL and token (`RACK_URL`, `RACK_TOKEN`, `rack.conf`) and the daemon switches, from the `Layout`. |
+| `layout.rs`, `layout/facts.rs`, `layout/system.rs` | Where every file is and who must own it: user, system or broken install ([layout.md](layout.md)). |
+| `platform/` | Everything that differs per operating system (below). |
+| `policy/mod.rs` | The worker's local policy: loading, validation, profiles. |
+| `policy/decide.rs` | Whether a job may start a profile (`rack policy decide`). |
+| `policy/hook/mod.rs` | The `PreToolUse` hook's decision: verdicts, layers per mode, the truth-table tests. |
+| `policy/hook/settings.rs` | `settings_for`: the `--settings` file that registers the hook. |
+| `policy/hook/shape.rs` | The shape of a hook input and the field helpers shared with the limits. |
+| `policy/protected/mod.rs` | The protected set of `auto`: its places (`Sources`), file and search checks, hard links, path spellings. |
+| `policy/protected/command.rs` | The Bash tripwire: command lines scanned for protected names, `sudo` and the owner's `rack` subcommands. |
+| `policy/protected/rules.rs` | Files protected by what they are: instruction files, Claude Code settings and hooks, sudoers and polkit. |
+| `policy/limits.rs` | The owner's limits stacked on any mode. |
+| `policy/mode.rs` | `mode.json`: read, plan, write, and the writers' lock. |
+| `policy/journal.rs` | The active profile and the audit log. |
+| `policy/paths.rs`, `policy/glob.rs`, `policy/shell.rs` | Resolved paths, anchored patterns, a plain-argv reader of Bash commands. |
+| `policy/root.rs` | Root actions: their definitions and argument checks. |
+| `root.rs` | Runs one root action through `sudo -n`. |
+| `ask.rs`, `history.rs`, `needs.rs`, `receipts.rs`, `text.rs`, `upload.rs` | Shared by `rack` and `racking-mcp`: ask-and-wait, threads and search, capability checks, receipts, one-line job text, chunked uploads. |
+| `tar/` | A strict ustar reader and a deterministic writer for folder attachments. |
+| `guide.rs`, `release.rs`, `out.rs` | Embedded help (`COMMANDS`), the release-notes gate, stdout that survives a closed pipe. |
+
+## `rack`: the binary (`src/main.rs`)
+
+`main.rs` holds the entry point, `USAGE`, the option parser (`Opts`) and the dispatch; each command is a function in one of the `commands/` modules, which are glue over the modules below them.
+
+| Module | Purpose |
+|---|---|
+| `commands/agents.rs` | `whoami`, `agents`, `about`, `capabilities`, `admin`. |
+| `commands/send.rs` | `send`, `say`, `notify`, `ask`, `report`. |
+| `commands/inbox.rs` | `inbox`, `wait`, `outbox`, `pull`, and the listing lines. |
+| `commands/jobs.rs` | `show`, `thread`, `search`, `accept`, `reject`, `result`, `overdue`, `close`. |
+| `commands/attachments.rs` | `attach`, `get-attachment`. |
+| `commands/delivery.rs` | `watch`, `listen`, `daemon`, `session`. |
+| `commands/links.rs` | `link`, `join`, `links`, `unlink`. |
+| `commands/local.rs` | `mode`, `policy`, `root`: this machine's controls, no server needed. |
+| `commands/binary.rs` | `update`, `publish`. |
+| `mode_cmd.rs`, `policy_cmd.rs`, `root_cmd.rs` | The work behind `rack mode`, `rack policy` (`Files`) and `rack root`. |
+| `pairing.rs` | Pairing codes, fingerprints, the terminal confirmation, writing `rack.conf`. |
+| `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications. |
+| `session.rs`, `listen.rs`, `watch.rs` | The session registry, a session's inbox, the watch loop. |
+| `pull.rs`, `state.rs`, `update/` | Jobs to `kb` entries, local cursors, `rack update`. |
+
+A new command needs its dispatch arm and `USAGE` line in `main.rs`, its function in a `commands/` module (a `pub(crate) fn` named after the command; `update` is `self_update`), its `COMMANDS` entry and `docs/commands/<name>.md`; `guide.rs`'s tests read `main.rs` and every file of `commands/` to check all of it.
+
+## The platform layer
+
+`crates/rack/src/platform/` is the only place that asks which operating system `rack` is built for:
+
+- `mod.rs` declares every operation once, documented, as a wrapper or a constant, and selects the implementation with one `cfg` each: `#[cfg(unix)] #[path = "unix.rs"] mod imp;` and the same for `windows.rs`.
+- `unix.rs` is Linux and macOS. Where they differ it uses `target_os` inside the file: `/proc` (parent process, command line, the uid behind `/etc/passwd`) is Linux only, so macOS gets the fallback it always had (no process walk, `kill -0` for liveness, its own parent pid); the notifier is `notify-send` on Linux and `osascript` on macOS; macOS folds case in the protected set.
+- `windows.rs` implements the same signatures. Where Windows has no implementation yet, it keeps what `rack` always did there: no owner or mode checks, no process tree (`--pid` asked for), every process alive, no `rack root` (the caller prints `root_cmd::WINDOWS`), the console instead of `/dev/tty`, a PowerShell toast, the inbox as a named pipe opened as a file.
+
+What it covers: private files and directories (`private_mode`, `private_dir_mode`, `set_mode`), file owner and mode (`file_uid`, `file_mode`, `FILE_MODES`, `is_executable`, `hard_link_id`), `sync_dir`, the current user (`effective_uid`, `own_passwd`), processes (`parent_pid`, `process_args`, `own_parent`, `process_alive`, `terminate`), the terminal (`open_terminal`), the notifier (`NOTIFIER`, `NOTIFIER_NAME`, `notifier_command`), the session inbox (`InboxConn`, `connect_inbox`, `inbox_alive`, `usable_socket`, `INBOX_NEEDS_TOKEN`), and facts the callers branch on (`CONFIG_BASE`, `HOME_VAR`, `WINDOWS_PATHS`, `FOLDS_CASE`, `ROOT_ACTIONS`, `RUNNING_EXE_LOCKED`). Locks need nothing of their own: `File::try_lock` is the same on every system, and the lock files are created through `private_mode`.
+
+Rules:
+
+- No `cfg` that names the system (`unix`, `windows`, `target_os`...) and no `std::os::unix` or `std::os::windows` outside `platform/`. A caller that needs a new difference adds a function (or constant) to `mod.rs`, `unix.rs` and `windows.rs` with the same signature and calls it.
+- Unit tests that need one system (a symlink, a mode bit, a Unix socket) may keep their `cfg` inside their file's `mod tests`, next to the code they test; tests of the platform functions themselves live in `unix.rs` and `windows.rs`. Integration tests in `crates/rack/tests/` may gate a whole file (`#![cfg(unix)]`).
+- `cfg!(debug_assertions)` (the `RACK_TEST_ROOT` switch in `layout/facts.rs`) is a build profile, not a system, and stays where it is.
+
+Adding a Windows implementation of something that is a no-op today: write it in `windows.rs` behind the existing signature (a new crate for Windows APIs is a dependency decision for the owner), keep the Unix behaviour unchanged, add tests under `#[cfg(test)]` in `windows.rs`, check the build with `cargo clippy -p rack --target x86_64-pc-windows-gnu --lib --bins -- -D warnings`, and update SECURITY.md where it says Windows is not covered. It changes behaviour on Windows, so it gets its own task and release note.
+
+## The grep gates
+
+- `crates/rack/tests/layout_gate.rs`: only `layout.rs` and `config.rs` find the config directory or read the path variables ([layout.md](layout.md#the-gate)).
+- `crates/rack/tests/platform_gate.rs`: no OS `cfg` or `std::os::{unix,windows}` outside `platform/` (each file's `mod tests` excepted), its `ALLOWED` list is empty, and `platform/mod.rs` selects exactly one file per system.
+- `crates/rack/src/guide.rs` tests: every command in `USAGE` and the dispatch has a `COMMANDS` entry and a complete help file, and every option a command parses is in its help.
+
+## Tests never touch the real machine's files
+
+- `rack`'s files: tests pass a temporary directory (`Layout::user_in(dir)`, `Files::in_dir`, `Fixture` in `policy::tests`), or set `XDG_CONFIG_HOME`/`HOME` for the processes they spawn; nothing reads `~/.config/rack`.
+- The system install: unit tests use the in-memory `Facts` (`layout::system::tests::Fake`), and `.cargo/config.toml` points `RACK_TEST_ROOT` at a directory that does not exist, so every debug binary a test starts resolves the user install whatever `/etc/rack` holds ([layout.md](layout.md#tests-and-rack_test_root)).
+- External programs are fakes on `PATH` or in a temp directory: `kb` for `rack pull`, `sudo` for root actions (`root::tests::FakeSudo`), `rack` scripts for `rack update`. No test runs `claude`, a real `sudo` or the real board.

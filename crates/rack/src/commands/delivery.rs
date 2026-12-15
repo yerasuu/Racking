@@ -1,0 +1,139 @@
+//! `rack watch`, `listen`, `daemon` and `session`: waiting for jobs and handing them to a session.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rack::client::{Client, RackError, Result};
+use rack::config;
+use rack::layout::Layout;
+
+use crate::{Opts, connect};
+
+pub(crate) fn watch(layout: &Layout, args: &[String], state_path: &Path) -> Result<()> {
+    let opts = Opts::parse(args, &["since", "timeout", "commit"], &["once", "no-save"])?;
+    opts.positionals(0, "no arguments besides options")?;
+    if let Some(next) = opts.number("commit")? {
+        let others = opts.value("since").is_some() || opts.value("timeout").is_some();
+        if others || opts.flag("once") || opts.flag("no-save") {
+            return Err(RackError::Usage("--commit N takes no other option".to_owned()));
+        }
+        return crate::watch::commit_cursor(state_path, next);
+    }
+    let cursor = if opts.flag("no-save") {
+        if !opts.flag("once") {
+            return Err(RackError::Usage(
+                "--no-save needs --once: the caller commits each batch with --commit N".to_owned(),
+            ));
+        }
+        crate::watch::Cursor::Print
+    } else {
+        crate::watch::Cursor::Save
+    };
+    watch_with(
+        &connect(layout)?,
+        layout,
+        &opts,
+        state_path,
+        opts.number("since")?,
+        crate::watch::Sink::Stdout,
+        cursor,
+    )
+}
+
+pub(crate) fn listen(c: &Client, layout: &Layout, args: &[String], state_path: &Path) -> Result<()> {
+    let opts = Opts::parse(args, &["socket", "timeout"], &["once"])?;
+    opts.positionals(0, "no arguments besides options")?;
+    let inbox = crate::listen::Inbox::from_env(opts.value("socket"))?;
+    watch_with(
+        c,
+        layout,
+        &opts,
+        state_path,
+        None,
+        crate::watch::Sink::Session(inbox),
+        crate::watch::Cursor::Save,
+    )
+}
+
+fn watch_with(
+    c: &Client,
+    layout: &Layout,
+    opts: &Opts,
+    state_path: &Path,
+    since: Option<i64>,
+    sink: crate::watch::Sink,
+    cursor: crate::watch::Cursor,
+) -> Result<()> {
+    crate::watch::Watch {
+        client: c,
+        layout,
+        state_path,
+        since,
+        mode: if opts.flag("once") {
+            crate::watch::Mode::Once
+        } else {
+            crate::watch::Mode::Forever
+        },
+        deadline: opts
+            .number("timeout")?
+            .map(|s| Instant::now() + Duration::from_secs(s.unsigned_abs())),
+        sink,
+        cursor,
+        poll: crate::watch::poll_interval(),
+    }
+    .run()
+}
+
+pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &["spool", "timeout"], &["once", "notify"])?;
+    opts.positionals(0, "no arguments besides options")?;
+    // Needed even with --spool: the lock and the mode live there.
+    let config_dir = layout.state_dir()?;
+    let mode_file = layout.mode_file()?;
+    let settings = config::daemon_settings(layout)?;
+    let spool = match opts.value("spool") {
+        Some(dir) => PathBuf::from(dir),
+        None => layout.spool_dir()?,
+    };
+    let client = connect(layout)?.labelled("daemon");
+    crate::daemon::Daemon {
+        client: &client,
+        layout,
+        config_dir,
+        mode_file: &mode_file,
+        spool_root: &spool,
+        mode: if opts.flag("once") {
+            crate::daemon::Mode::Once
+        } else {
+            crate::daemon::Mode::Forever
+        },
+        deadline: opts
+            .number("timeout")?
+            .map(|s| Instant::now() + Duration::from_secs(s.unsigned_abs())),
+        inject_main: settings.inject_main,
+        notify: opts.flag("notify") || settings.notify,
+    }
+    .run()
+}
+
+pub(crate) fn session(layout: &Layout, args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &["pid"], &[])?;
+    let pid = opts
+        .value("pid")
+        .map(|p| {
+            p.parse::<u32>()
+                .ok()
+                .filter(|n| *n > 1)
+                .ok_or_else(|| RackError::Usage("--pid must be a process id above 1".to_owned()))
+        })
+        .transpose()?;
+    let config_dir = layout.state_dir()?;
+    match opts.positional.as_slice() {
+        [what] if what == "register" => {
+            layout.dirs().check(config_dir)?;
+            crate::session::register(config_dir, pid)
+        }
+        [what] if what == "unregister" => crate::session::unregister(config_dir, pid),
+        _ => Err(RackError::Usage("expected register or unregister".to_owned())),
+    }
+}

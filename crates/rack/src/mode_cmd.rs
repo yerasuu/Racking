@@ -13,6 +13,7 @@ use rack::policy::mode::{self, Mode, Stored};
 use crate::pairing;
 use crate::policy_cmd::Files;
 use rack::layout::Layout;
+use rack::platform;
 
 /// Prints one line with every control character escaped, so a stored value or a reason quoting
 /// a damaged file can never forge a line or a terminal escape.
@@ -277,15 +278,16 @@ fn claude_session() -> Option<String> {
     claude_ancestor()
 }
 
-#[cfg(target_os = "linux")]
+/// A `claude` process among this one's ancestors. Only Linux can read the process tree; elsewhere
+/// `platform::parent_pid` ends the walk at once.
 fn claude_ancestor() -> Option<String> {
     let mut pid = std::process::id();
     for _ in 0..64 {
-        let ppid = proc_parent(pid)?;
+        let ppid = platform::parent_pid(pid)?;
         if ppid <= 1 {
             return None;
         }
-        let args = proc_args(ppid);
+        let args = platform::process_args(ppid);
         if is_claude_code(&args) {
             return Some(format!("process {ppid} ({}) is Claude Code", args.join(" ")));
         }
@@ -294,30 +296,10 @@ fn claude_ancestor() -> Option<String> {
     None
 }
 
-/// The parent of `pid`, from `/proc/PID/stat`.
-#[cfg(target_os = "linux")]
-pub(crate) fn proc_parent(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // `pid (comm) state ppid ...`: comm may hold spaces and parentheses, so read after the last `)`.
-    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-}
-
-/// The command line of `pid`; empty when it cannot be read.
-#[cfg(target_os = "linux")]
-pub(crate) fn proc_args(pid: u32) -> Vec<String> {
-    std::fs::read(format!("/proc/{pid}/cmdline"))
-        .unwrap_or_default()
-        .split(|b| *b == 0)
-        .filter(|a| !a.is_empty())
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect()
-}
-
 /// Claude Code's own command line: the `claude` executable (also as the native installer's
 /// `claude/versions/X.Y.Z`), or node running the package's `cli.js`. A comm name alone, or `claude`
 /// as some other program's argument, is not enough, so an unrelated program does not lock the owner
 /// out of `rack mode`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_claude_code(args: &[String]) -> bool {
     let base = |s: &str| s.rsplit(['/', '\\']).next().unwrap_or(s).to_owned();
     let Some(argv0) = args.first().map(|a| base(a)) else {
@@ -334,11 +316,6 @@ pub(crate) fn is_claude_code(args: &[String]) -> bool {
             let a = a.replace('\\', "/");
             a.contains("@anthropic-ai/claude-code/") && a.ends_with("cli.js")
         })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn claude_ancestor() -> Option<String> {
-    None
 }
 
 fn parse_limits(specs: &[&str]) -> Result<Vec<Limit>> {

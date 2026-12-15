@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use rack::client::{Client, job_id};
+use rack::platform;
 use rack::policy::journal;
 use rack::receipts::{self, Overdue};
 
@@ -99,8 +100,9 @@ impl Notify {
             if !self.warned {
                 self.warned = true;
                 eprintln!(
-                    "rack: daemon: --notify found no desktop notifier ({NOTIFIER_NAME}); overdue jobs show in rack \
-                     overdue only"
+                    "rack: daemon: --notify found no desktop notifier ({}); overdue jobs show in rack \
+                     overdue only",
+                    platform::NOTIFIER_NAME
                 );
             }
             return;
@@ -156,71 +158,20 @@ fn save(path: &Path, shown: &Shown) {
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-const NOTIFIER_NAME: &str = "notify-send on PATH";
-#[cfg(target_os = "macos")]
-const NOTIFIER_NAME: &str = "osascript on PATH";
-#[cfg(windows)]
-const NOTIFIER_NAME: &str = "powershell.exe on PATH";
-
 /// The platform's notifier, found on PATH.
 pub struct Notifier(PathBuf);
 
 fn find_notifier() -> Option<Notifier> {
-    let name = if cfg!(windows) {
-        "powershell.exe"
-    } else if cfg!(target_os = "macos") {
-        "osascript"
-    } else {
-        "notify-send"
-    };
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(platform::NOTIFIER))
         .find(|p| p.is_file())
         .map(Notifier)
 }
 
-/// The toast script: constant, reading its text from the environment.
-#[cfg(windows)]
-const TOAST: &str = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-$t = $x.GetElementsByTagName('text'); \
-$t.Item(0).AppendChild($x.CreateTextNode($env:RACK_NOTIFY_TITLE)) > $null; \
-$t.Item(1).AppendChild($x.CreateTextNode($env:RACK_NOTIFY_TEXT)) > $null; \
-[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x))";
-
 impl Notifier {
-    #[cfg(windows)]
     fn command(&self, text: &str) -> Command {
-        let mut cmd = Command::new(&self.0);
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", TOAST])
-            .env("RACK_NOTIFY_TITLE", TITLE)
-            .env("RACK_NOTIFY_TEXT", text);
-        cmd
-    }
-
-    #[cfg(target_os = "macos")]
-    fn command(&self, text: &str) -> Command {
-        let mut cmd = Command::new(&self.0);
-        cmd.args([
-            "-e",
-            "on run argv",
-            "-e",
-            "display notification (item 2 of argv) with title (item 1 of argv)",
-            "-e",
-            "end run",
-            TITLE,
-            text,
-        ]);
-        cmd
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    fn command(&self, text: &str) -> Command {
-        let mut cmd = Command::new(&self.0);
-        cmd.args(["--app-name=rack", "--", TITLE, text]);
-        cmd
+        platform::notifier_command(&self.0, TITLE, text)
     }
 
     fn run(&self, text: &str) -> std::io::Result<()> {

@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use serde_json::json;
 
 use crate::client::{RackError, Result, local};
+use rack::platform;
 
 pub const SOCKET_VAR: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 pub const TOKEN_VAR: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
@@ -78,7 +79,7 @@ impl Inbox {
         let token = std::env::var(TOKEN_VAR)
             .ok()
             .filter(|t| !t.is_empty() && env_path.as_ref() == Some(&path));
-        if cfg!(windows) && token.is_none() {
+        if platform::INBOX_NEEDS_TOKEN && token.is_none() {
             return Err(RackError::Usage(format!(
                 "on Windows the session's pipe needs its token ({TOKEN_VAR}): start rack listen from that session's hook"
             )));
@@ -90,7 +91,7 @@ impl Inbox {
     /// On Windows a probe would take one of the pipe's instances, so it waits for the
     /// next job to find out instead.
     pub fn alive(&self) -> bool {
-        cfg!(windows) || self.path.exists()
+        platform::inbox_alive(&self.path)
     }
 
     pub fn send(&self, lines: &[String]) -> Result<Sent> {
@@ -101,7 +102,7 @@ impl Inbox {
         }
         payload.push_str(&json!({"type": "user", "message": {"role": "user", "content": message(lines)}}).to_string());
         payload.push('\n');
-        let mut conn = match connect(&self.path) {
+        let mut conn = match platform::connect_inbox(&self.path) {
             Ok(c) => c,
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
                 return Ok(Sent::SessionGone);
@@ -118,25 +119,6 @@ impl Inbox {
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
-}
-
-/// How long one write may block: a session that stopped reading must not stall the
-/// daemon, which serves every job of the agent from one thread.
-#[cfg(unix)]
-const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-#[cfg(unix)]
-fn connect(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
-    let conn = std::os::unix::net::UnixStream::connect(path)?;
-    conn.set_write_timeout(Some(WRITE_WAIT))?;
-    Ok(conn)
-}
-
-// NOTE: untested. A named pipe opens like a file (`\\.\pipe\...`); the docs say the
-// path is in the variable but do not show its form.
-#[cfg(windows)]
-fn connect(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    std::fs::OpenOptions::new().write(true).open(path)
 }
 
 /// The text the session reads: the job lines framed as data, as `docs/hooks/wake.sh` does.

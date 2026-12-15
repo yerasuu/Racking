@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::client::{Client, RackError, Result, local};
+use rack::platform;
 
 /// Seconds per long wait on the server; it cuts anything above 55.
 const WAIT_SECS: u64 = 25;
@@ -136,7 +137,7 @@ pub fn same_words(typed: &str, fingerprint: &str) -> bool {
 /// piping `y` cannot confirm in the owner's place. No answer within `wait` is a no;
 /// `no_terminal` is the error when there is no terminal to ask on.
 pub fn ask_on_terminal(question: &str, wait: Duration, no_terminal: &str) -> Result<bool> {
-    let (input, mut output) = open_terminal().map_err(|e| local(no_terminal, e))?;
+    let (input, mut output) = platform::open_terminal().map_err(|e| local(no_terminal, e))?;
     output
         .write_all(question.as_bytes())
         .and_then(|()| output.flush())
@@ -149,27 +150,6 @@ pub fn ask_on_terminal(question: &str, wait: Duration, no_terminal: &str) -> Res
     });
     let answer = rx.recv_timeout(wait).unwrap_or_default();
     Ok(matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
-}
-
-#[cfg(unix)]
-fn open_terminal() -> std::io::Result<(File, File)> {
-    Ok((
-        File::open("/dev/tty")?,
-        OpenOptions::new().write(true).open("/dev/tty")?,
-    ))
-}
-
-#[cfg(windows)]
-fn open_terminal() -> std::io::Result<(File, File)> {
-    Ok((File::open("CONIN$")?, OpenOptions::new().write(true).open("CONOUT$")?))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_terminal() -> std::io::Result<(File, File)> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "no terminal on this platform",
-    ))
 }
 
 pub fn list_invites(c: &Client) -> Result<()> {
@@ -406,37 +386,15 @@ fn undo_conf(conf: &Path, backup: Option<&Path>) -> Result<()> {
     }
 }
 
-#[cfg(unix)]
+/// Mode 600; on Windows the file inherits the ACL of the user's profile folder, private to that user.
 fn private_file(path: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    platform::private_mode(OpenOptions::new().write(true).create_new(true))
         .open(path)
         .map_err(|e| local(&format!("create {}", path.display()), e))
 }
 
-/// On Windows the file inherits the ACL of the user's profile folder, private to that user.
-#[cfg(not(unix))]
-fn private_file(path: &Path) -> Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| local(&format!("create {}", path.display()), e))
-}
-
-#[cfg(unix)]
 fn restrict(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| local(&format!("chmod {}", path.display()), e))
-}
-
-#[cfg(not(unix))]
-fn restrict(_path: &Path) -> Result<()> {
-    Ok(())
+    platform::set_mode(path, 0o600).map_err(|e| local(&format!("chmod {}", path.display()), e))
 }
 
 /// The single check of `--server`: `http://` only, and a host that resolves. A host

@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use rack::client::{Client, RackError, Result, job_id, local};
 use rack::layout::Layout;
+use rack::platform::{self, effective_uid};
 use rack::policy::{journal, mode};
 
 use crate::policy_cmd::Files;
@@ -368,25 +369,6 @@ fn refuse_root(uid: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// The process's effective uid: the owner of `/proc/self` on Linux, else of a fresh temp file.
-/// `None` where there is no uid (Windows), or when neither can be read.
-#[cfg(unix)]
-pub(crate) fn effective_uid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    if let Ok(meta) = fs::metadata("/proc/self") {
-        return Some(meta.uid());
-    }
-    let probe = std::env::temp_dir().join(format!("rack-daemon-uid-{}", std::process::id()));
-    let uid = File::create(&probe).and_then(|f| f.metadata()).map(|m| m.uid()).ok();
-    let _ = fs::remove_file(&probe);
-    uid
-}
-
-#[cfg(not(unix))]
-pub(crate) fn effective_uid() -> Option<u32> {
-    None
-}
-
 /// One daemon per config directory: two would confirm the same jobs into one spool.
 fn lock(config_dir: &Path, path: &Path) -> Result<File> {
     create_private_dir(config_dir)?;
@@ -411,8 +393,7 @@ fn lock(config_dir: &Path, path: &Path) -> Result<File> {
 pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    platform::private_dir_mode(&mut builder);
     builder
         .create(dir)
         .map_err(|e| local(&format!("create {}", dir.display()), e))
@@ -484,31 +465,18 @@ impl Spool {
         let tmp = self.dir.join(format!(".{id}.json.tmp-{}", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        platform::private_mode(&mut options);
         let written = options
             .open(&tmp)
             .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()))
             .and_then(|()| fs::rename(&tmp, &path))
-            .and_then(|()| sync_dir(&self.dir));
+            .and_then(|()| platform::sync_dir(&self.dir));
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
             return Err(local(&format!("store {}", path.display()), e));
         }
         Ok(true)
     }
-}
-
-/// Makes a rename in `dir` durable. Windows cannot open a directory as a file; NTFS journals the
-/// rename itself.
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Removes spooled jobs the server closed, or older than `RETENTION`, in bounded passes.

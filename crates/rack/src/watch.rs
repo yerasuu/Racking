@@ -158,7 +158,7 @@ impl Watch<'_> {
         let lines = listing
             .jobs
             .iter()
-            .map(|job| short_line(&crate::incoming_line(job), LINE_CHARS));
+            .map(|job| short_line(&crate::commands::inbox::incoming_line(job), LINE_CHARS));
         match &self.sink {
             Sink::Stdout => {
                 let next = (self.cursor == Cursor::Print).then(|| format!("next {}", listing.next));

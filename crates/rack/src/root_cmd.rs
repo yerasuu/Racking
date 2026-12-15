@@ -213,19 +213,14 @@ fn login_name() -> Option<String> {
     ok.then_some(name)
 }
 
-#[cfg(target_os = "linux")]
+/// Linux only: `platform::own_passwd` is `None` elsewhere.
 fn passwd_name() -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let uid = std::fs::metadata("/proc/self").ok()?.uid().to_string();
-    std::fs::read_to_string("/etc/passwd").ok()?.lines().find_map(|line| {
+    let (uid, passwd) = rack::platform::own_passwd()?;
+    let uid = uid.to_string();
+    passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
         (fields.len() >= 7 && fields[2] == uid).then(|| fields[0].to_owned())
     })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn passwd_name() -> Option<String> {
-    None
 }
 
 /// `rack root run NAME --arg KEY=VALUE...`: prints the action's output and how it ended; exits

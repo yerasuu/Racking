@@ -289,11 +289,7 @@ pub fn lock(dir: &Path) -> Result<std::fs::File, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
+    crate::platform::private_mode(&mut opts);
     let file = opts
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;

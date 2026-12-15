@@ -29,11 +29,11 @@ A missing config directory (no `HOME`, no `APPDATA`) does not fail resolution: e
 | `RACK_CONFIG` | a `rack.conf` read before the default one; `rack join --resume` also treats it as set when empty |
 | `RACK_URL`, `RACK_TOKEN` | credentials, read by `rack::config`, above any file |
 
-Some code still builds paths from a directory it is given (`session::register`, the daemon's hand-off context, `protected::Sources`): their callers get that directory from the `Layout`, and their unit tests pass a temporary one. `Files` (`policy_cmd.rs`) carries the policy, the state directory, the mode file, the trust rule and `Dirs`; tests build it with `Files::in_dir`.
+Some code still builds paths from a directory it is given (`session::register`, the daemon's hand-off context, `protected::Sources` in `policy/protected/mod.rs`): their callers get that directory from the `Layout`, and their unit tests pass a temporary one. `Files` (`policy_cmd.rs`) carries the policy, the state directory, the mode file, the trust rule and `Dirs`; tests build it with `Files::in_dir`.
 
 ## The system install
 
-Resolved only on Unix, from the fixed path `/etc/rack/install.toml` (never from a variable), and only when all of this holds:
+Resolved only on Unix (where `platform::FILE_MODES` holds: Windows files have no owner uid or mode bits for the checks below), from the fixed path `/etc/rack/install.toml` (never from a variable), and only when all of this holds:
 
 1. The file is a regular file (not a link), owned by uid 0, not writable by group or others, and every directory above it up to `/` is root's and not writable by group or others.
 2. It parses strictly (unknown keys refused):
@@ -78,10 +78,10 @@ The hostname and the machine id must both match, and the entry must not have exp
 
 The ownership checks cannot be faked without root, so:
 
-- Unit tests drive resolution through the `Facts` trait (`layout/facts.rs`: effective uid, `lstat`/`stat` owner and mode, file text, hostname, machine id, clock) with an in-memory machine (`layout::system::tests::Fake`); no test reads the real `/etc`.
+- Unit tests drive resolution through the `Facts` trait (`layout/facts.rs`: effective uid, `lstat`/`stat` owner and mode, file text, hostname, machine id, clock; the production `Machine` reads the uid, owner and mode through `rack::platform`) with an in-memory machine (`layout::system::tests::Fake`); no test reads the real `/etc`.
 - A debug build honours `RACK_TEST_ROOT=DIR` (absolute): every fixed system path (`/etc/rack/...`, the `/var/lib/rack` and `/usr/local/bin` defaults, `install.toml`'s own paths, `/etc/machine-id`, `/etc/hostname`, `/proc/sys/kernel/hostname`) is read under `DIR`, and `RACK_TEST_ROOT_UID` replaces 0 as the owner every root file must have, so a test builds a tree owned by itself (`crates/rack/tests/system_layout.rs`). The walk up a root file's directories stops at `DIR`. A release build never reads either variable: `SystemRoot::from_env` passes `cfg!(debug_assertions)` to a const-generic helper, and a unit test checks the `false` branch.
 - `.cargo/config.toml` sets `RACK_TEST_ROOT` to `target/no-system-install`, which does not exist, for every process `cargo test` and `cargo run` start, so the integration tests' binaries (and a debug `cargo run`) resolve the user install whatever this machine's `/etc/rack` holds; `tests/guide.rs`, which clears the environment, passes it on. A debug binary started outside cargo (`scripts/modes/run.sh --bin target/debug`) reads the real path, like a release one.
 
 ## The gate
 
-`crates/rack/tests/layout_gate.rs` scans `crates/rack/src` and `crates/racking-mcp/src` and fails on `default_dir(`, `"RACK_POLICY"`, `"RACK_STATE"`, `"RACK_CONFIG"`, `"XDG_CONFIG_HOME"` or `"APPDATA"` outside `layout.rs` and `config.rs`, skipping comments and each file's `mod tests`. Its short `ALLOWED` list names the exceptions and why: the job-environment deny list in `policy/mod.rs`, and the protected set in `policy/protected.rs`, which moves onto `Layout` in a later phase. A new file location goes into `Layout`, not next to its first user.
+`crates/rack/tests/layout_gate.rs` scans `crates/rack/src` and `crates/racking-mcp/src` and fails on `default_dir(`, `"RACK_POLICY"`, `"RACK_STATE"`, `"RACK_CONFIG"`, `"XDG_CONFIG_HOME"` or `"APPDATA"` outside `layout.rs` and `config.rs`, skipping comments and each file's `mod tests`. Its short `ALLOWED` list names the exceptions and why: the job-environment deny list in `policy/mod.rs`, and the protected set in `policy/protected/mod.rs`, which moves onto `Layout` in a later phase. A new file location goes into `Layout`, not next to its first user. Where the per-user config base lies is the platform's (`platform::CONFIG_BASE`: XDG or `APPDATA`), but the variable names stay in `layout.rs`, which reads them. A second gate, `tests/platform_gate.rs`, keeps every operating-system `cfg` in `crates/rack/src/platform/` (`docs/architecture.md`).

@@ -29,12 +29,12 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "a name removed from a job's environment, not read",
     ),
     (
-        "rack/src/policy/protected.rs",
+        "rack/src/policy/protected/mod.rs",
         "\"RACK_CONFIG\"",
         "protected set, moves to Layout in phase 4",
     ),
     (
-        "rack/src/policy/protected.rs",
+        "rack/src/policy/protected/mod.rs",
         "\"APPDATA\"",
         "protected set, moves to Layout in phase 4",
     ),
