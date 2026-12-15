@@ -28,7 +28,7 @@ For the owner's walk-through of a first `full` install on a declared machine, se
 | Root for the worker | only through `rack root` actions you installed by hand | only the exact sudoers lines of the policy's actions | everything |
 | Changing the mode | `rack mode set ...` as you | `sudo rack mode set ...` as root; the worker may only `rack mode narrow` | same |
 | Changing the policy | edit `~/.config/rack/policy.toml` | `sudo rack policy init`, `sudoedit /etc/rack/policy.toml`, then `sudo rack install --system` again to refresh the sudoers lines and worker settings | same |
-| Updating `rack` | `rack update` (asks the server, sha256 only) | `rack update` is refused (exit 2; `--check` works). Reinstall from a binary you trust: `sudo ./rack install --system` | same |
+| Updating `rack` | `rack update` (asks the server, sha256 only) | `rack update` is refused for root and the worker's uid (exit 2; `--check` works; the owner's uid gets the user install, where it fails since `/usr/local/bin` is not theirs). Reinstall from a binary you trust: `sudo ./rack install --system` | same |
 | Environment variables `RACK_POLICY`, `RACK_STATE`, `RACK_CONFIG`, `RACK_URL`, `RACK_TOKEN` | honoured | ignored | ignored |
 
 ## The files, per mode
@@ -144,7 +144,7 @@ Remove: `rack install --user --uninstall` (the config directory and token stay; 
 
 ### Revoke `full`
 
-An expired entry or a changed machine makes `rack` treat the worker as `actions`, but `sudo` reads the drop-in, not `rack`: `NOPASSWD: ALL` stays in force until the file changes. `rack mode show`, `rack whoami` and `rack daemon` print a `WARNING:` line when they see it. Revoke it:
+An expired entry or a changed machine makes `rack` treat the worker as `actions`, but `sudo` reads the drop-in, not `rack`: `NOPASSWD: ALL` stays in force until the file changes. `rack mode show`, `rack whoami` and print a `WARNING:` line when the process can read the drop-in. Only root can (`root:root 0440`): it shows in `sudo rack mode show` and `sudo rack whoami`, not for the worker and not in the daemon, which runs as `rack-worker`. Revoke it:
 
 ```sh
 sudo rack install --system --sudo actions
@@ -163,7 +163,7 @@ sudo rack install --system --uninstall --purge
 
 ### Update
 
-In a system install `rack update` is refused, since it would put, as root, a binary checked only by sha256 from a LAN without TLS into `/usr/local/bin`. Fetch the new binary yourself, put it where only you can write, and run `sudo ./rack install --system` from it. `rack update --check` still works.
+In a system install `rack update` is refused for root and the worker's uid (the owner's uid resolves the user install and would fail anyway, since the owner cannot write `/usr/local/bin`), since it would put, as root, a binary checked only by sha256 from a LAN without TLS into `/usr/local/bin`. Fetch the new binary yourself, put it where only you can write, and run `sudo ./rack install --system` from it. `rack update --check` still works.
 
 ## Troubleshooting
 

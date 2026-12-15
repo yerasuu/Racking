@@ -907,7 +907,7 @@ This checklist was written from the code at commit `b9bf1e0` and **has not been 
 - **systemd's `PATH`**: the `PATH` a system unit gets by default, and so where the child finds `claude`, is assumed to be `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin` (or the merged-bin equivalent). The unit does not set one.
 - **The disabled unit's text**: what `systemctl is-enabled` prints for a disabled unit, and so the text in brackets in the drift line of section 9.
 - **The installer and sudo's configuration**: the installer does not check that `/etc/sudoers` includes `/etc/sudoers.d` (0.4) or that `secure_path` holds `/usr/local/bin` (0.5).
-- **The daemon's `WARNING:` line**: under the system install it should never appear, since the daemon runs as `rack-worker` and cannot read the root-only drop-in. The docs say the daemon prints it "when it can read" the file. 7.3 records what the journal shows.
+- **The daemon's `WARNING:` line**: under the system install it should never appear, since the daemon runs as `rack-worker` and cannot read the root-only drop-in. The docs say only root can read the file, so only `sudo rack mode show` and `sudo rack whoami` print it. 7.3 records what the journal shows.
 - **The subscription's limit**: its text is unknown, and the daemon keeps no copy of it. 6.6 is the only way to capture it.
 - **Inside a real Claude Code session**: the refusal in 8.1 is checked through `CLAUDECODE` and a process named `claude`. A real session is optional there, because of `sudo`'s password prompt.
 - **The child and `NoNewPrivileges`**: no step checks that a root action fails inside the unattended child under `actions`, or that the child can use `sudo` under `full`.

@@ -17,9 +17,9 @@ The server URL must start with `http://`. Racking has no TLS, so the code and th
 - `CODE` the code from `rack link`; case, dashes and spaces do not matter.
 - `--server URL` the Racking server, `http://HOST:PORT`; required.
 - `--name N` the agent name to ask for, when the inviter did not set one (`[a-z0-9-]`, up to 32).
-- `--config-dir DIR` write `rack.conf` in `DIR` instead of the default directory; other commands then need `RACK_CONFIG=DIR/rack.conf`.
+- `--config-dir DIR` write `rack.conf` in `DIR` instead of the default directory; outside a system install, other commands then need `RACK_CONFIG=DIR/rack.conf`. In a system install `RACK_CONFIG` is ignored and root may run `join` only with `--config-dir`, writing `DIR/rack.conf` for the owner to install into `/etc/rack`.
 - `--force` replace an existing `rack.conf`, keeping the old one as `rack.conf.bak`. Without it, an existing file is never overwritten and the code is not used.
-- `--resume` wait again for the confirmation, with the credentials already saved (after Ctrl-C).
+- `--resume` wait again for the confirmation, with the credentials already saved (after Ctrl-C). It accepts no other option, so `sudo rack join --resume` cannot work in a system install, where root may run `join` only with `--config-dir`: start over with a new code and `--force`.
 
 ## Examples
 
