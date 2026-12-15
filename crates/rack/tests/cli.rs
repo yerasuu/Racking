@@ -1239,3 +1239,92 @@ fn say_notify_and_report_to_several_agents() {
     assert!(out.contains("message to mac [g1]"), "{out}");
     assert!(out.contains("report to windows [g3]: Probe"), "{out}");
 }
+
+#[test]
+fn overdue_lists_late_jobs_and_close_gives_up_on_them() {
+    let clock = racking_server::Clock::manual(1_900_000_000);
+    let env = Env::with_clock(clock.clone());
+    let sent = env.ok("linux", &["send", "windows", "Run the probe", "--body", "go"], None);
+    let id = sent.split_whitespace().next().expect("job id").to_owned();
+    assert_eq!(env.ok("linux", &["overdue"], None), "no overdue jobs\n");
+
+    clock.advance(900);
+    let listed = env.ok("linux", &["overdue"], None);
+    assert_eq!(
+        listed,
+        format!("{id} overdue read: task linux -> windows, sent, 15 min: Run the probe\n")
+    );
+    let outbox = env.ok("linux", &["outbox"], None);
+    assert!(
+        outbox.contains(&format!("{id} sent [overdue read] task to windows")),
+        "{outbox}"
+    );
+    let shown = env.ok("linux", &["show", &id], None);
+    assert!(
+        shown.contains("delivery: overdue read since 2030-03-17T18:01:40Z\n"),
+        "{shown}"
+    );
+
+    let refused = env.rack("windows", &["close", &id], None);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("403 not_yours"));
+    let all = env.rack("windows", &["overdue", "--all"], None);
+    assert_eq!(
+        all.status.code(),
+        Some(1),
+        "a worker that is not admin sees only its own"
+    );
+    assert_eq!(
+        env.ok("linux", &["close", &id], None),
+        format!("{id} closed: failed (abandoned): Run the probe\n")
+    );
+    assert_eq!(env.ok("linux", &["overdue"], None), "no overdue jobs\n");
+    let shown = env.ok("windows", &["show", &id], None);
+    assert!(
+        shown.contains(", failed (seq ") && shown.contains("reason: abandoned"),
+        "{shown}"
+    );
+    assert!(shown.contains("closed 2030-03-17T18:01:40Z"), "{shown}");
+}
+
+/// A server from before receipts lists no `features` in `GET /whoami`.
+#[test]
+fn overdue_and_close_say_plainly_that_an_old_server_lacks_receipts() {
+    use std::io::Read;
+    for args in [["overdue"].as_slice(), ["close", "j3"].as_slice()] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let fake = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            let body = r#"{"agent":"linux","role":"worker","peers":["windows"],"version":"0.9.0"}"#;
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            String::from_utf8_lossy(&buf)
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_rack"))
+            .args(args)
+            .env("RACK_URL", &url)
+            .env("RACK_TOKEN", LINUX)
+            .env_remove("RACK_CONFIG")
+            .stdin(Stdio::null())
+            .output()
+            .expect("rack");
+        let request = fake.join().expect("fake server");
+        assert!(request.starts_with("GET /whoami "), "only whoami is asked: {request}");
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("has no receipts") && err.contains("update racking-server"),
+            "{err}"
+        );
+    }
+}

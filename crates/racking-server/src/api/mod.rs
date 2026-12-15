@@ -3,6 +3,7 @@
 
 mod admin;
 mod broadcast;
+mod delivery;
 mod history;
 mod pairing;
 mod uploads;
@@ -20,7 +21,7 @@ use tiny_http::{Header, Request, Response, ResponseBox};
 
 use crate::accounts::Accounts;
 use crate::clock::Clock;
-use crate::config::Config;
+use crate::config::{Config, MAX_DEADLINE_SECS};
 use crate::dist::{self, Dist, Slot};
 use crate::error::{ApiError, ApiResult, Code};
 use crate::invite::{FAILURE_WINDOW_SECS, MAX_FAILURES};
@@ -105,7 +106,8 @@ const LIST_QUERY: &[(&str, &str)] = &[
     ("limit", "page size, 1 to 200 (default 50)"),
     (
         "peek",
-        "`1` lists without delivering: nothing becomes `received` (to count what waits); default `0`",
+        "`1` lists without delivering: nothing becomes `received` or gets `read_at` (to count what waits); default \
+         `0`",
     ),
 ];
 const WAIT_QUERY: &[(&str, &str)] = &[
@@ -191,7 +193,10 @@ static ROUTES: &[Route] = &[
         auth: true,
         body: BodyKind::None,
         summary: "Your agent name, your `role` (`main` or `worker`, from the server config), whether roles are \
-                  enforced (`roles_enforced`), the peers you can send to, and the limits.",
+                  enforced (`roles_enforced`), the peers you can send to, and the limits. `server_id` is a random \
+                  id made once per database (a recreated database gets a new one); `features` lists what this \
+                  server does beyond the base protocol: `receipts` (the `delivery` object, `GET /overdue`, `POST \
+                  /jobs/{id}/close`, `peek` on `GET /jobs/{id}`). A server without the key has none of them.",
         query: &[],
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/whoami",
@@ -266,7 +271,9 @@ static ROUTES: &[Route] = &[
                 `limits` (`task` or `notice` only, and only from the main agent, else 403 `not_allowed`: 1-16 \
                 strings, each 1-256 bytes without control characters, stored as sent; limits the worker is asked \
                 to add with `rack mode limit apply`, which parses them and refuses any that would loosen; null \
-                when absent).",
+                when absent), `due_secs` (`task` only: 1 to 2592000, the seconds the task may take from now to a \
+                result before it is overdue, instead of `[delivery] result_secs`; null when absent). `delivery` and \
+                its fields are the server's to set: a request that names them answers 400.",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" -H 'Idempotency-Key: 7f3c' \
                   -d '{\"to\":\"windows\",\"title\":\"Run the probe\",\"body\":\"...\"}' $RACK_URL/jobs",
         handler: create_job,
@@ -278,8 +285,12 @@ static ROUTES: &[Route] = &[
         auth: true,
         body: BodyKind::None,
         summary: "The whole job with its body. Sender and recipient only. The recipient's first read moves \
-                  `sent` to `received`.",
-        query: &[],
+                  `sent` to `received` and sets `delivery.read_at`.",
+        query: &[(
+            "peek",
+            "`1` answers the job and changes nothing: no `received`, no `read_at` (for a reader that is not the \
+             agent itself, such as a daemon); default `0`",
+        )],
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/jobs/j1",
         handler: get_job,
@@ -366,6 +377,37 @@ static ROUTES: &[Route] = &[
         input: "",
         example: "curl -s -X POST -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/jobs/j1/cancel",
         handler: cancel_job,
+        secret: false,
+    },
+    Route {
+        method: Method::Post,
+        path: "/jobs/{id}/close",
+        auth: true,
+        body: BodyKind::None,
+        summary: "Sender, admin or main agent: give up on an overdue job (see Receipts). A task becomes `failed` \
+                  with `reason` `abandoned`, which frees its open-task slot; a notice, message or report keeps its \
+                  state. Both get `delivery.dead_at`, never go overdue again and are purged 30 days later like \
+                  closed jobs. A job that is not overdue answers 409 `bad_transition`; one closed already answers \
+                  200 as it is; anyone else 403 `not_yours`. Recorded in the audit log. Answers the job summary.",
+        query: &[],
+        input: "",
+        example: "curl -s -X POST -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/jobs/j1/close",
+        handler: delivery::close,
+        secret: false,
+    },
+    Route {
+        method: Method::Get,
+        path: "/overdue",
+        auth: true,
+        body: BodyKind::None,
+        summary: "Your sent jobs that are overdue and still open (see Receipts), oldest mark first: `{\"jobs\": \
+                  [{\"id\", \"kind\", \"from\", \"to\", \"title\", \"state\", \"stage\", \"overdue_at\", \
+                  \"age_secs\"}], \"paused\"}`. `stage` is the step the job waits for, `age_secs` its age by the \
+                  server's clock. Summaries only, never a body. Closed (`dead_at`) and finished jobs are left out.",
+        query: delivery::OVERDUE_QUERY,
+        input: "",
+        example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" \"$RACK_URL/overdue?all=1\"",
+        handler: delivery::overdue,
         secret: false,
     },
     Route {
@@ -504,7 +546,8 @@ static ROUTES: &[Route] = &[
         auth: true,
         body: BodyKind::None,
         summary: "Like `/inbox`, but blocks until a job past `since` exists or the timeout ends. An empty list \
-                  with the same `next` means timeout: call again.",
+                  with the same `next` means timeout: call again. It delivers like `/inbox` (`received` and \
+                  `read_at` for the notices, messages and reports it answers) and has no `peek`.",
         query: WAIT_QUERY,
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" \"$RACK_URL/inbox/wait?since=0&timeout=25\"",
@@ -818,8 +861,8 @@ static ROUTES: &[Route] = &[
         body: BodyKind::None,
         summary: "Admin agents only: the audit log, newest first: `{\"entries\": [{\"id\", \"at\", \"actor\", \
                   \"action\", \"target\", \"result\"}], \"next\"}`. Pass `next` as `before` for the next page \
-                  (null on the last). It records agent changes, pause and resume, and refused admin calls; never \
-                  a body or a token.",
+                  (null on the last). It records agent changes, pause and resume, closed overdue jobs \
+                  (`close_job`), and refused admin calls; never a body or a token.",
         query: &[
             ("limit", "page size, 1 to 200 (default 50)"),
             (
@@ -1089,6 +1132,7 @@ fn answer(app: &App, request: &mut Request, client: Client, in_flight: usize) ->
         )
     } else {
         app.store.purge_if_due();
+        app.store.sweep_if_due();
         let mut agent = None;
         let (status, response) = match serve(app, request, client, &mut agent) {
             Ok(reply) => into_response(reply),
@@ -1483,12 +1527,27 @@ pub fn guide() -> String {
          agent has a quota: the attachments of the jobs it sent plus its open uploads (`GET /whoami` shows \
          `quota`); a closed job's files leave it when the job is purged. Uploads that would leave the server's \
          disk under its reserve answer 507 `insufficient_storage`.\n\n\
+         ## Receipts\n\nEvery job carries `delivery`, set by the server only and orthogonal to `state` (no new \
+         state values): `{{\"delivered_at\", \"handoff_at\", \"handoff_via\", \"handoff_attempts\", \
+         \"handoff_error\", \"read_at\", \"overdue_at\", \"overdue_stage\", \"dead_at\"}}`, each null until set. \
+         `read_at` is the recipient's first read: an `/inbox` or `/inbox/wait` answer that delivers the job, `GET \
+         /jobs/{{id}}` without `peek=1`, or any move or reply of the recipient. A job waits for one step at a time: \
+         `read` (a task, notice, message or report not read after `[delivery] read_secs`, default 900) and then, \
+         for a task received or accepted, `result` (no result after its `due_secs` or `result_secs`, default \
+         86400), both counted from when it was stored. `deliver` and `handoff` are reserved for a delivery daemon \
+         and never fire yet. Past the deadline the server sets `overdue_at` and `overdue_stage` once per step and \
+         bumps `updated_seq`, so the sender's `/outbox/wait` wakes; reading clears a mark of an earlier step. The \
+         check runs with requests, at most every {} s. Finished jobs (done, failed, rejected, answered) and \
+         closed ones (`dead_at`) never go overdue, nor do jobs stored before the server had receipts. `GET \
+         /overdue` lists them; `POST /jobs/{{id}}/close` gives up on one. A notice, message or report still unread \
+         is never purged until it is read or closed.\n\n\
          ## Retries\n\nAny POST or PUT accepts `Idempotency-Key` (up to {} chars). The same key and request within \
          24 h returns the stored answer; the same key with another request answers 422 `idempotency_conflict`.\n",
         env!("CARGO_PKG_VERSION"),
         presence::ONLINE_SECS,
         limits::RECIPIENTS,
         limits::FILE_BYTES >> 20,
+        store::SWEEP_SECS,
         limits::IDEMPOTENCY_KEY_CHARS
     );
     let _ = writeln!(md, "## Routes\n");
@@ -1579,8 +1638,14 @@ fn whoami(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
         },
         "quota": {"used": app.store.quota_used(&me.name)?, "limit": rules.per_agent_bytes},
         "version": env!("CARGO_PKG_VERSION"),
+        "server_id": app.store.server_id(),
+        "features": FEATURES,
     }))
 }
+
+/// What `GET /whoami` says this server does beyond the base protocol, for clients to check
+/// before they rely on it.
+const FEATURES: &[&str] = &["receipts"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1615,6 +1680,8 @@ struct CreateJobBody {
     profile: Option<String>,
     #[serde(default)]
     limits: Option<Vec<String>>,
+    #[serde(default)]
+    due_secs: Option<u64>,
 }
 
 fn create_job(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
@@ -1830,6 +1897,7 @@ fn validate_fields(app: &App, me: &Caller, to: AgentName, input: CreateJobBody) 
         .map_err(|e| ApiError::bad_request(format!("parent: {e}")))?;
     let profile = input.profile.map(|p| validate_profile(app, me, kind, &p)).transpose()?;
     let limits = input.limits.map(|l| validate_limits(app, me, kind, l)).transpose()?;
+    let due_secs = input.due_secs.map(|secs| validate_due(kind, secs)).transpose()?;
     Ok(NewJob {
         to,
         kind,
@@ -1847,7 +1915,26 @@ fn validate_fields(app: &App, me: &Caller, to: AgentName, input: CreateJobBody) 
         parent,
         profile,
         limits,
+        due_secs,
     })
+}
+
+/// A task's own deadline for its result. The sender is the only one who writes it, since
+/// `POST /jobs` is the only route that takes it.
+fn validate_due(kind: Kind, secs: u64) -> ApiResult<i64> {
+    if kind != Kind::Task {
+        return Err(ApiError::new(
+            Code::BadRequest,
+            format!("due_secs: a {} has no result to wait for", kind.as_str()),
+            "Only a task takes due_secs; leave it out here.",
+        ));
+    }
+    if !(1..=MAX_DEADLINE_SECS).contains(&secs) {
+        return Err(ApiError::bad_request(format!(
+            "due_secs: 1 to {MAX_DEADLINE_SECS} (30 days)"
+        )));
+    }
+    i64::try_from(secs).map_err(|e| ApiError::internal("store due_secs", &e))
 }
 
 /// A profile asks a worker's local policy to let the task run, so only the agent the owner
@@ -2005,7 +2092,12 @@ fn check_link_fields(fields: &[(&str, Option<&str>)], url: Option<&str>, url_nam
 
 fn get_job(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     let id: JobId = call.param(0)?;
-    ok(app.store.get_job(call.me()?, id)?.to_json(View::Full))
+    let delivery = match call.query_raw("peek") {
+        None | Some("0") => store::Delivery::Deliver,
+        Some("1") => store::Delivery::Peek,
+        Some(_) => return Err(ApiError::bad_request("peek: 1 or 0")),
+    };
+    ok(app.store.get_job_with(call.me()?, id, delivery)?.to_json(View::Full))
 }
 
 fn receive_job(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {

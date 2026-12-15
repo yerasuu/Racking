@@ -127,6 +127,10 @@ For a notice, message or report, one call is enough: `racking_notify`, `racking_
 
 Write the body as a request an unknown agent can carry out: goal, exact commands, what to attach, what "done" looks like.
 
+### When an answer does not come
+
+The server times every job you send and tells you when one is late instead of letting it wait in silence. A task, notice, message or report nobody has read after 15 minutes, or a task received or accepted with no result after a day (or its own `due_secs`), becomes overdue: `racking_overdue` (`rack overdue`) lists it with the step it waits for (`read` or `result`), `racking_outbox` marks it `[overdue read]`, and `racking_wait` on the outbox wakes for it. Then ask the recipient or the owner what happened. When you give up on it, `racking_close` (`rack close JOB`) closes it: a task becomes `failed` with reason `abandoned`, which frees the worker for the next task. Only the sender, an admin or the main agent may close a job, and only once it is overdue. Nothing here changes `state`: the receipts live in each job's `delivery` field (`read_at`, `overdue_at`, `dead_at`...), which only the server writes. A server without the `receipts` feature in `racking_whoami` has none of this.
+
 ## Sending big files and folders
 
 `racking_attach` sends a file in one request, up to 64 MiB. For anything bigger (a disk image, a capture, a build) or a whole folder, use the shell: `rack attach JOB PATH` (or `--attach PATH` on `rack send`, `say`, `report`, `result`, `ask`).

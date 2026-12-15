@@ -6,8 +6,8 @@ use rusqlite::params;
 use serde_json::{Value, json};
 
 use super::{
-    JOB_COLUMNS, Job, Kind, PREVIEW_COLUMNS, SUMMARY_COLUMNS, State, Store, View, job_from_row, limits,
-    load_attachments, load_job, not_yours,
+    JOB_COLUMN_COUNT, JOB_COLUMNS, Job, Kind, PREVIEW_COLUMNS, SUMMARY_COLUMNS, State, Store, View, job_from_row,
+    limits, load_attachments, load_job, not_yours,
 };
 use crate::error::ApiResult;
 use crate::types::{AgentName, Cursor, JobId};
@@ -150,7 +150,7 @@ impl Store {
                 after.map(|a| a.1),
                 query.limit.saturating_add(1)
             ],
-            |row| Ok((job_from_row(row)?, row.get::<_, i64>(26)?)),
+            |row| Ok((job_from_row(row)?, row.get::<_, i64>(JOB_COLUMN_COUNT)?)),
         )?;
         // Rows are read one at a time, so a page of whole reports never sits in memory past the cap.
         let budget = limits::THREAD_BYTES - 1024;

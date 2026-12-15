@@ -381,6 +381,13 @@ pub struct ReportResult {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Overdue {
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Outbox {
     #[serde(default)]
     pub since: u64,

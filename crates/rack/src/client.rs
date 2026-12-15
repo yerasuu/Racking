@@ -128,6 +128,31 @@ pub struct Job {
     /// UTC, RFC 3339.
     #[serde(default)]
     pub created_at: Option<String>,
+    /// A task's own deadline for its result, in seconds from when it was sent.
+    #[serde(default)]
+    pub due_secs: Option<u64>,
+    /// Receipts and deadlines, set by the server only; absent from servers before receipts.
+    #[serde(default)]
+    pub delivery: Option<Receipts>,
+}
+
+/// A job's `delivery` object: times are UTC, RFC 3339, null until the step happened.
+#[derive(Default, Deserialize)]
+pub struct Receipts {
+    #[serde(default)]
+    pub delivered_at: Option<String>,
+    #[serde(default)]
+    pub handoff_at: Option<String>,
+    #[serde(default)]
+    pub handoff_via: Option<String>,
+    #[serde(default)]
+    pub read_at: Option<String>,
+    #[serde(default)]
+    pub overdue_at: Option<String>,
+    #[serde(default)]
+    pub overdue_stage: Option<String>,
+    #[serde(default)]
+    pub dead_at: Option<String>,
 }
 
 /// `TO` of a notice, message or report: one agent, a list (`a,b,c`), or `*` for every agent

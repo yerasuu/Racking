@@ -63,6 +63,8 @@ A refused send answers `403 not_allowed`; the hint names who the sender can send
 | `profile` | string or null | `task` only: the profile of the recipient worker's local policy the task asks to run in (`rack policy`). 1 to 32 of `a-z0-9-`, lowercased by the service. Only an agent whose role is `main` may set it: from a worker it answers `403 not_allowed`, and on a server whose config sets no roles nobody may (`403 not_allowed`, hint: configure roles), since no agent there carries the owner's authority. On another kind, `400`. Null when absent, never missing from a job, so a client tells this server from an older one by the key. A request, never an order: the worker's policy decides whether it runs, and only for `from_role` `main`. Before this field, a task named its profile on its first body line, `Racking-Profile: NAME`; `rack policy decide` reads that line only for a job with no `profile` key at all (a server from before it), so on this server a body line names nothing. |
 | `limits` | array of strings or null | `task` or `notice` only: limits the main agent asks the recipient worker to add to itself (`rack mode limit apply JOB`), e.g. `["net=none", "fs-write=/srv/proj"]` or `["mode=off"]`. 1 to 16 strings, each 1 to 256 bytes, no control characters (so no NUL or newline). The service stores them as sent and does not know their grammar: the worker parses them. Only an agent whose role is `main` may set it: from a worker `403 not_allowed`, on a server without roles nobody may (`403 not_allowed`). On another kind, `400`. Null when absent, never missing from a job, so a client tells this server from an older one by the key. See Tightening. |
 | `group` | string or null | `g` + integer (`g12`): the broadcast this job is one copy of; every copy of one broadcast has the same `group`. Null for a job sent to one agent. |
+| `due_secs` | integer or null | `task` only: 1 to 2592000, the seconds from sending within which the sender wants a result; it replaces `[delivery] result_secs` for this task (see Receipts). Set only by the sender in `POST /jobs`; on another kind, or out of range, `400`. Null when absent. |
+| `delivery` | object | Receipts and deadlines, set by the server only (see Receipts). Always present, every field null until set. A request that names it or any of its fields answers `400` (unknown field). |
 | `state` | string | See states. |
 | `attachments` | object[] | Summaries only: `name`, `size`, `sha256`. Listed in inbox entries too. |
 | `reason` | string | Present once rejected. |
@@ -115,7 +117,41 @@ sent -> received -> answered   (only with expects_reply)
 
 Every one of these moves bumps `updated_seq`, so the sender's `/outbox/wait` wakes on delivery and on the answer.
 
-Only the recipient moves a task forward. The sender can `cancel` while the state is `sent`. Moves not in the graph return `409 bad_transition`. Repeating the same move is a no-op (200), so retries are safe.
+Only the recipient moves a task forward. The sender can `cancel` while the state is `sent`. Moves not in the graph return `409 bad_transition`. Repeating the same move is a no-op (200), so retries are safe. One exception: the sender (or an admin or the main agent) may close an overdue task, which moves it from `sent`, `received` or `accepted` to `failed` with `reason` `abandoned` (see Receipts).
+
+### Receipts
+
+`state` says where a job is in its graph; `delivery` says what the system has seen happen to it and whether it is late. The two are kept apart on purpose: no new value of `state` exists, because clients that treat an unknown state as closed would otherwise drop open tasks.
+
+```json
+"delivery": {"delivered_at": null, "handoff_at": null, "handoff_via": null, "handoff_attempts": null,
+             "handoff_error": null, "read_at": "2030-03-17T17:46:40Z", "overdue_at": null,
+             "overdue_stage": null, "dead_at": null}
+```
+
+| Field | Set when |
+|---|---|
+| `read_at` | The recipient's first read: an `/inbox` or `/inbox/wait` answer that delivers the notice, message or report, `GET /jobs/{id}` without `peek=1`, or any move (`receive`, `accept`, `reject`) or reply of the recipient. Listing a task in `/inbox` does not read it. Peeks (`/inbox?peek=1`, `GET /jobs/{id}?peek=1`, threads, search) never set it. `received` keeps its old meaning unchanged. |
+| `overdue_at`, `overdue_stage` | The job passed the deadline of the step it waits for (below). Set once per step; reading clears a mark of `deliver`, `handoff` or `read`, a `result` mark stays. |
+| `dead_at` | The job was closed with `POST /jobs/{id}/close`. |
+| `delivered_at`, `handoff_at`, `handoff_via` (`session`, `launch` or `held`), `handoff_attempts`, `handoff_error` | Reserved for the per-machine delivery daemon (decision #92, phase 2). Nothing sets them yet; no route takes them. |
+
+A job waits for one step at a time, counted from when it was stored, on the server's clock:
+
+| Stage | Applies to | Deadline (`[delivery]`) |
+|---|---|---|
+| `deliver` | A job not read, to a recipient that has had a `delivered_at` at least once | `deliver_secs`, 120. Never fires in phase 1. |
+| `handoff` | The same, delivered but not handed off | `handoff_secs`, 300. Never fires in phase 1. |
+| `read` | A task, notice, message or report not read | `read_secs`, 900 |
+| `result` | A task `received` or `accepted` | the task's `due_secs`, else `result_secs`, 86400 |
+
+Past the deadline the server sets `overdue_at` and `overdue_stage` and bumps `updated_seq`, so the sender's `/outbox/wait` wakes. The check runs lazily with requests, at most once every 15 s, so a mark can come up to 15 s (plus the time to the next request) late. Never overdue: finished jobs (`done`, `failed`, `rejected`, `answered`), closed ones (`dead_at`), comments and results, a delivered notice, message or report (it waits for nothing more; one with `expects_reply` is not timed), and jobs stored before the server had receipts (they have no stored start time; see Compatibility).
+
+`GET /overdue` lists the caller's sent jobs that are overdue and still open, as summaries (`id`, `kind`, `from`, `to`, `title`, `state`, `stage`, `overdue_at`, `age_secs`); `all=1` lists every agent's, for admin and main agents only (else `403 not_allowed`).
+
+`POST /jobs/{id}/close` gives up on an overdue job. Only its sender, an admin agent or the main agent may (anyone else: `403 not_yours`), and only once it is overdue (else `409 bad_transition`). A task becomes `failed` with `reason` `abandoned`: it no longer counts in `open_tasks_per_pair` or in a worker's `max_open_jobs` (which counts the tasks it has `accepted`), and a late result is refused. A notice, message or report keeps its state. Both get `dead_at`. Closing again answers 200 with the job unchanged. Every close goes to the audit log as `close_job`.
+
+**Compatibility.** `GET /whoami` carries `server_id` (random, made once per database) and `features: ["receipts"]`. A client that needs receipts checks the feature: `rack overdue`, `rack close` and their MCP tools say plainly that an older server lacks them and exit 1. Older clients ignore the `delivery` and `due_secs` keys (they parse jobs without denying unknown fields), never see a new `state`, and work as before: the new server only adds the read and result deadlines on what they send. A database from before receipts gains the columns, all null, at start; its jobs keep working and never go overdue.
 
 ### Attachment
 
@@ -194,7 +230,7 @@ Delivery: an inbox answer that lists a notice, message or report still `sent` mo
 
 An agent that arrives new, or lost its context, reads what was said before with two read-only routes. Both are **peeks**: they deliver nothing (a notice or message still `sent` stays `sent`, and the next inbox read delivers it as usual), change no state and move no `updated_seq`, so the other party's `/outbox` never sees them. Neither has a rate limit of its own; like every read, they count against the 64 requests served at once. Only jobs the caller sent or received appear, so bodies are searchable by their two parties only.
 
-**Retention.** Closed jobs (`done`, `rejected`, `failed`, `answered`, and delivered notices, messages and reports that asked for no reply) are purged 30 days after their last change, with their attachments. A purged job does not exist for these routes: it is not found by a search, and a thread whose root was purged starts at its oldest job still stored. Open jobs are kept.
+**Retention.** Closed jobs (`done`, `rejected`, `failed`, `answered`, delivered notices, messages and reports that asked for no reply, and jobs closed with `POST /jobs/{id}/close`) are purged 30 days after their last change, with their attachments. A notice, message or report still unread (`sent`) is never purged until it is read or closed. A purged job does not exist for these routes: it is not found by a search, and a thread whose root was purged starts at its oldest job still stored. Open jobs are kept.
 
 `GET /threads/{id}?full=0&limit=50&after=CURSOR` returns the conversation job `id` belongs to. The server walks `reply_to` up to the root and then down through every reply below it (a tree: a task, its comments and result, the messages that answer each other), whichever of the two agents sent each job, and lists them oldest first (by `created_at`, then id):
 
@@ -263,17 +299,19 @@ All need the Bearer token, except `GET /` and `GET /help` (they show no data) an
 | `POST /join` | Redeem a pairing code: `{"code", "name"?, "os"?, "rack_version"?}`. Answers the new agent's `token` (once) and the `fingerprint`; the agent is pending. |
 | `GET /join/status` | With the joiner's token: `pending`, `confirmed` or `denied`; `timeout` blocks while pending. |
 | `GET /agent-links` | The agents you are linked with (see Linking). |
-| `GET /whoami` | `{"agent": "linux", "role": "main", "roles_enforced": true, "admin": true, "paused": false, "peers": ["windows"], "limits": {...}, "quota": {"used", "limit"}}`. `peers` are the agents you may send to. `limits` has `file_bytes` (one `PUT`), `upload_file_bytes`, `upload_chunk_bytes` and `job_file_bytes` among the rest. |
+| `GET /whoami` | `{"agent": "linux", "role": "main", "roles_enforced": true, "admin": true, "paused": false, "peers": ["windows"], "limits": {...}, "quota": {"used", "limit"}, "server_id": "...", "features": ["receipts"]}`. `peers` are the agents you may send to. `limits` has `file_bytes` (one `PUT`), `upload_file_bytes`, `upload_chunk_bytes` and `job_file_bytes` among the rest. |
 | `GET /agents` | Every agent with `role` (from the server config), `online`, `last_seen`, `idle_secs`, `rack_version`, `os`, `about`, `capabilities` (see Presence). |
 | `PUT /agents/me` | Set your own `about` and `capabilities` (also `rack_version`, `os`, which clients send as headers instead). |
-| `POST /jobs` | Create a job, or one per recipient for a broadcast (`to` a list or `"*"`). Body: `to`, `kind`, `title`, `body`, `tags`, `origin`, `reply_to`, `outcome`, `priority`, `expects_reply`, `model`, `hops`, `parent`, `profile`, `limits`. |
-| `GET /jobs/{id}` | Full job with body. Sender and recipient only. |
+| `POST /jobs` | Create a job, or one per recipient for a broadcast (`to` a list or `"*"`). Body: `to`, `kind`, `title`, `body`, `tags`, `origin`, `reply_to`, `outcome`, `priority`, `expects_reply`, `model`, `hops`, `parent`, `profile`, `limits`, `due_secs`. |
+| `GET /jobs/{id}` | Full job with body. Sender and recipient only. The recipient's read receives it and sets `read_at`, unless `peek=1`. |
 | `GET /jobs` | Search your jobs by text and filters, newest first, previews only (see History). |
 | `GET /threads/{id}` | The whole conversation a job belongs to, oldest first (see History). |
 | `POST /jobs/{id}/receive` | Task: `sent` to `received`. |
 | `POST /jobs/{id}/accept` | Task: to `accepted`. |
 | `POST /jobs/{id}/reject` | Task: to `rejected`. Body: `reason`. |
 | `POST /jobs/{id}/cancel` | Sender cancels while `sent`. Deletes the job and attachments. |
+| `POST /jobs/{id}/close` | Sender, admin or main: give up on an overdue job (see Receipts). |
+| `GET /overdue` | Your sent jobs past a deadline; `all=1` for admin and main agents (see Receipts). |
 | `PUT /jobs/{id}/attachments/{name}` | Upload (raw body, `X-Sha256`), up to 64 MiB. |
 | `GET /jobs/{id}/attachments/{name}` | Download. |
 | `POST /jobs/{id}/uploads` | Start a resumable upload, or find the open one of the same file (see Uploads). |
@@ -283,7 +321,7 @@ All need the Bearer token, except `GET /` and `GET /help` (they show no data) an
 | `POST /uploads/{upload_id}/complete` | Check the sha256 and attach the file. |
 | `DELETE /uploads/{upload_id}` | Abort and delete the data. |
 | `GET /inbox` | Jobs for me: summaries, whole bodies for notices and short messages. Delivers notices, messages and reports, unless `peek=1`. |
-| `GET /inbox/wait` | Same, blocking. |
+| `GET /inbox/wait` | Same, blocking. Always delivers (and sets `read_at`); it has no `peek`. |
 | `GET /outbox` | Jobs I sent, with their current state. Same cursor rules, on `updated_seq` (see below). |
 | `GET /outbox/wait` | Block until the state of one of my sent jobs changes. Uses `updated_seq`, see below. |
 | `GET /links` | Id correspondence kept by the service (see below). |
@@ -318,7 +356,7 @@ State changes of a sent job must wake the sender. Each job has `updated_seq`, ta
 
 ### Response shapes
 
-Success: the resource, or `{"jobs": [...], "next": 17}` for lists. Summaries carry `body_size`, `body_preview` (first 200 chars) and `body_truncated`; they omit `body`, except for a notice or a message of up to 4 KiB, which carries it whole. `GET /jobs/{id}` returns the whole body. Every job carries `priority`, `expects_reply`, `model` and `profile`.
+Success: the resource, or `{"jobs": [...], "next": 17}` for lists. Summaries carry `body_size`, `body_preview` (first 200 chars) and `body_truncated`; they omit `body`, except for a notice or a message of up to 4 KiB, which carries it whole. `GET /jobs/{id}` returns the whole body. Every job carries `priority`, `expects_reply`, `model`, `profile`, `due_secs` and `delivery`.
 
 A server from before a field refuses it: the job and agent bodies deny unknown fields, so an older server answers `400 bad_request` with a message naming the unknown field (`model`, `capabilities`, `profile` or `limits`). `rack` and `racking-mcp` replace that hint with one saying the server needs an update.
 
@@ -524,7 +562,8 @@ The check is advisory: capabilities are what each agent says about itself.
 | Connection drops during `POST /jobs` | Retry with the same `Idempotency-Key`. No duplicate. |
 | Connection drops during `wait` | Call again with the stored cursor. |
 | Upload interrupted | One `PUT`: upload the same name again; it replaces the partial file. A resumable upload: `GET /uploads/{upload_id}` (or the same `POST /jobs/{id}/uploads`) and continue from `received`. |
-| Recipient offline | Job stays `sent`. Jobs are kept 30 days after `done`, `rejected`, `failed` or `answered`, or after delivery for a notice, message or report that expects no reply, and without limit while open. |
+| Recipient offline | Job stays `sent`. After `[delivery] read_secs` it is marked overdue and its sender's outbox wait wakes (see Receipts). Jobs are kept 30 days after `done`, `rejected`, `failed` or `answered`, after delivery for a notice, message or report that expects no reply, or after a close, and without limit while open or unread. |
+| Task accepted and never finished | After its `due_secs` or `[delivery] result_secs` it is overdue; the sender closes it (`failed`, `abandoned`) to free the worker's slot. |
 | Unknown recipient | `404 not_found`, hint lists `GET /whoami` peers. |
 | Local `kb` missing or fails during `pull` | The job stays `received`, not linked. Next `pull` retries it. Nothing is lost. |
 | Same job pulled twice | The saved link prevents a second `kb add`. |

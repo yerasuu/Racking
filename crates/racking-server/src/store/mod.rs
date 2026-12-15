@@ -18,16 +18,18 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 mod admin;
+mod delivery;
 mod history;
 mod pairing;
 mod uploads;
 
 pub use admin::{AuditEntry, Managed};
+pub use delivery::{Closer, OverdueEntry, Receipts, SWEEP_SECS, Stage, Timers};
 pub use history::{SearchQuery, ThreadQuery};
 pub use pairing::{Decision, Invite, InviteState, NewInvite, Redeem, bad_code};
 pub use uploads::{NewUpload, Opened, UploadRules, df_free_space};
 
-use crate::clock;
+use crate::clock::{self, Clock};
 use crate::config::SenderLimits;
 use crate::error::{ApiError, ApiResult, Code};
 use crate::policy::Role;
@@ -320,6 +322,8 @@ pub struct NewJob {
     /// Limits the main agent asks a worker to add (`task` and `notice` only), opaque to the server:
     /// the worker parses them. Only the main agent's jobs carry them.
     pub limits: Option<Vec<String>>,
+    /// A task's own `result` deadline, checked at the edge (1 to 30 days); `None` takes `[delivery]`.
+    pub due_secs: Option<i64>,
 }
 
 pub struct Attachment {
@@ -385,6 +389,9 @@ pub struct Job {
     pub limits: Option<Vec<String>>,
     /// The broadcast this job is one copy of; each recipient's copy is a job of its own.
     pub group: Option<i64>,
+    pub due_secs: Option<i64>,
+    /// The `delivery` object: receipts and deadlines, set by the server only.
+    pub receipts: Receipts,
     pub attachments: Vec<Attachment>,
 }
 
@@ -415,6 +422,8 @@ impl Job {
             "profile": self.profile,
             "limits": self.limits,
             "group": self.group.map(|g| format!("g{g}")),
+            "due_secs": self.due_secs,
+            "delivery": self.receipts.to_json(),
         });
         if let Some(obj) = v.as_object_mut() {
             let mut insert = |k: &str, value: Value| obj.insert(k.to_owned(), value);
@@ -549,19 +558,38 @@ impl Changes {
     }
 }
 
-const JOB_COLUMNS: &str = "id, from_agent, to_agent, kind, title, body, length(CAST(body AS BLOB)), tags, origin, \
-                           reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, priority, \
-                           expects_reply, model, from_role, hops, parent, profile, group_id, limits";
+/// The receipt columns that end every job column list, in the order `job_from_row` reads them.
+macro_rules! receipt_columns {
+    () => {
+        ", due_secs, delivered_at, handoff_at, handoff_via, handoff_attempts, handoff_error, read_at, overdue_at, \
+         overdue_stage, dead_at"
+    };
+}
+/// How many columns the job column lists select; a query that adds one reads it at this index.
+pub(super) const JOB_COLUMN_COUNT: usize = 36;
+
+const JOB_COLUMNS: &str = concat!(
+    "id, from_agent, to_agent, kind, title, body, length(CAST(body AS BLOB)), tags, origin, reply_to, outcome, \
+     reason, state, created_at, updated_at, seq, updated_seq, priority, expects_reply, model, from_role, hops, \
+     parent, profile, group_id, limits",
+    receipt_columns!()
+);
 /// The body column must agree with `Kind::inlines`, `limits::INLINE_BYTES` and `limits::PREVIEW_CHARS`.
-const SUMMARY_COLUMNS: &str = "id, from_agent, to_agent, kind, title, \
-                               CASE WHEN kind IN ('message', 'notice') AND length(CAST(body AS BLOB)) <= 4096 \
-                               THEN body ELSE substr(body, 1, 200) END, length(CAST(body AS BLOB)), \
-                               tags, origin, reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, \
-                               priority, expects_reply, model, from_role, hops, parent, profile, group_id, limits";
+const SUMMARY_COLUMNS: &str = concat!(
+    "id, from_agent, to_agent, kind, title, \
+     CASE WHEN kind IN ('message', 'notice') AND length(CAST(body AS BLOB)) <= 4096 \
+     THEN body ELSE substr(body, 1, 200) END, length(CAST(body AS BLOB)), \
+     tags, origin, reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, \
+     priority, expects_reply, model, from_role, hops, parent, profile, group_id, limits",
+    receipt_columns!()
+);
 /// The body column must agree with `limits::PREVIEW_CHARS`.
-const PREVIEW_COLUMNS: &str = "id, from_agent, to_agent, kind, title, substr(body, 1, 200), length(CAST(body AS BLOB)), \
-                               tags, origin, reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, \
-                               priority, expects_reply, model, from_role, hops, parent, profile, group_id, limits";
+const PREVIEW_COLUMNS: &str = concat!(
+    "id, from_agent, to_agent, kind, title, substr(body, 1, 200), length(CAST(body AS BLOB)), \
+     tags, origin, reply_to, outcome, reason, state, created_at, updated_at, seq, updated_seq, \
+     priority, expects_reply, model, from_role, hops, parent, profile, group_id, limits",
+    receipt_columns!()
+);
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -654,6 +682,12 @@ pub struct Store {
     last_purge: AtomicI64,
     /// `[limits] open_tasks_per_pair`, counted from the jobs table so it survives restarts.
     open_task_limit: u32,
+    /// The time of receipts and deadlines (`tracked_at`, `read_at`, `overdue_at`, `dead_at`);
+    /// tests move it instead of sleeping. Other job timestamps use the system clock.
+    clock: Clock,
+    deadlines: Timers,
+    last_sweep: AtomicI64,
+    server_id: String,
 }
 
 impl Store {
@@ -680,6 +714,8 @@ impl Store {
             .and_then(|()| conn.execute_batch(GROUP_INDEX))
             .map_err(|e| format!("cannot add the group column: {e}"))?;
         add_columns(&conn, LIMITS_COLUMNS).map_err(|e| format!("cannot add the limits column: {e}"))?;
+        add_columns(&conn, delivery::COLUMNS).map_err(|e| format!("cannot add the receipt columns: {e}"))?;
+        let server_id = delivery::load_server_id(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             data_dir: data_dir.to_owned(),
@@ -697,7 +733,19 @@ impl Store {
             tmp_counter: AtomicU64::new(0),
             last_purge: AtomicI64::new(0),
             open_task_limit: SenderLimits::default().open_tasks_per_pair,
+            clock: Clock::system(),
+            deadlines: Timers::default(),
+            last_sweep: AtomicI64::new(i64::MIN),
+            server_id,
         })
+    }
+
+    /// The clock and `[delivery]` deadlines of receipts and overdue marks.
+    #[must_use]
+    pub fn with_receipts(mut self, clock: Clock, deadlines: Timers) -> Self {
+        self.clock = clock;
+        self.deadlines = deadlines;
+        self
     }
 
     /// Wakes every long poll for good, at shutdown.
@@ -742,6 +790,10 @@ impl Store {
         let mut conn = self.db();
         let tx = conn.transaction()?;
         let now = clock::now();
+        let times = Times {
+            wall: now,
+            tracked: self.clock.now(),
+        };
         let mut chained = parent_hops(&tx, me, new.parent)?;
         if let Some(reply_id) = new.reply_to {
             let original = load_job(&tx, reply_id, View::Summary)?;
@@ -784,6 +836,10 @@ impl Store {
                 }
                 _ => {}
             }
+            if original.to == me.as_str() {
+                // Answering a job is reading it, whichever path the recipient read it by.
+                delivery::mark_read(&tx, original.id, times.tracked)?;
+            }
             if original.kind.is_delivery()
                 && original.expects_reply
                 && original.to == me.as_str()
@@ -824,7 +880,7 @@ impl Store {
                 .with_retry_after(60));
             }
         }
-        let id = insert_job(&tx, me, &new.to, &new, hops, None, now)?;
+        let id = insert_job(&tx, me, &new.to, &new, hops, None, times)?;
         let job = load_job(&tx, id, View::Full)?;
         tx.commit()?;
         drop(conn);
@@ -838,12 +894,15 @@ impl Store {
     pub fn create_group(&self, me: &AgentName, recipients: &[AgentName], new: &NewJob) -> ApiResult<Vec<Job>> {
         let mut conn = self.db();
         let tx = conn.transaction()?;
-        let now = clock::now();
+        let times = Times {
+            wall: clock::now(),
+            tracked: self.clock.now(),
+        };
         let hops = checked_depth(parent_hops(&tx, me, new.parent)?.unwrap_or(new.hops))?;
         let group = bump_counter(&tx, "group")?;
         let mut jobs = Vec::with_capacity(recipients.len());
         for to in recipients {
-            let id = insert_job(&tx, me, to, new, hops, Some(group), now)?;
+            let id = insert_job(&tx, me, to, new, hops, Some(group), times)?;
             jobs.push(load_job(&tx, id, View::Summary)?);
         }
         tx.commit()?;
@@ -854,17 +913,33 @@ impl Store {
 
     /// Reading a job as its recipient marks it `received`, as the protocol's
     /// "implicit on first full read" asks; for a message, notice or report that is delivery.
+    #[cfg(test)]
     pub fn get_job(&self, me: &AgentName, id: JobId) -> ApiResult<Job> {
+        self.get_job_with(me, id, Delivery::Deliver)
+    }
+
+    /// `get_job`, or with `Delivery::Peek` the job as it is: no `received`, no `read_at`.
+    pub fn get_job_with(&self, me: &AgentName, id: JobId, delivery: Delivery) -> ApiResult<Job> {
         let mut conn = self.db();
         let tx = conn.transaction()?;
         let job = load_job(&tx, id, View::Full)?;
         if !job.is_party(me) {
             return Err(not_yours(&job));
         }
-        if job.to != me.as_str() || job.state != State::Sent {
+        if job.to != me.as_str() || delivery == Delivery::Peek {
+            return Ok(job);
+        }
+        if job.state != State::Sent {
+            if job.receipts.read_at.is_some() {
+                return Ok(job);
+            }
+            delivery::mark_read(&tx, id, self.clock.now())?;
+            let job = load_job(&tx, id, View::Full)?;
+            tx.commit()?;
             return Ok(job);
         }
         apply_move(&tx, &job, Move::Receive, None, clock::now())?;
+        delivery::mark_read(&tx, id, self.clock.now())?;
         let job = load_job(&tx, id, View::Full)?;
         tx.commit()?;
         drop(conn);
@@ -902,6 +977,7 @@ impl Store {
             ));
         }
         let changed = apply_move(&tx, &job, mv, reason, clock::now())?;
+        delivery::mark_read(&tx, id, self.clock.now())?;
         let job = load_job(&tx, id, View::Full)?;
         tx.commit()?;
         drop(conn);
@@ -1066,13 +1142,22 @@ impl Store {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let now = clock::now();
+        let tracked = self.clock.now();
         let mut delivered = false;
         for job in &mut jobs {
             job.attachments = load_attachments(&tx, job.id)?;
             if delivery == Delivery::Deliver && job.kind.is_delivery() && job.state == State::Sent {
                 job.updated_seq = set_state(&tx, job.id, State::Received, None, now)?;
+                delivery::mark_read(&tx, job.id, tracked)?;
                 job.state = State::Received;
                 job.updated_at = now;
+                if job.receipts.read_at.is_none() {
+                    job.receipts.read_at = Some(tracked);
+                    if job.receipts.overdue_stage != Some(Stage::Result) {
+                        job.receipts.overdue_at = None;
+                        job.receipts.overdue_stage = None;
+                    }
+                }
                 delivered = true;
             }
         }
@@ -1331,11 +1416,12 @@ impl Store {
             [now - limits::IDEMPOTENCY_TTL_SECS],
         )?;
         let ids = {
-            // A delivered notice, message or report that asked for no reply is as closed as a done task.
+            // A delivered notice, message or report that asked for no reply is as closed as a done task,
+            // and so is any job its sender closed. One still `sent` waits for its reader, however old.
             let mut stmt = tx.prepare(
                 "DELETE FROM jobs WHERE updated_at <= ?1 AND (state IN ('done', 'rejected', 'failed', 'answered') \
-                 OR (state = 'received' AND kind IN ('message', 'notice', 'report') AND expects_reply = 0)) \
-                 RETURNING id",
+                 OR (state = 'received' AND kind IN ('message', 'notice', 'report') AND expects_reply = 0) \
+                 OR dead_at IS NOT NULL) RETURNING id",
             )?;
             let rows = stmt.query_map([now - limits::CLOSED_JOB_TTL_SECS], |row| row.get(0).map(JobId::new))?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -1580,6 +1666,13 @@ fn set_state(tx: &Transaction<'_>, id: JobId, state: State, reason: Option<&str>
     Ok(updated_seq)
 }
 
+/// When a job is stored: `wall` for its timestamps, `tracked` on the store's clock for its deadlines.
+#[derive(Clone, Copy)]
+struct Times {
+    wall: i64,
+    tracked: i64,
+}
+
 /// Stores `new` for `to` with its own inbox `seq` and `updated_seq`, so each copy of a broadcast
 /// moves through `to`'s inbox and the sender's outbox like any single job.
 fn insert_job(
@@ -1589,7 +1682,7 @@ fn insert_job(
     new: &NewJob,
     hops: u8,
     group: Option<i64>,
-    now: i64,
+    times: Times,
 ) -> ApiResult<JobId> {
     let seq = bump_counter(tx, &format!("inbox:{to}"))?;
     let updated_seq = bump_counter(tx, "updated")?;
@@ -1610,9 +1703,9 @@ fn insert_job(
     tx.execute(
             "INSERT INTO jobs (from_agent, to_agent, kind, title, body, tags, origin, reply_to, outcome, state, \
              created_at, updated_at, seq, updated_seq, priority, expects_reply, model, from_role, hops, parent, \
-             profile, group_id, limits) \
+             profile, group_id, limits, tracked_at, due_secs) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'sent', ?10, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-             ?20, ?21)",
+             ?20, ?21, ?22, ?23)",
             params![
                 me.as_str(),
                 to.as_str(),
@@ -1623,7 +1716,7 @@ fn insert_job(
                 origin,
                 new.reply_to.map(JobId::get),
                 outcome,
-                now,
+                times.wall,
                 seq,
                 updated_seq,
                 new.priority.as_str(),
@@ -1634,7 +1727,9 @@ fn insert_job(
                 new.parent.map(JobId::get),
                 new.profile,
                 group,
-                limits
+                limits,
+                times.tracked,
+                new.due_secs
             ],
         )?;
     Ok(JobId::new(tx.last_insert_rowid()))
@@ -1809,6 +1904,18 @@ fn job_from_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         profile: row.get(23)?,
         group: row.get(24)?,
         limits: row.get::<_, Option<JsonCol<Vec<String>>>>(25)?.map(|c| c.0),
+        due_secs: row.get(26)?,
+        receipts: Receipts {
+            delivered_at: row.get(27)?,
+            handoff_at: row.get(28)?,
+            handoff_via: row.get(29)?,
+            handoff_attempts: row.get(30)?,
+            handoff_error: row.get(31)?,
+            read_at: row.get(32)?,
+            overdue_at: row.get(33)?,
+            overdue_stage: row.get::<_, Option<Parsed<Stage>>>(34)?.map(|s| s.0),
+            dead_at: row.get(35)?,
+        },
         attachments: Vec::new(),
     })
 }
@@ -1869,6 +1976,7 @@ mod tests {
             parent: None,
             profile: None,
             limits: None,
+            due_secs: None,
         }
     }
 

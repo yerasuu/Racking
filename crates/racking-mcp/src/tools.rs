@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use rack::client::{self, AttachmentInfo, Client, Job, Listing, RackError};
 use rack::guide::Topic;
 use rack::history;
+use rack::receipts;
 use rack::text;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -104,6 +105,8 @@ pub fn call(ctx: &Ctx, name: &str, arguments: Value) -> Option<Reply> {
         "racking_reject" => run(arguments, |a| reject(c, a)),
         "racking_result" => run(arguments, |a| result(c, a)),
         "racking_outbox" => run(arguments, |a| outbox(c, a)),
+        "racking_overdue" => run(arguments, |a| overdue(c, a)),
+        "racking_close" => run(arguments, |a| close(c, a)),
         "racking_attach" => run(arguments, |a| attach(ctx, a)),
         "racking_get_attachment" => run(arguments, |a| get_attachment(ctx, a)),
         _ => return None,
@@ -500,8 +503,12 @@ fn job_line(j: &Job, direction: Direction) -> String {
         0 => String::new(),
         n => format!(" [{n} file(s)]"),
     };
+    let late = match direction {
+        Direction::In => String::new(),
+        Direction::Out => receipts::tag(j),
+    };
     format!(
-        "{} {} {}{} {peer}{}{}{reply}: {:?}{files}",
+        "{} {}{late} {}{} {peer}{}{}{reply}: {:?}{files}",
         j.id,
         j.state,
         j.kind,
@@ -548,6 +555,15 @@ fn show(c: &Client, a: args::Job) -> Outcome {
     }
     if let Some(p) = text::requested_profile(&j) {
         let _ = writeln!(out, "{REQUESTED_PROFILE}{p}");
+    }
+    // Outside the fence: the server writes receipts, never the sender. Only when the job is late
+    // or closed, so the common read of a fresh job keeps the shape models already know.
+    let late = j
+        .delivery
+        .as_ref()
+        .is_some_and(|d| d.overdue_at.is_some() || d.dead_at.is_some());
+    if let Some(d) = receipts::delivery_line(&j).filter(|_| late) {
+        let _ = writeln!(out, "{d} (set by the server)");
     }
     out.push_str(&data_block(|out| {
         let _ = writeln!(out, "title: {:?}", j.title);
@@ -689,6 +705,41 @@ fn result(c: &Client, a: args::ReportResult) -> Outcome {
 fn outbox(c: &Client, a: args::Outbox) -> Outcome {
     let l: Listing = c.get(&format!("/outbox?since={}", a.since))?;
     Ok(listing(&l, Direction::Out, "No changes."))
+}
+
+fn overdue(c: &Client, a: args::Overdue) -> Outcome {
+    receipts::require(c, "racking_overdue")?;
+    let list: receipts::Overdue = c.get(receipts::overdue_path(a.all))?;
+    let mut out = if list.paused {
+        format!("WARNING: {}.\n", text::PAUSED)
+    } else {
+        String::new()
+    };
+    if list.jobs.is_empty() {
+        out.push_str("No overdue jobs.\n");
+        return Ok(out);
+    }
+    out.push_str(&data_block(|out| {
+        for j in &list.jobs {
+            let _ = writeln!(out, "{}", receipts::line(j));
+        }
+    }));
+    out.push_str(
+        "Each waits for the step named after `overdue`: read (nobody read it) or result (no result yet). Ask the \
+         recipient, or give up on one with racking_close.\n",
+    );
+    Ok(out)
+}
+
+fn close(c: &Client, a: args::Job) -> Outcome {
+    receipts::require(c, "racking_close")?;
+    let j: Job = c.post(&format!("/jobs/{}/close", a.job.as_str()), None)?;
+    Ok(format!(
+        "{} closed: {}{}.",
+        j.id,
+        j.state,
+        j.reason.as_deref().map(|r| format!(" ({r})")).unwrap_or_default()
+    ))
 }
 
 fn upload(ctx: &Ctx, job: &str, path: &str) -> Result<AttachmentInfo, Failure> {
@@ -1031,6 +1082,24 @@ pub fn list() -> Value {
             true,
         ),
         tool(
+            "racking_overdue",
+            "List the jobs you sent that are past a server deadline and still open: nobody read them (stage \
+             read), or a task has no result yet (stage result). With all=true, every agent's (admin and main \
+             agents only). Summaries only. Close one you give up on with racking_close.",
+            json!({"all": {"type": "boolean", "default": false, "description": "Every agent's overdue jobs; admin and main agents only."}}),
+            &[],
+            true,
+        ),
+        tool(
+            "racking_close",
+            "Give up on an overdue job you sent (an admin or the main agent may close any): a task becomes \
+             failed with reason abandoned, which frees the worker; a notice, message or report is marked closed. \
+             Only for a job racking_overdue lists.",
+            json!({"job": job}),
+            &["job"],
+            false,
+        ),
+        tool(
             "racking_attach",
             "Upload a local file as an attachment of a task, message or report you sent, while it is still \
              `sent` (notices take no files). The \
@@ -1095,7 +1164,7 @@ mod tests {
         let ctx = ctx();
         let list = list();
         let tools = list["tools"].as_array().expect("tools");
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 21);
         for t in tools {
             let name = t["name"].as_str().expect("name");
             let reply = call(&ctx, name, json!({"no_such_option": 1})).expect(name);

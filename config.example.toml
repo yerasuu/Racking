@@ -73,3 +73,12 @@ token = "CHANGE-ME-windows-token"
 # [quota]
 # per_agent_bytes = 8589934592     # 8 GiB
 # disk_free_min_bytes = 1073741824 # 1 GiB
+
+# Deadlines after which a job is marked overdue (defaults shown, 1 to 2592000 s).
+# The sender sees it in GET /overdue (`rack overdue`) and may close it (`rack
+# close JOB`); its outbox wait wakes. Jobs stored before receipts never go overdue.
+# [delivery]
+# read_secs = 900        # a task, notice, message or report still unread
+# result_secs = 86400    # a task received or accepted with no result (a task's due_secs wins)
+# deliver_secs = 120     # reserved for the delivery daemon; never fires yet
+# handoff_secs = 300     # reserved for the delivery daemon; never fires yet

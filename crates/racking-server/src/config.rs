@@ -39,6 +39,8 @@ struct RawConfig {
     limits: SenderLimits,
     #[serde(default)]
     quota: Quota,
+    #[serde(default)]
+    delivery: Deadlines,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +87,7 @@ pub struct Config {
     pub send_rules: SendRules,
     pub limits: SenderLimits,
     pub quota: Quota,
+    pub delivery: Deadlines,
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -143,6 +146,52 @@ impl Default for Quota {
         Self {
             per_agent_bytes: 8 * GIB,
             disk_free_min_bytes: GIB,
+        }
+    }
+}
+
+/// The longest deadline `[delivery]` or a task's `due_secs` may ask for: 30 days, the
+/// retention of closed jobs, so a job cannot be due after its sender's view of it is purged.
+pub const MAX_DEADLINE_SECS: u64 = 30 * 24 * 3600;
+
+/// `[delivery]`: how long a job may wait at each stage before the server marks it overdue.
+/// Times run from when the job was stored.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Deadlines {
+    /// Reserved for the delivery daemon (phase 2): from stored to `delivered_at`. Applies only to
+    /// a recipient that has had a `delivered_at` at least once, which nothing sets yet.
+    pub deliver_secs: u64,
+    /// Reserved like `deliver_secs`: from stored to `handoff_at`.
+    pub handoff_secs: u64,
+    /// A task, notice, message or report its recipient has not read yet.
+    pub read_secs: u64,
+    /// A task received or accepted with no result; a task's own `due_secs` replaces it.
+    pub result_secs: u64,
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self {
+            deliver_secs: 120,
+            handoff_secs: 300,
+            read_secs: 900,
+            result_secs: 86_400,
+        }
+    }
+}
+
+impl Deadlines {
+    fn check(&self) -> Result<(), String> {
+        let fields = [
+            ("deliver_secs", self.deliver_secs),
+            ("handoff_secs", self.handoff_secs),
+            ("read_secs", self.read_secs),
+            ("result_secs", self.result_secs),
+        ];
+        match fields.iter().find(|(_, v)| !(1..=MAX_DEADLINE_SECS).contains(v)) {
+            Some((name, _)) => Err(format!("delivery: {name} must be 1 to {MAX_DEADLINE_SECS} (30 days)")),
+            None => Ok(()),
         }
     }
 }
@@ -257,6 +306,7 @@ impl Config {
                 CHUNK_BYTES_RANGE.end()
             ));
         }
+        raw.delivery.check()?;
         let explicit = match &raw.permissions {
             Some(p) => send_lists(&p.send)?,
             None => BTreeMap::new(),
@@ -272,6 +322,7 @@ impl Config {
             send_rules: SendRules::new(any_role || raw.permissions.is_some(), explicit),
             limits: raw.limits,
             quota: raw.quota,
+            delivery: raw.delivery,
         })
     }
 }
@@ -504,6 +555,32 @@ mod tests {
         assert!(cfg(&format!("{agents}[limits]\nmax_file_bytes = 0\n")).is_err());
         assert!(cfg(&format!("{agents}[limits]\nupload_chunk_bytes = 10\n")).is_err());
         assert!(cfg(&format!("{agents}[quota]\nper_agent = 10\n")).is_err());
+    }
+
+    #[test]
+    fn delivery_deadlines_default_and_are_checked() {
+        let agents = format!("[agents.a]\ntoken = \"{T1}\"\n[agents.b]\ntoken = \"{T2}\"\n");
+        let d = cfg(&agents).expect("config").delivery;
+        assert_eq!(
+            (d.deliver_secs, d.handoff_secs, d.read_secs, d.result_secs),
+            (120, 300, 900, 86_400)
+        );
+        let d = cfg(&format!("{agents}[delivery]\nread_secs = 60\n"))
+            .expect("config")
+            .delivery;
+        assert_eq!((d.read_secs, d.result_secs), (60, 86_400));
+        assert!(cfg(&format!("{agents}[delivery]\nread_secs = 0\n")).is_err());
+        assert!(
+            cfg(&format!(
+                "{agents}[delivery]\nresult_secs = {}\n",
+                MAX_DEADLINE_SECS + 1
+            ))
+            .is_err()
+        );
+        assert!(
+            cfg(&format!("{agents}[delivery]\nack_secs = 5\n")).is_err(),
+            "unknown keys are refused"
+        );
     }
 
     #[test]

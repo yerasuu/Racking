@@ -22,6 +22,7 @@ use rack::client::{self, AttachmentInfo, Client, Job, Listing, Outcome, RackErro
 use rack::config;
 use rack::guide::Topic;
 use rack::history;
+use rack::receipts;
 use rack::text;
 use rack::upload::{self, Mode};
 use state::State;
@@ -84,6 +85,11 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack get-attachment JOB NAME.tar --extract DIR [--overwrite] [--max-bytes N] [--max-files N]
                                                  unpack a received .tar safely into DIR
   rack outbox [--since N] [--wait] [--timeout SECS]
+                                                 the jobs you sent; [overdue STAGE] marks late ones
+  rack overdue [--all]                           your sent jobs past a deadline (unread, no result);
+                                                 --all: every agent's (admin and main agents)
+  rack close JOB                                 give up on an overdue job: a task becomes failed
+                                                 (abandoned); sender, admin or main agent only
   rack pull [--dir DIR] [--repo NAME] [--notes] new tasks -> kb entries; --notes: reports -> kb notes
   rack guide [COMMAND|--list|--changes]          how to use Racking: the overview, or the detailed help of
                                                  one command; --list: command names; --changes: what this
@@ -319,6 +325,8 @@ fn run(all_args: &[String]) -> Result<()> {
         "attach" => attach(&connect()?, rest),
         "get-attachment" => get_attachment(&connect()?, rest),
         "outbox" => outbox(&connect()?, rest, &state_path()?),
+        "overdue" => overdue(&connect()?, rest),
+        "close" => close(&connect()?, rest),
         "pull" => pull(&connect()?, rest, &state_path()?),
         "update" => self_update(rest),
         "publish" => publish(rest),
@@ -716,15 +724,15 @@ fn summary_line(j: &Job, direction: Direction) -> String {
         n => format!(" [{n} files]"),
     };
     let reply = j.reply_to.as_deref().map(|r| format!(" (re {r})")).unwrap_or_default();
-    let peer = match direction {
-        Direction::In => format!("from {}{}", j.from, text::role_tag(j)),
-        Direction::Out => format!("to {}{}", j.to, text::group_tag(j)),
+    let (peer, late) = match direction {
+        Direction::In => (format!("from {}{}", j.from, text::role_tag(j)), String::new()),
+        Direction::Out => (format!("to {}{}", j.to, text::group_tag(j)), receipts::tag(j)),
     };
     let priority = text::priority_tag(j);
     let model = text::model_tag(j);
     let profile = text::profile_tag(j);
     format!(
-        "{} {} {}{priority} {peer}{model}{profile}{reply}: {}{files}",
+        "{} {}{late} {}{priority} {peer}{model}{profile}{reply}: {}{files}",
         j.id, j.state, j.kind, j.title
     )
 }
@@ -918,6 +926,12 @@ fn show(c: &Client, args: &[String]) -> Result<()> {
     }
     if let Some(r) = &j.reply_to {
         println!("reply_to: {r}");
+    }
+    if let Some(d) = j.due_secs {
+        println!("due: a result within {d} s of sending");
+    }
+    if let Some(d) = receipts::delivery_line(&j) {
+        println!("{d}");
     }
     if let Some(o) = &j.outcome {
         println!("outcome: {o}");
@@ -1138,6 +1152,35 @@ fn outbox(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
     print_listing(&l, Direction::Out);
     st.outbox_since = l.next;
     st.save(state_path)
+}
+
+fn overdue(c: &Client, args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &[], &["all"])?;
+    opts.positionals(0, "no arguments besides options")?;
+    receipts::require(c, "rack overdue")?;
+    let list: receipts::Overdue = c.get(receipts::overdue_path(opts.flag("all")))?;
+    if list.paused {
+        eprintln!("rack: {}", text::PAUSED);
+    }
+    if list.jobs.is_empty() {
+        println!("no overdue jobs");
+    }
+    for j in &list.jobs {
+        println!("{}", receipts::line(j));
+    }
+    Ok(())
+}
+
+fn close(c: &Client, args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &[], &[])?;
+    let [id] = opts.positionals(1, "JOB")? else {
+        return Err(RackError::Usage("expected JOB".to_owned()));
+    };
+    let id = job_id(id)?;
+    receipts::require(c, "rack close")?;
+    let j: Job = c.post(&format!("/jobs/{id}/close"), None)?;
+    println!("{}", receipts::closed_line(&j));
+    Ok(())
 }
 
 fn pull(c: &Client, args: &[String], state_path: &Path) -> Result<()> {

@@ -113,6 +113,16 @@ pub const COMMANDS: &[Command] = &[
         "list the jobs you sent and their states",
         Some("racking_outbox")
     ),
+    command!(
+        "overdue",
+        "list the jobs you sent that are past a deadline: unread, or a task with no result",
+        Some("racking_overdue")
+    ),
+    command!(
+        "close",
+        "give up on an overdue job you sent; a task becomes failed (abandoned)",
+        Some("racking_close")
+    ),
     command!("pull", "turn new tasks into entries on the local kb board", None),
     command!(
         "update",

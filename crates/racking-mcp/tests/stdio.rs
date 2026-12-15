@@ -128,7 +128,7 @@ fn round_trip_through_two_mcp_servers() {
     let mut windows = Mcp::spawn(&url, WINDOWS, &windows_root);
 
     let tools = linux.request("tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(19));
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(21));
     assert_eq!(linux.request("ping", json!({}))["result"], json!({}));
     assert!(
         linux
@@ -845,6 +845,60 @@ fn thread_and_search_through_mcp() {
 
     linux.close();
     windows.close();
+    server.stop();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overdue_and_close_through_mcp() {
+    let dir = std::env::temp_dir().join(format!("racking-mcp-overdue-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let config = racking_server::Config::parse(&format!(
+        "bind = \"127.0.0.1:0\"\ndata_dir = {:?}\n[agents.linux]\ntoken = \"{LINUX}\"\n\
+         [agents.windows]\ntoken = \"{WINDOWS}\"\n",
+        dir.join("data").display().to_string()
+    ))
+    .expect("config");
+    let clock = racking_server::Clock::manual(1_900_000_000);
+    let server = racking_server::start_with_clock(&config, clock.clone()).expect("start");
+    let url = format!("http://{}", server.addr());
+    let mut linux = Mcp::spawn(&url, LINUX, &dir.join("linux"));
+
+    let j1 = job_id(&linux.ok("racking_notify", json!({"to": "windows", "text": "deploy at 5"})));
+    assert_eq!(linux.ok("racking_overdue", json!({})), "No overdue jobs.\n");
+    clock.advance(900);
+    let listed = linux.ok("racking_overdue", json!({}));
+    assert!(
+        listed.contains(&format!(
+            "{j1} overdue read: notice linux -> windows, sent, 15 min: deploy at 5"
+        )),
+        "{listed}"
+    );
+    assert!(listed.contains("<racking-data "), "titles come fenced: {listed}");
+    let outbox = linux.ok("racking_outbox", json!({"since": 0}));
+    assert!(outbox.contains(&format!("{j1} sent [overdue read] notice")), "{outbox}");
+    let shown = linux.ok("racking_show", json!({"job": j1}));
+    assert!(
+        shown.contains("delivery: overdue read since") && shown.contains("(set by the server)"),
+        "{shown}"
+    );
+    assert_eq!(
+        linux.ok("racking_close", json!({"job": j1})),
+        format!("{j1} closed: sent.")
+    );
+    assert_eq!(linux.ok("racking_overdue", json!({"all": false})), "No overdue jobs.\n");
+    assert!(
+        linux
+            .error("racking_overdue", json!({"all": true}))
+            .contains("403 not_allowed")
+    );
+    assert!(
+        linux
+            .error("racking_close", json!({"job": "nope"}))
+            .contains("must look like j42")
+    );
+
+    linux.close();
     server.stop();
     let _ = fs::remove_dir_all(&dir);
 }

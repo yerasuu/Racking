@@ -157,7 +157,7 @@ pub fn start(config: &Config) -> Result<Running, String> {
     start_with_clock(config, Clock::system())
 }
 
-/// Like `start`, with the clock presence (`GET /agents`) reads; tests pass a manual one.
+/// Like `start`, with the clock presence (`GET /agents`) and receipt deadlines read; tests pass a manual one.
 ///
 /// # Errors
 ///
@@ -165,7 +165,8 @@ pub fn start(config: &Config) -> Result<Running, String> {
 pub fn start_with_clock(config: &Config, clock: Clock) -> Result<Running, String> {
     let store = store::Store::open(&config.data_dir)?
         .with_open_task_limit(config.limits.open_tasks_per_pair)
-        .with_upload_rules(store::UploadRules::new(&config.limits, &config.quota));
+        .with_upload_rules(store::UploadRules::new(&config.limits, &config.quota))
+        .with_receipts(clock.clone(), config.delivery.into());
     let dist = dist::Dist::open(&config.data_dir)?;
     let app = Arc::new(api::App::new(config, store, dist, clock)?);
     if config.public_bind {

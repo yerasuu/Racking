@@ -8,6 +8,7 @@ pub mod guide;
 pub mod history;
 pub mod needs;
 pub mod policy;
+pub mod receipts;
 pub mod release;
 pub mod tar;
 pub mod text;
