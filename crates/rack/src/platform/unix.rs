@@ -15,6 +15,13 @@ use crate::client::Result;
 
 pub const CONFIG_BASE: ConfigBase = ConfigBase::Xdg;
 pub const HOME_VAR: &str = "HOME";
+pub const USER_BIN: &str = ".local/bin";
+pub const HOOK_EXT: &str = "sh";
+pub const HOOK_SHELL: Option<&str> = None;
+
+pub fn hook_command(script: &str) -> String {
+    format!("\"{script}\"")
+}
 pub const FILE_MODES: bool = true;
 pub const WINDOWS_PATHS: bool = false;
 /// macOS file systems ignore case by default, like Windows ones; Linux ones do not.

@@ -140,6 +140,11 @@ pub const COMMANDS: &[Command] = &[
         None
     ),
     command!(
+        "install",
+        "install rack, racking-mcp and the wake hooks for this user; --dry-run, --verify, --uninstall",
+        None
+    ),
+    command!(
         "publish",
         "admin agents: publish a rack binary for others to update to",
         None
@@ -262,6 +267,7 @@ mod tests {
         ("binary.rs", include_str!("commands/binary.rs")),
         ("delivery.rs", include_str!("commands/delivery.rs")),
         ("inbox.rs", include_str!("commands/inbox.rs")),
+        ("install.rs", include_str!("commands/install.rs")),
         ("jobs.rs", include_str!("commands/jobs.rs")),
         ("links.rs", include_str!("commands/links.rs")),
         ("local.rs", include_str!("commands/local.rs")),

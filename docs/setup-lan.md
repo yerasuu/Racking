@@ -34,6 +34,8 @@ scripts/lan/client-linux.sh --server http://192.168.1.50:7878 --code ABCD-EFGH-J
 
 Compare the four words on both screens and answer `y` on the Pi. An old `~/.config/rack/rack.conf` (the previous server) is kept as `rack.conf.bak`. Then register the tools and start sessions as the script prints.
 
+Without the script, an installed `rack` can set the user's side up itself: `rack install --user --dry-run` shows the plan, `rack install --user` copies `rack` and `racking-mcp` into `~/.local/bin`, installs the wake and stop-guard hooks and adds their entries to `~/.claude/settings.json` (additions only, a copy kept once as `settings.json.bak-racking`), then prints the `claude mcp add --scope user racking -- PATH` line to run yourself. `--verify` checks for drift and `--uninstall` removes only what it added (`--purge` also the config and token). It refuses root, and `--system` is not available yet. It does not join the server: `rack join` still does that.
+
 ## 3. The Windows PC joins as a worker
 
 On the Pi, the same as for `main` with the other name:

@@ -13,6 +13,13 @@ use crate::client::{RackError, Result};
 
 pub const CONFIG_BASE: ConfigBase = ConfigBase::AppData;
 pub const HOME_VAR: &str = "USERPROFILE";
+pub const USER_BIN: &str = "AppData\\Local\\Racking\\bin";
+pub const HOOK_EXT: &str = "ps1";
+pub const HOOK_SHELL: Option<&str> = Some("powershell");
+
+pub fn hook_command(script: &str) -> String {
+    format!("powershell -NoProfile -ExecutionPolicy Bypass -File \"{script}\"")
+}
 pub const FILE_MODES: bool = false;
 pub const WINDOWS_PATHS: bool = true;
 pub const FOLDS_CASE: bool = true;

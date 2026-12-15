@@ -3,6 +3,7 @@
 
 mod commands;
 mod daemon;
+mod install;
 mod listen;
 mod mode_cmd;
 mod pairing;
@@ -22,6 +23,7 @@ use commands::attachments::{attach, get_attachment};
 use commands::binary::{publish, self_update};
 use commands::delivery::{daemon, listen, session, watch};
 use commands::inbox::{inbox, outbox, pull, wait};
+use commands::install::install;
 use commands::jobs::{accept, close, overdue, reject, result, search, show, thread};
 use commands::links::{join, link, links, unlink};
 use commands::local::{mode, policy, root};
@@ -107,6 +109,9 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  version changed. Needs no server, token or config
   rack update [--check] [--pre]                  install the newest rack the server publishes;
                                                  --pre: test builds (X.Y.Z-N) count too
+  rack install --user [--dry-run] [--verify] [--uninstall [--purge]] [--root DIR]
+                                                 put rack, racking-mcp and the wake hooks in the user's
+                                                 own directories; --system is not available yet
   rack publish --target TRIPLE [--version V] FILE   admin agents: publish a rack binary (X.Y.Z stable,
                                                  X.Y.Z-N test build)
   rack admin agents | add NAME ROLE | rotate NAME | remove NAME | audit [--limit N] [--before ID]
@@ -342,6 +347,8 @@ fn run(all_args: &[String]) -> Result<()> {
         "pull" => pull(&connect(&layout)?, rest, &state_path()?),
         "update" => self_update(&layout, rest),
         "publish" => publish(&layout, rest),
+        // Before `connect()`: it sets up this machine, before any server is known.
+        "install" => install(rest),
         "admin" => admin(&connect(&layout)?, rest),
         "link" => link(&connect(&layout)?, rest),
         // Before `connect()`: a machine that joins has no credentials yet.

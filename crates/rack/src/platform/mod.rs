@@ -37,6 +37,22 @@ pub const CONFIG_BASE: ConfigBase = imp::CONFIG_BASE;
 /// The variable that names the user's home directory: `HOME`, or `USERPROFILE` on Windows.
 pub const HOME_VAR: &str = imp::HOME_VAR;
 
+/// Where the user's programs go, below the home directory (`~/.local/bin`; `AppData\Local\Racking\bin`
+/// on Windows, where `install.ps1` puts them).
+pub const USER_BIN: &str = imp::USER_BIN;
+
+/// The extension of the hook scripts Claude Code runs here: `sh`, or `ps1` on Windows.
+pub const HOOK_EXT: &str = imp::HOOK_EXT;
+
+/// The `shell` a hook command in `settings.json` names, if it needs one (`powershell` on Windows).
+pub const HOOK_SHELL: Option<&str> = imp::HOOK_SHELL;
+
+/// The `command` of a Claude Code hook that runs the script at `script` (a path, no quote in it).
+#[must_use]
+pub fn hook_command(script: &str) -> String {
+    imp::hook_command(script)
+}
+
 /// Files carry a Unix owner uid and permission bits, so `file_uid` and `file_mode` answer and the
 /// ownership rules (`Trust`, root actions, the system install) can be checked. False on Windows,
 /// where files have ACLs that `rack` does not read.
