@@ -83,7 +83,7 @@ fn main() -> ExitCode {
 
 fn config() -> Result<Ctx, String> {
     // Resolved once: the files racking-mcp reads (only rack.conf so far) come from this layout.
-    let layout = rack::layout::Layout::user();
+    let layout = rack::layout::Layout::resolve();
     let (url, token) = rack::config::credentials(&layout).map_err(|e| tools::describe(&e))?;
     let client = Client::new(&url, &token)
         .map_err(|e| tools::describe(&e))?

@@ -437,10 +437,7 @@ mod tests {
                 fs::create_dir_all(root.join(d)).expect("dir");
             }
             let root = fs::canonicalize(&root).expect("canonical");
-            let files = Files {
-                policy: root.join("conf/policy.toml"),
-                dir: root.join("conf"),
-            };
+            let files = Files::in_dir(root.join("conf/policy.toml"), root.join("conf"));
             let sudo = root.join("bin/sudo");
             fs::write(
                 &sudo,

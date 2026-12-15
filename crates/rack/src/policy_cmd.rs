@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use rack::client::{Client, Job, Listing, RackError, Result, job_id, local};
-use rack::layout::Layout;
+use rack::layout::{Dirs, Layout, Trust};
 use rack::policy::decide::{self, Deny, Grant, JobFacts, Limits};
 use rack::policy::hook::{self, Context, Layers, Verdict};
 use rack::policy::journal::{self, Active, Entry};
@@ -23,28 +23,56 @@ fn denied() -> RackError {
     RackError::Local("denied by the local policy".to_owned())
 }
 
-/// The policy file and the state directory of a `Layout`, resolved: what `rack policy`, `rack mode`,
+/// The owner's and the worker's files of a `Layout`, resolved: what `rack policy`, `rack mode`,
 /// `rack root` and the daemon's hand-off read and write. Plain fields, so tests point it anywhere.
 pub(crate) struct Files {
     pub(crate) policy: PathBuf,
+    /// The state directory: audit log and active profile.
     pub(crate) dir: PathBuf,
+    /// `mode.json`, next to its lock: in the state directory of the user install, in the root
+    /// directory of the system one.
+    pub(crate) mode: PathBuf,
+    /// The rule `policy` must pass.
+    pub(crate) trust: Trust,
+    pub(crate) dirs: Dirs,
 }
 
 impl Files {
+    /// # Errors
+    ///
+    /// No config directory, a broken install, or a system install whose state directory is
+    /// missing (everything here writes the audit log, and only the installer may create it).
     pub(crate) fn locate(layout: &Layout) -> Result<Self> {
+        let dir = layout.state_dir()?.to_path_buf();
+        layout.dirs().check(&dir)?;
         Ok(Self {
             policy: layout.policy_file()?,
-            dir: layout.state_dir()?.to_path_buf(),
+            dir,
+            mode: layout.mode_file()?,
+            trust: layout.owner_writes().clone(),
+            dirs: layout.dirs(),
         })
     }
 
+    /// The user install's files with everything in `dir`.
+    #[cfg(test)]
+    pub(crate) fn in_dir(policy: PathBuf, dir: PathBuf) -> Self {
+        Self {
+            mode: dir.join(rack::layout::MODE_FILE),
+            policy,
+            dir,
+            trust: Trust::OwnerPrivate,
+            dirs: Dirs::OnDemand,
+        }
+    }
+
     fn load(&self) -> std::result::Result<Policy, Problems> {
-        policy::load(&self.policy, &self.dir)
+        policy::load(&self.policy, &self.dir, &self.trust)
     }
 
     /// The policy when its file exists; since modes, none is needed outside `profile` and `supervised`.
     pub(crate) fn load_optional(&self) -> std::result::Result<Option<Policy>, Problems> {
-        policy::load_optional(&self.policy, &self.dir)
+        policy::load_optional(&self.policy, &self.dir, &self.trust)
     }
 
     pub(crate) fn audit(&self, entry: &Entry) -> std::result::Result<(), String> {
@@ -52,7 +80,7 @@ impl Files {
     }
 
     pub(crate) fn mode(&self) -> Effective {
-        mode::read(&mode::mode_path(&self.dir), journal::now())
+        mode::read(&self.mode, journal::now())
     }
 
     /// The protected set of `auto`, with the owner's `[protected]` additions when the policy has any.
@@ -92,6 +120,7 @@ pub fn init(layout: &Layout, workdir: Option<&str>) -> Result<()> {
     }
     let text = policy::TEMPLATE.replace(policy::TEMPLATE_WORKDIR, &format!("workdir = '{shown}'"));
     if let Some(dir) = files.policy.parent() {
+        files.dirs.check(dir)?;
         fs::create_dir_all(dir).map_err(|e| local(&format!("create {}", dir.display()), e))?;
     }
     let mut opts = OpenOptions::new();

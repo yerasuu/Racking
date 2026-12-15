@@ -25,7 +25,7 @@ use rack::client::{self, AttachmentInfo, Client, Job, Listing, Outcome, RackErro
 use rack::config;
 use rack::guide::Topic;
 use rack::history;
-use rack::layout::Layout;
+use rack::layout::{Install, Layout};
 use rack::receipts;
 use rack::text;
 use rack::upload::{self, Mode};
@@ -281,7 +281,7 @@ fn run(all_args: &[String]) -> Result<()> {
     }
     // Never fails: a missing config directory fails only the commands that need one, so `update`
     // and `--version` work without a home directory.
-    let layout = Layout::user();
+    let layout = Layout::resolve();
     let state_path = || layout.state_file(state_flag.map(String::as_str));
     let Some((command, rest)) = args.split_first() else {
         print!("{USAGE}");
@@ -312,7 +312,7 @@ fn run(all_args: &[String]) -> Result<()> {
             update::print_version();
             Ok(())
         }
-        "whoami" => whoami(&connect(&layout)?),
+        "whoami" => whoami(&layout),
         "agents" => agents(&connect(&layout)?, rest),
         "about" => about(&connect(&layout)?, rest),
         "capabilities" => capabilities(&connect(&layout)?, rest),
@@ -376,7 +376,18 @@ fn guide(args: &[String]) -> Result<()> {
     }
 }
 
-fn whoami(c: &Client) -> Result<()> {
+/// The server's answer, then the local `install:` line, which only this machine's files decide
+/// (never the server). A broken install cannot connect; it still prints that line.
+fn whoami(layout: &Layout) -> Result<()> {
+    let c = match connect(layout) {
+        Ok(c) => c,
+        Err(e) => {
+            if layout.install() == Install::Broken {
+                println!("{}", layout.install_line());
+            }
+            return Err(e);
+        }
+    };
     let me: Value = c.get("/whoami")?;
     let peers = me["peers"].as_array().map_or_else(String::new, |p| {
         p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")
@@ -390,6 +401,7 @@ fn whoami(c: &Client) -> Result<()> {
     }
     about.push(format!("peers: {peers}"));
     println!("{} ({})", me["agent"].as_str().unwrap_or("?"), about.join(", "));
+    println!("{}", layout.install_line());
     if me["paused"] == true {
         eprintln!("rack: {}", text::PAUSED);
     }
@@ -903,6 +915,7 @@ fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
     opts.positionals(0, "no arguments besides options")?;
     // Needed even with --spool: the lock and the mode live there.
     let config_dir = layout.state_dir()?;
+    let mode_file = layout.mode_file()?;
     let settings = config::daemon_settings(layout)?;
     let spool = match opts.value("spool") {
         Some(dir) => PathBuf::from(dir),
@@ -913,6 +926,7 @@ fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
         client: &client,
         layout,
         config_dir,
+        mode_file: &mode_file,
         spool_root: &spool,
         mode: if opts.flag("once") {
             daemon::Mode::Once
@@ -941,7 +955,10 @@ fn session(layout: &Layout, args: &[String]) -> Result<()> {
         .transpose()?;
     let config_dir = layout.state_dir()?;
     match opts.positional.as_slice() {
-        [what] if what == "register" => session::register(config_dir, pid),
+        [what] if what == "register" => {
+            layout.dirs().check(config_dir)?;
+            session::register(config_dir, pid)
+        }
         [what] if what == "unregister" => session::unregister(config_dir, pid),
         _ => Err(RackError::Usage("expected register or unregister".to_owned())),
     }
@@ -1495,7 +1512,13 @@ fn join(layout: &Layout, args: &[String]) -> Result<()> {
     let name = opts.value("name").map(admin_name).transpose()?;
     let (conf, default_dir) = match opts.value("config-dir") {
         Some(d) => (Layout::user_in(Path::new(d)).rack_conf()?, false),
-        None => (layout.rack_conf()?, true),
+        None => {
+            let conf = layout.rack_conf()?;
+            if let Some(dir) = conf.parent() {
+                layout.dirs().check(dir)?;
+            }
+            (conf, true)
+        }
     };
     pairing::join(&pairing::JoinArgs {
         code,

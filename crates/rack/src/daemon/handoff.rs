@@ -168,6 +168,8 @@ impl Attempts {
 pub struct Ctx<'a> {
     pub client: &'a Client,
     pub config_dir: &'a Path,
+    /// `Layout::mode_file`: the worker's mode, which is not in `config_dir` in a system install.
+    pub mode_file: &'a Path,
     pub me: &'a str,
     pub role: Option<&'a str>,
     /// `daemon_inject_main` of rack.conf.
@@ -179,7 +181,7 @@ pub struct Ctx<'a> {
 impl Ctx<'_> {
     /// Why nothing may be written into a session now, if anything.
     fn hold(&self) -> Option<&'static str> {
-        if super::mode_is_off(self.config_dir) {
+        if super::mode_is_off(self.mode_file) {
             Some("mode_off")
         } else if self.role == Some("main") && !self.inject_main {
             Some("main_no_inject")
@@ -202,7 +204,7 @@ impl Ctx<'_> {
     }
 
     fn audit(&self, job: &Job, decision: &str, reason: &str) {
-        let mode = mode::read(&mode::mode_path(self.config_dir), journal::now()).mode;
+        let mode = mode::read(self.mode_file, journal::now()).mode;
         let entry = Entry {
             source: "daemon",
             decision,
@@ -552,9 +554,11 @@ mod tests {
         fs::create_dir_all(&dir).expect("dir");
         // Never called on this path: a port nothing listens on.
         let client = Client::new("http://127.0.0.1:9", "t0k").expect("client");
+        let mode_file = mode::mode_path(&dir);
         let ctx = Ctx {
             client: &client,
             config_dir: &dir,
+            mode_file: &mode_file,
             me: "windows",
             role: None,
             inject_main: false,

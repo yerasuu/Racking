@@ -1,23 +1,26 @@
 # Layout: where rack keeps its files (developer note)
 
-Internal note for people changing `rack` or `racking-mcp`; not a command, so it is not in `rack guide`. Background: decisions #101 and #103 (two install modes). This is phase 1: only the user install exists, and it behaves exactly as before `Layout`.
+Internal note for people changing `rack` or `racking-mcp`; not a command, so it is not in `rack guide`. Background: decisions #101 and #103 (two install modes). Phase 1 introduced `Layout` with the user install only; phase 2 (this state) lets `rack` resolve and check a system install. Nothing installs one yet, the mode of a system install is still the plain `mode.json` (phase 3 adds the root `mode.json` plus the worker's narrowing overlay), and the protected set of `auto` does not know the system paths yet (phase 4).
 
 ## What it is
 
-`rack::layout::Layout` (`crates/rack/src/layout.rs`) answers two questions for the whole process: where each file is, and who must own the files the worker obeys. It is resolved once, by `Layout::user()` at the top of `rack`'s `run` and in `racking-mcp`'s startup, and passed down. No other module finds the config directory or reads a path variable.
+`rack::layout::Layout` (`crates/rack/src/layout.rs`, with `layout/facts.rs` and `layout/system.rs`) answers two questions for the whole process: where each file is, and who must own the files the worker obeys. It is resolved once, by `Layout::resolve()` at the top of `rack`'s `run` and in `racking-mcp`'s startup, and passed down. No other module finds the config directory, reads a path variable or decides the install.
 
-- `install()`: `Install::User`. `sudo()`: `Sudo::Actions` (only the owner's root actions, decision #100). Neither carries logic yet.
-- `policy_dir()`, `state_dir()`: the owner's files and the worker's own files. In the user install both are the config directory.
-- `owner_writes()`: the `Trust` rule for files the owner writes for the worker; `Trust::check(path)` gives the problem `rack policy check` lists. `Trust::OwnerPrivate` refuses any group or other bit on Unix and checks nothing on Windows.
-- `env_overrides()`: whether the path variables below were honoured (true for `Layout::user()`).
-- One accessor per file: `policy_file()`, `mode_file()`, `mode_lock()`, `rack_conf()`, `rack_config()` (`RACK_CONFIG`), `state_file(--state)`, `audit_log()`, `active_file()`, `spool_dir()`, `sessions_dir()`, `daemon_lock()`, `notified_file()`, and `Layout::watch_lock(state_file)`, which follows the state file rather than the directory. The file names are constants in the same module.
-- `Layout::user_in(dir)`: every file in `dir`, no environment override; used by `rack join --config-dir DIR`, and by tests that want an explicit directory.
+- `install()`: `Install::User`, `Install::System` or `Install::Broken` (below). `sudo()`: `Sudo::Actions` (only the owner's root actions, decision #100) or `Sudo::Full`; nothing acts on it yet. `sudo_refused()`: why a system install's `full` was cut to actions. `broken_reason()`.
+- `install_line()`: the `install:` line of `rack mode show` and `rack whoami`, from local files only.
+- `policy_dir()`: the owner's files (policy, `mode.json` and its lock, `rack.conf`). `state_dir()`: the worker's own files (audit log, active profile, spool, sessions, daemon lock and notified jobs, default state file). In the user install both are the config directory.
+- `owner_writes()`: the `Trust` rule for the policy; `Trust::check(path)` gives the problem `rack policy check` lists, and `policy::load(path, state_dir, trust)` applies it. `Trust::OwnerPrivate` (user install) refuses any group or other bit on Unix and checks nothing on Windows. `Trust::Root` (system install) wants a regular file (not a link) owned by root that group and others may not write, in directories up to `/` that are root's and that group and others may not write; group read is allowed, since the worker reads its policy through its group.
+- `env_overrides()`: whether the path and credential variables below are honoured: only by the user install from the environment, never by `Layout::user_in` or a system install.
+- `dirs()`: `Dirs::OnDemand` (user install: callers create missing directories, as always) or `Dirs::Installed` (system and broken: only the installer creates them, as root with their owners). `Dirs::check(dir)` runs before every on-demand creation of a layout directory: the mode lock, the daemon lock, `rack session register`, `rack policy init`, `rack join` writing `rack.conf`, and `Files::locate` (everything it serves writes the audit log). In a system install a missing directory is an error that names the installer, so a `rack` run as root never makes one with root's owner.
+- `mode(now)`: the effective mode: `policy::mode::read` of `mode_file()`, except that a broken install is `off`.
+- One accessor per file: `policy_file()`, `mode_file()`, `mode_lock()`, `rack_conf()`, `rack_config()` (`RACK_CONFIG`), `state_file(--state)`, `audit_log()`, `active_file()`, `spool_dir()`, `sessions_dir()`, `daemon_lock()`, `notified_file()`, `bin_dir()`, and `Layout::watch_lock(state_file)`, which follows the state file rather than the directory. The file names are constants in the same module.
+- `Layout::user()`: the user install whatever `/etc/rack` holds. `Layout::user_in(dir)`: every file in `dir`, no environment override; used by `rack join --config-dir DIR`, and by tests that want an explicit directory.
 
 A missing config directory (no `HOME`, no `APPDATA`) does not fail resolution: each accessor that needs it fails with `cannot find a config directory; pass --state FILE`, so `rack update`, `rack --version` and `rack guide` still work.
 
 ## The user install
 
-The config directory is `$XDG_CONFIG_HOME/rack` (an absolute value only), else `$HOME/.config/rack` on Unix, `%APPDATA%\rack` on Windows. On top of it:
+`/etc/rack/install.toml` does not exist, or names another uid as the worker, or this is Windows. The config directory is `$XDG_CONFIG_HOME/rack` (an absolute value only), else `$HOME/.config/rack` on Unix, `%APPDATA%\rack` on Windows. On top of it:
 
 | Variable | Effect |
 |---|---|
@@ -26,7 +29,58 @@ The config directory is `$XDG_CONFIG_HOME/rack` (an absolute value only), else `
 | `RACK_CONFIG` | a `rack.conf` read before the default one; `rack join --resume` also treats it as set when empty |
 | `RACK_URL`, `RACK_TOKEN` | credentials, read by `rack::config`, above any file |
 
-Some code still builds paths from a directory it is given (`Files` in `policy_cmd.rs`, `session::register`, the daemon's hand-off context, `protected::Sources`): their callers get that directory from the `Layout`, and their unit tests pass a temporary one.
+Some code still builds paths from a directory it is given (`session::register`, the daemon's hand-off context, `protected::Sources`): their callers get that directory from the `Layout`, and their unit tests pass a temporary one. `Files` (`policy_cmd.rs`) carries the policy, the state directory, the mode file, the trust rule and `Dirs`; tests build it with `Files::in_dir`.
+
+## The system install
+
+Resolved only on Unix, from the fixed path `/etc/rack/install.toml` (never from a variable), and only when all of this holds:
+
+1. The file is a regular file (not a link), owned by uid 0, not writable by group or others, and every directory above it up to `/` is root's and not writable by group or others.
+2. It parses strictly (unknown keys refused):
+
+   ```toml
+   version = 1
+   mode = "system"
+   worker_user = "rack-worker"        # a-z, 0-9, _ and -, at most 32
+   worker_uid = 990                   # never 0
+   sudo = "actions"                   # or "full"
+   environment = "rtx"                # required with sudo = "full": an entry of environments.toml
+   installed_at = 2026-12-15T18:00:00Z
+   installer_version = "0.3.0"
+   # Optional, absolute, no `.` or `..`; policy_dir and state_dir must differ:
+   policy_dir = "/etc/rack"
+   state_dir = "/var/lib/rack"
+   bin_dir = "/usr/local/bin"
+   ```
+
+3. The process's effective uid is `worker_uid`, or 0 (the owner's `sudo rack ...`). Any other uid, such as the owner's own main agent on the same machine, gets the user install: the system install is not theirs.
+
+Then `policy_file()`, `mode_file()`, `mode_lock()` and `rack_conf()` are in `policy_dir`; the worker's files in `state_dir`; `owner_writes()` is `Trust::Root`; `env_overrides()` is false, so `RACK_POLICY`, `RACK_STATE`, `RACK_CONFIG`, `RACK_URL`, `RACK_TOKEN`, `XDG_CONFIG_HOME` and `APPDATA` are ignored (by `Layout` and by `config::credentials`); `--state FILE` still works, being an argument and not the environment.
+
+`sudo = "full"` is honoured only if `/etc/rack/environments.toml` (same root-file checks) declares this machine under `environment` at resolution time:
+
+```toml
+[[environment]]
+name = "rtx"
+hostname = "rtx"                                # as the kernel reports it
+machine_id = "0123456789abcdef0123456789abcdef" # /etc/machine-id
+purpose = "disposable test bench"
+expires = 2027-06-30                            # optional, a date: good through that day (UTC)
+```
+
+The hostname and the machine id must both match, and the entry must not have expired. Otherwise the grant degrades to `actions` (never the reverse) and `rack mode show` prints `sudo: full refused (REASON), so actions only`. The file is the owner's seat belt against granting full sudo on the wrong machine, not a barrier: whoever can write `/etc` is root already.
+
+## A broken install
+
+`/etc/rack/install.toml` exists but fails any check above, cannot be read, does not parse, or the process's uid cannot be told. Nothing then says where the files are, so `Layout` knows none: every file accessor fails with `the system install is broken (REASON), so rack finds none of its files and the mode is off`, and `Layout::mode` is `off` with that reason, as a damaged `mode.json` is (`policy::mode::read`). In practice: `rack mode show` prints `mode: off` and `install: BROKEN (REASON): mode off`; the hook denies every call, even the read-only `rack` protocol `off` would allow, since no audit line can be written; `rack policy decide` fails (no task starts); credentials cannot be read, so no command reaches the server and `rack whoami` prints only the install line; `rack daemon` does not start. The fix is the owner's, as root: repair or remove the file, or reinstall. The check is per process, at start: a file damaged later is seen by the next `rack`.
+
+## Tests and `RACK_TEST_ROOT`
+
+The ownership checks cannot be faked without root, so:
+
+- Unit tests drive resolution through the `Facts` trait (`layout/facts.rs`: effective uid, `lstat`/`stat` owner and mode, file text, hostname, machine id, clock) with an in-memory machine (`layout::system::tests::Fake`); no test reads the real `/etc`.
+- A debug build honours `RACK_TEST_ROOT=DIR` (absolute): every fixed system path (`/etc/rack/...`, the `/var/lib/rack` and `/usr/local/bin` defaults, `install.toml`'s own paths, `/etc/machine-id`, `/etc/hostname`, `/proc/sys/kernel/hostname`) is read under `DIR`, and `RACK_TEST_ROOT_UID` replaces 0 as the owner every root file must have, so a test builds a tree owned by itself (`crates/rack/tests/system_layout.rs`). The walk up a root file's directories stops at `DIR`. A release build never reads either variable: `SystemRoot::from_env` passes `cfg!(debug_assertions)` to a const-generic helper, and a unit test checks the `false` branch.
+- `.cargo/config.toml` sets `RACK_TEST_ROOT` to `target/no-system-install`, which does not exist, for every process `cargo test` and `cargo run` start, so the integration tests' binaries (and a debug `cargo run`) resolve the user install whatever this machine's `/etc/rack` holds; `tests/guide.rs`, which clears the environment, passes it on. A debug binary started outside cargo (`scripts/modes/run.sh --bin target/debug`) reads the real path, like a release one.
 
 ## The gate
 

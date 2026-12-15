@@ -6,10 +6,11 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::client::{RackError, Result, local};
-use crate::layout::Layout;
+use crate::layout::{Install, Layout};
 
 /// Server URL and token. Per key, the environment wins over the file in
-/// `RACK_CONFIG`, which wins over the default `rack.conf`.
+/// `RACK_CONFIG`, which wins over the default `rack.conf`; a layout without environment overrides
+/// (a system install) reads the default `rack.conf` only.
 ///
 /// # Errors
 ///
@@ -24,10 +25,17 @@ fn credentials_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<(String, S
 }
 
 fn credentials_in(layout: &Layout, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(String, String)> {
-    let var = |name: &str| env(name).filter(|v| !v.is_empty());
+    // A system install's worker gets its server and token from root's rack.conf only: from its
+    // own environment it could point itself at a server it chose.
+    let var = |name: &str| env(name).filter(|v| !v.is_empty() && layout.env_overrides());
     let mut url = var("RACK_URL").map(|v| v.to_string_lossy().into_owned());
     let mut token = var("RACK_TOKEN").map(|v| v.to_string_lossy().into_owned());
-    let default_file = layout.rack_conf().ok();
+    let default_file = match layout.rack_conf() {
+        Ok(path) => Some(path),
+        // A broken system install says so, rather than asking for variables it would ignore.
+        Err(e) if layout.install() == Install::Broken => return Err(e),
+        Err(_) => None,
+    };
     if let Some(path) = layout.rack_config() {
         let text = std::fs::read_to_string(path).map_err(|e| local(&format!("read {}", path.display()), e))?;
         fill(&text, &mut url, &mut token);
@@ -259,6 +267,41 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), v.into()))
             .collect();
         assert!(daemon_settings_with(&|n| map.get(n).cloned()).expect("read").notify);
+    }
+
+    /// The worker of a system install reads root's `rack.conf` only: `RACK_URL`, `RACK_TOKEN` and
+    /// `RACK_CONFIG` would let it pick its own server.
+    #[cfg(unix)]
+    #[test]
+    fn a_system_install_ignores_the_environment() {
+        use crate::layout::SystemRoot;
+        use crate::layout::system::tests::{Fake, install_toml};
+        let home = Home::new("system");
+        let dir = home.0.join("rack");
+        home.write_default("url = \"http://root\"\ntoken = \"root\"\n");
+        let custom = home.0.join("custom.conf");
+        fs::write(&custom, "url = \"http://custom\"\ntoken = \"custom\"\n").expect("write");
+        let vars: HashMap<&str, OsString> = [
+            ("RACK_URL", OsString::from("http://env")),
+            ("RACK_TOKEN", "env".into()),
+            ("RACK_CONFIG", custom.into()),
+        ]
+        .into_iter()
+        .collect();
+        let env = |n: &str| vars.get(n).cloned();
+        let f = Fake::with_install(&install_toml(
+            "actions",
+            &format!("policy_dir = \"{}\"\n", dir.display()),
+        ));
+        let layout = Layout::resolve_with(&f, &SystemRoot::real(), &env);
+        assert_eq!(layout.install(), Install::System, "{}", layout.install_line());
+        assert_eq!(
+            credentials_in(&layout, &env).expect("root's file"),
+            pair("http://root", "root")
+        );
+        fs::remove_file(dir.join("rack.conf")).expect("remove");
+        let err = credentials_in(&layout, &env).expect_err("no file").to_string();
+        assert!(err.contains(&dir.join("rack.conf").display().to_string()), "{err}");
     }
 
     #[test]

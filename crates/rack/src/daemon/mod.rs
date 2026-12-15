@@ -57,8 +57,10 @@ pub struct Daemon<'a> {
     pub client: &'a Client,
     /// Where the lock, the notified jobs and the policy are.
     pub layout: &'a Layout,
-    /// `layout.state_dir()`, resolved by the caller: the worker's `mode.json` and the sessions.
+    /// `layout.state_dir()`, resolved by the caller: the lock and the sessions.
     pub config_dir: &'a Path,
+    /// `layout.mode_file()`: the worker's mode.
+    pub mode_file: &'a Path,
     /// Each server gets `<spool_root>/<server_id>/`.
     pub spool_root: &'a Path,
     pub mode: Mode,
@@ -121,6 +123,7 @@ fn crash_at(point: Fault, injected: Option<Fault>) {
 impl Daemon<'_> {
     pub fn run(&self) -> Result<()> {
         refuse_root(effective_uid())?;
+        self.layout.dirs().check(self.config_dir)?;
         // Held until the process ends; the OS releases it even on a kill.
         let _lock = lock(self.config_dir, &self.layout.daemon_lock()?)?;
         let mut backoff = Backoff::new();
@@ -208,6 +211,7 @@ impl Daemon<'_> {
         handoff::Ctx {
             client: self.client,
             config_dir: self.config_dir,
+            mode_file: self.mode_file,
             me: &me.agent,
             role: me.role.as_deref(),
             inject_main: self.inject_main,
@@ -268,7 +272,7 @@ impl Daemon<'_> {
         if batch.jobs.is_empty() {
             return Ok(());
         }
-        let held = mode_is_off(self.config_dir);
+        let held = mode_is_off(self.mode_file);
         for job in &batch.jobs {
             let id = job["id"]
                 .as_str()
@@ -346,9 +350,9 @@ impl Daemon<'_> {
     }
 }
 
-/// Whether the worker's mode in `config_dir` is `off`.
-pub(crate) fn mode_is_off(config_dir: &Path) -> bool {
-    mode::read(&mode::mode_path(config_dir), journal::now()).mode == mode::Mode::Off
+/// Whether the worker's mode (`Layout::mode_file`) is `off`.
+pub(crate) fn mode_is_off(mode_file: &Path) -> bool {
+    mode::read(mode_file, journal::now()).mode == mode::Mode::Off
 }
 
 /// The daemon must run as the user whose jobs it keeps, never as root: a root daemon would write

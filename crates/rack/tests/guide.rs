@@ -8,6 +8,8 @@ fn rack(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rack"))
         .args(args)
         .env_clear()
+        // Kept through the clear, so this test never reads the machine's real /etc/rack either.
+        .env("RACK_TEST_ROOT", std::env::var_os("RACK_TEST_ROOT").unwrap_or_default())
         .env("HOME", &home)
         .env("APPDATA", &home)
         .output()

@@ -136,7 +136,7 @@ impl Effective {
         }
     }
 
-    fn fallback(mode: Mode, why: String) -> Self {
+    pub(crate) fn fallback(mode: Mode, why: String) -> Self {
         Self {
             fallback: Some(why),
             ..Self::plain(mode)

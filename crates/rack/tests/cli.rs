@@ -171,8 +171,13 @@ fn path_str(p: &Path) -> String {
 fn roles_show_and_admin_manages_agents() {
     let env = Env::with_roles();
     assert_eq!(
-        env.ok("linux", &["whoami"], None).trim(),
+        env.ok("linux", &["whoami"], None).lines().next().unwrap_or(""),
         "linux (role main, admin, peers: windows)"
+    );
+    assert_eq!(
+        env.ok("linux", &["whoami"], None).lines().nth(1),
+        Some("install: user"),
+        "the local install line"
     );
     env.ok("linux", &["send", "windows", "Build it", "--body", "make"], None);
     let line = env.ok("windows", &["wait", "--timeout", "0"], None);
@@ -186,7 +191,7 @@ fn roles_show_and_admin_manages_agents() {
     let token = token.trim();
     assert_eq!(token.len(), 64, "the token alone on stdout");
     assert_eq!(
-        env.ok(token, &["whoami"], None).trim(),
+        env.ok(token, &["whoami"], None).lines().next().unwrap_or(""),
         "mac (role worker, peers: linux)"
     );
     let agents = env.ok("linux", &["admin", "agents"], None);
@@ -231,7 +236,7 @@ fn send_wait_pull_result_round_trip() {
     fs::write(&bat, "@echo off\r\npsport-probe.exe > probe.log\r\n").expect("bat");
 
     assert_eq!(
-        env.ok("linux", &["whoami"], None).trim(),
+        env.ok("linux", &["whoami"], None).lines().next().unwrap_or(""),
         "linux (role worker, peers: windows)"
     );
     let sent = env.ok(

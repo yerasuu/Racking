@@ -1,12 +1,26 @@
 //! Where this machine's `rack` keeps its files and who may write them, resolved once at start
 //! (`main` in `rack`, startup in `racking-mcp`) and passed down, so no module derives a path or an
-//! ownership rule on its own. Only the user install exists so far: everything lives in one config
-//! directory owned by the user, and the environment may move it (`docs/layout.md`).
+//! ownership rule on its own (`docs/layout.md`).
+//!
+//! Three outcomes. The user install: everything in one config directory owned by the user, which
+//! the environment may move. The system install (decision #101): `/etc/rack/install.toml`, root's,
+//! names a worker user; for that uid (and root) the owner's files (policy, mode, `rack.conf`) live
+//! in a root-owned directory and the worker's own in its state directory, and no environment
+//! variable moves anything. A broken install: `install.toml` exists but fails a check, so nothing
+//! can say where the files are; every file accessor fails and the mode reads as `off`.
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) mod facts;
+#[cfg(unix)]
+pub(crate) mod system;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::client::{RackError, Result, with_suffix};
+use crate::policy::mode::Effective;
+
+pub use facts::SystemRoot;
 
 /// The worker's policy.
 pub const POLICY_FILE: &str = "policy.toml";
@@ -35,6 +49,11 @@ pub const WATCH_LOCK_SUFFIX: &str = ".watch.lock";
 pub enum Install {
     /// Everything in the user's config directory, owned and written by the user.
     User,
+    /// `/etc/rack/install.toml` names this process's uid as the worker (or it runs as root).
+    System,
+    /// `/etc/rack/install.toml` exists but fails a check or does not parse: no file location can
+    /// be trusted, so every accessor fails and the mode is `off`.
+    Broken,
 }
 
 /// What the worker may do as root.
@@ -43,24 +62,42 @@ pub enum Install {
 pub enum Sudo {
     /// Only the owner's root actions (`rack root run NAME`, decision #100).
     Actions,
+    /// Any command through `sudo`: only a system install on a machine `environments.toml`
+    /// declares, and only while that entry matches and has not expired.
+    Full,
+}
+
+impl Sudo {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Actions => "actions",
+            Self::Full => "full",
+        }
+    }
 }
 
 /// Who must own a file the worker obeys, and how private it must be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Trust {
     /// Read and written by its owner only (no group or other bits), since whoever can write it
     /// decides what the worker runs. Windows ACLs are not checked (see SECURITY.md).
     OwnerPrivate,
+    /// The system install's: a regular file (not a link) owned by root, that group and others
+    /// may not write (group read is how the worker reads it), in directories up to `/` that are
+    /// root's and that group and others may not write either. Never built on Windows.
+    Root(SystemRoot),
 }
 
 impl Trust {
-    /// Why `path` cannot be trusted, if it cannot; a file that cannot be read passes here and
+    /// Why `path` cannot be trusted, if it cannot; a file that does not exist passes here and
     /// fails where it is read.
     #[must_use]
-    pub fn check(self, path: &Path) -> Option<String> {
+    pub fn check(&self, path: &Path) -> Option<String> {
         match self {
             Self::OwnerPrivate => owner_private(path),
+            Self::Root(root) => root_owned(root, path),
         }
     }
 }
@@ -84,6 +121,53 @@ fn owner_private(path: &Path) -> Option<String> {
     }
 }
 
+fn root_owned(root: &SystemRoot, path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return None;
+        }
+        system::root_owned(&facts::Machine { root }, root, path).err()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Some(format!(
+            "{}: root ownership cannot be checked on this system",
+            path.display()
+        ))
+    }
+}
+
+/// Whether `rack` may create the directories its layout names when they are missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dirs {
+    /// The user install: callers create them as they always did.
+    OnDemand,
+    /// The system install: only its installer creates them, as root with their owners, so a
+    /// `rack` running as root never makes one with root's by accident.
+    Installed,
+}
+
+impl Dirs {
+    /// Call before creating `dir`, or anything in it, on demand.
+    ///
+    /// # Errors
+    ///
+    /// In a system install, `dir` is not an existing directory: the message names the installer.
+    pub fn check(self, dir: &Path) -> Result<()> {
+        match self {
+            Self::OnDemand => Ok(()),
+            Self::Installed if dir.is_dir() => Ok(()),
+            Self::Installed => Err(RackError::Local(format!(
+                "{} does not exist: in a system install only the installer creates rack's directories, as root \
+                 and with their owners; reinstall (sudo rack install --system) instead of creating it by hand",
+                dir.display()
+            ))),
+        }
+    }
+}
+
 /// The values of the environment variables that move files, read once.
 #[derive(Clone, Debug, Default)]
 struct Overrides {
@@ -95,12 +179,28 @@ struct Overrides {
     rack_config: Option<OsString>,
 }
 
+/// What the `install:` line says beyond the install itself.
+// The system and broken installs are resolved on Unix only; Windows always gets the user install.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Clone, Debug)]
+enum Detail {
+    User,
+    System {
+        worker_user: String,
+        environment: Option<String>,
+        /// Why `install.toml`'s `sudo = "full"` was cut to actions.
+        refused: Option<String>,
+    },
+    Broken(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct Layout {
     install: Install,
     sudo: Sudo,
     /// `None` when no config directory can be found (no `HOME` or `APPDATA`): only the commands
-    /// that need one fail, so `rack update` and `rack --version` work without it.
+    /// that need one fail, so `rack update` and `rack --version` work without it. Always `None`
+    /// in a broken install.
     policy_dir: Option<PathBuf>,
     state_dir: Option<PathBuf>,
     /// `None`: wherever the running `rack` is, which `rack update` replaces.
@@ -108,10 +208,82 @@ pub struct Layout {
     owner_writes: Trust,
     env_overrides: bool,
     overrides: Overrides,
+    detail: Detail,
 }
 
 impl Layout {
-    /// The user install, from this process's environment.
+    /// This machine's install, for this process: the system install when the root-owned
+    /// `/etc/rack/install.toml` names this uid as the worker (or this is root), broken when that
+    /// file exists but fails a check, the user install otherwise (no file, another uid, Windows).
+    /// The path is fixed; only a debug build's `RACK_TEST_ROOT` moves it (`SystemRoot::from_env`).
+    #[must_use]
+    pub fn resolve() -> Self {
+        let env = |name: &str| std::env::var_os(name);
+        #[cfg(unix)]
+        {
+            let root = SystemRoot::from_env(&env);
+            Self::resolve_with(&facts::Machine { root: &root }, &root, &env)
+        }
+        #[cfg(not(unix))]
+        Self::user_with(&env)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn resolve_with(
+        facts: &dyn facts::Facts,
+        root: &SystemRoot,
+        env: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Self {
+        let install = match system::read_install(facts, root) {
+            system::Found::Absent => return Self::user_with(env),
+            system::Found::Broken(why) => return Self::broken(why, root),
+            system::Found::Install(i) => i,
+        };
+        match facts.euid() {
+            None => Self::broken(
+                "cannot tell this process's uid, so not whether it is the worker".to_owned(),
+                root,
+            ),
+            // Any other uid is a person or agent of its own (the owner's main agent on the same
+            // machine): the system install is not theirs.
+            Some(uid) if uid != install.worker_uid && uid != 0 => Self::user_with(env),
+            Some(_) => {
+                let (sudo, refused) = system::grant(facts, root, &install);
+                Self {
+                    install: Install::System,
+                    sudo,
+                    policy_dir: Some(root.path(&install.policy_dir)),
+                    state_dir: Some(root.path(&install.state_dir)),
+                    bin_dir: Some(root.path(&install.bin_dir)),
+                    owner_writes: Trust::Root(root.clone()),
+                    env_overrides: false,
+                    overrides: Overrides::default(),
+                    detail: Detail::System {
+                        worker_user: install.worker_user,
+                        environment: install.environment,
+                        refused,
+                    },
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn broken(why: String, root: &SystemRoot) -> Self {
+        Self {
+            install: Install::Broken,
+            sudo: Sudo::Actions,
+            policy_dir: None,
+            state_dir: None,
+            bin_dir: None,
+            owner_writes: Trust::Root(root.clone()),
+            env_overrides: false,
+            overrides: Overrides::default(),
+            detail: Detail::Broken(why),
+        }
+    }
+
+    /// The user install, from this process's environment, whatever `/etc/rack` holds.
     #[must_use]
     pub fn user() -> Self {
         Self::user_with(&|name| std::env::var_os(name))
@@ -135,6 +307,7 @@ impl Layout {
                 state: env("RACK_STATE").map(PathBuf::from),
                 rack_config: env("RACK_CONFIG"),
             },
+            detail: Detail::User,
         }
     }
 
@@ -151,6 +324,7 @@ impl Layout {
             owner_writes: Trust::OwnerPrivate,
             env_overrides: false,
             overrides: Overrides::default(),
+            detail: Detail::User,
         }
     }
 
@@ -159,21 +333,84 @@ impl Layout {
         self.install
     }
 
+    /// What the worker gets: in a system install `full` only while its machine is declared.
     #[must_use]
     pub fn sudo(&self) -> Sudo {
         self.sudo
     }
 
-    /// The rule the files the owner writes for the worker (the policy) must pass.
+    /// Why `install.toml` asked for `sudo = "full"` and got actions (the machine is not declared,
+    /// its entry expired...).
     #[must_use]
-    pub fn owner_writes(&self) -> Trust {
-        self.owner_writes
+    pub fn sudo_refused(&self) -> Option<&str> {
+        match &self.detail {
+            Detail::System { refused, .. } => refused.as_deref(),
+            Detail::User | Detail::Broken(_) => None,
+        }
     }
 
-    /// Whether `RACK_POLICY`, `RACK_STATE` and `RACK_CONFIG` were honoured.
+    /// Why the install is broken, when it is.
+    #[must_use]
+    pub fn broken_reason(&self) -> Option<&str> {
+        match &self.detail {
+            Detail::Broken(why) => Some(why),
+            Detail::User | Detail::System { .. } => None,
+        }
+    }
+
+    /// The `install:` line of `rack mode show` and `rack whoami`, from local files only, with
+    /// control characters escaped so a reason quoting a file cannot forge a line.
+    #[must_use]
+    pub fn install_line(&self) -> String {
+        let line = match &self.detail {
+            Detail::User => "install: user".to_owned(),
+            Detail::System {
+                worker_user,
+                environment,
+                ..
+            } => {
+                let env = environment
+                    .as_deref()
+                    .map_or_else(String::new, |e| format!(", environment {e}"));
+                format!(
+                    "install: system (worker {worker_user}, sudo {}{env})",
+                    self.sudo.as_str()
+                )
+            }
+            Detail::Broken(why) => format!("install: BROKEN ({why}): mode off"),
+        };
+        line.chars()
+            .map(|c| {
+                if c.is_control() {
+                    c.escape_debug().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    }
+
+    /// The rule the files the owner writes for the worker (the policy) must pass.
+    #[must_use]
+    pub fn owner_writes(&self) -> &Trust {
+        &self.owner_writes
+    }
+
+    /// Whether `RACK_POLICY`, `RACK_STATE`, `RACK_CONFIG`, `RACK_URL` and `RACK_TOKEN` are
+    /// honoured: only by `Layout::user()`, never in a system install, where the worker could
+    /// otherwise point itself at files it wrote.
     #[must_use]
     pub fn env_overrides(&self) -> bool {
         self.env_overrides
+    }
+
+    /// Whether missing directories may be created on demand.
+    #[must_use]
+    pub fn dirs(&self) -> Dirs {
+        match self.install {
+            Install::User => Dirs::OnDemand,
+            Install::System | Install::Broken => Dirs::Installed,
+        }
     }
 
     #[must_use]
@@ -181,23 +418,25 @@ impl Layout {
         self.bin_dir.as_deref()
     }
 
-    /// Where the owner's files are: the policy, unless `RACK_POLICY` moves it.
+    /// Where the owner's files are: the policy (unless `RACK_POLICY` moves it), the mode and
+    /// `rack.conf`. Root's in a system install; the config directory in the user install.
     ///
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn policy_dir(&self) -> Result<&Path> {
-        self.policy_dir.as_deref().ok_or_else(no_dir)
+        self.policy_dir.as_deref().ok_or_else(|| self.no_dir())
     }
 
-    /// Where the worker's own files are: mode, audit log, active profile, spool, sessions, locks,
-    /// `rack.conf` and the default state file.
+    /// Where the worker's own files are: audit log, active profile, spool, sessions, locks and
+    /// the default state file. The worker's in a system install; the config directory in the
+    /// user install.
     ///
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn state_dir(&self) -> Result<&Path> {
-        self.state_dir.as_deref().ok_or_else(no_dir)
+        self.state_dir.as_deref().ok_or_else(|| self.no_dir())
     }
 
     /// `RACK_POLICY` when the owner set it to an absolute path, else `policy.toml` in the policy
@@ -205,7 +444,7 @@ impl Layout {
     ///
     /// # Errors
     ///
-    /// No `RACK_POLICY` and no config directory.
+    /// No `RACK_POLICY` and no config directory, or the install is broken.
     pub fn policy_file(&self) -> Result<PathBuf> {
         match &self.overrides.policy {
             Some(p) => Ok(p.clone()),
@@ -215,25 +454,41 @@ impl Layout {
 
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn mode_file(&self) -> Result<PathBuf> {
-        Ok(self.state_dir()?.join(MODE_FILE))
+        Ok(self.policy_dir()?.join(MODE_FILE))
     }
 
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn mode_lock(&self) -> Result<PathBuf> {
-        Ok(self.state_dir()?.join(MODE_LOCK))
+        Ok(self.policy_dir()?.join(MODE_LOCK))
+    }
+
+    /// The worker's mode now. A broken install is `off`, its reason the install's, as a damaged
+    /// `mode.json` is (`policy::mode::read`): nobody can tell what the owner chose.
+    ///
+    /// # Errors
+    ///
+    /// The user install has no config directory (no mode was ever set there).
+    pub fn mode(&self, now: u64) -> Result<Effective> {
+        if let Detail::Broken(why) = &self.detail {
+            return Ok(Effective::fallback(
+                crate::policy::mode::Mode::Off,
+                format!("the system install is broken ({why})"),
+            ));
+        }
+        Ok(crate::policy::mode::read(&self.mode_file()?, now))
     }
 
     /// The default `rack.conf`; `RACK_CONFIG` (see `rack_config`) is read before it.
     ///
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn rack_conf(&self) -> Result<PathBuf> {
-        Ok(self.state_dir()?.join(RACK_CONF))
+        Ok(self.policy_dir()?.join(RACK_CONF))
     }
 
     /// `RACK_CONFIG` when set and non-empty: the file read before the default `rack.conf`.
@@ -258,7 +513,7 @@ impl Layout {
     ///
     /// # Errors
     ///
-    /// Neither is set and no config directory could be found.
+    /// Neither is set and no config directory could be found, or the install is broken.
     pub fn state_file(&self, flag: Option<&str>) -> Result<PathBuf> {
         match flag.map(PathBuf::from).or_else(|| self.overrides.state.clone()) {
             Some(p) => Ok(p),
@@ -268,14 +523,14 @@ impl Layout {
 
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn audit_log(&self) -> Result<PathBuf> {
         Ok(self.state_dir()?.join(AUDIT_LOG))
     }
 
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn active_file(&self) -> Result<PathBuf> {
         Ok(self.state_dir()?.join(ACTIVE_FILE))
     }
@@ -284,28 +539,28 @@ impl Layout {
     ///
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn spool_dir(&self) -> Result<PathBuf> {
         Ok(self.state_dir()?.join(SPOOL_DIR))
     }
 
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn sessions_dir(&self) -> Result<PathBuf> {
         Ok(self.state_dir()?.join(SESSIONS_DIR))
     }
 
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn daemon_lock(&self) -> Result<PathBuf> {
         Ok(self.state_dir()?.join(DAEMON_LOCK))
     }
 
     /// # Errors
     ///
-    /// No config directory could be found.
+    /// No config directory could be found, or the install is broken.
     pub fn notified_file(&self) -> Result<PathBuf> {
         Ok(self.state_dir()?.join(NOTIFIED_FILE))
     }
@@ -316,10 +571,18 @@ impl Layout {
     pub fn watch_lock(state_file: &Path) -> PathBuf {
         with_suffix(state_file, WATCH_LOCK_SUFFIX)
     }
-}
 
-fn no_dir() -> RackError {
-    RackError::Usage("cannot find a config directory; pass --state FILE".to_owned())
+    fn no_dir(&self) -> RackError {
+        match &self.detail {
+            Detail::Broken(why) => RackError::Local(format!(
+                "the system install is broken ({why}), so rack finds none of its files and the mode is off; \
+                 fix it as root or reinstall"
+            )),
+            Detail::User | Detail::System { .. } => {
+                RackError::Usage("cannot find a config directory; pass --state FILE".to_owned())
+            }
+        }
+    }
 }
 
 /// `~/.config/rack` on Unix (or `$XDG_CONFIG_HOME/rack`), `%APPDATA%\rack` on Windows.
@@ -436,5 +699,358 @@ mod tests {
             None,
             "a missing file fails where it is read"
         );
+    }
+
+    #[cfg(unix)]
+    mod system {
+        use super::super::facts::Facts;
+        use super::super::system::tests::{Fake, MACHINE_ID, WORKER, environments, install_toml};
+        use super::super::system::{ENVIRONMENTS_FILE, INSTALL_FILE};
+        use super::*;
+
+        /// Every variable `Layout::user()` honours, set, so a system layout is seen to ignore them.
+        fn resolve(f: &Fake) -> Layout {
+            let vars: HashMap<&str, &str> = [
+                ("HOME", "/home/owner"),
+                ("RACK_POLICY", "/tmp/p.toml"),
+                ("RACK_STATE", "/tmp/s.json"),
+                ("RACK_CONFIG", "/tmp/r.conf"),
+                ("XDG_CONFIG_HOME", "/tmp/x"),
+            ]
+            .into_iter()
+            .collect();
+            Layout::resolve_with(f, &SystemRoot::real(), &|n| vars.get(n).map(OsString::from))
+        }
+
+        fn full(f: &mut Fake, envs: &str) {
+            f.file(INSTALL_FILE, 0, 0o644, &install_toml("full", "environment = \"rtx\"\n"));
+            f.file(ENVIRONMENTS_FILE, 0, 0o644, envs);
+        }
+
+        #[test]
+        fn resolutions() {
+            let actions = install_toml("actions", "");
+            type Setup = fn(&mut Fake);
+            // (case, setup of a machine with a valid actions install run by the worker, expected
+            // install, expected sudo, a piece of `install_line()`).
+            let table: [(&str, Setup, Install, Sudo, &str); 17] = [
+                (
+                    "no file",
+                    |f| {
+                        f.files.remove(Path::new(INSTALL_FILE));
+                    },
+                    Install::User,
+                    Sudo::Actions,
+                    "install: user",
+                ),
+                (
+                    "worker",
+                    |_| {},
+                    Install::System,
+                    Sudo::Actions,
+                    "install: system (worker rack-worker, sudo actions)",
+                ),
+                (
+                    "root",
+                    |f| f.euid = Some(0),
+                    Install::System,
+                    Sudo::Actions,
+                    "install: system",
+                ),
+                (
+                    "another uid",
+                    |f| f.euid = Some(1000),
+                    Install::User,
+                    Sudo::Actions,
+                    "install: user",
+                ),
+                (
+                    "uid unknown",
+                    |f| f.euid = None,
+                    Install::Broken,
+                    Sudo::Actions,
+                    "cannot tell this process's uid",
+                ),
+                (
+                    "symlink",
+                    |f| f.link(INSTALL_FILE),
+                    Install::Broken,
+                    Sudo::Actions,
+                    "is a link",
+                ),
+                (
+                    "wrong owner",
+                    |f| {
+                        f.file(INSTALL_FILE, WORKER, 0o644, &install_toml("actions", ""));
+                    },
+                    Install::Broken,
+                    Sudo::Actions,
+                    "owned by uid 990",
+                ),
+                (
+                    "group-writable",
+                    |f| {
+                        f.file(INSTALL_FILE, 0, 0o664, &install_toml("actions", ""));
+                    },
+                    Install::Broken,
+                    Sudo::Actions,
+                    "has mode 664",
+                ),
+                (
+                    "parent writable",
+                    |f| f.dir("/etc/rack", 0, 0o777),
+                    Install::Broken,
+                    Sudo::Actions,
+                    "/etc/rack, above",
+                ),
+                (
+                    "bad parse",
+                    |f| f.file(INSTALL_FILE, 0, 0o644, "version = "),
+                    Install::Broken,
+                    Sudo::Actions,
+                    "BROKEN",
+                ),
+                (
+                    "unknown key",
+                    |f| {
+                        f.file(INSTALL_FILE, 0, 0o644, &install_toml("actions", "sudoers = \"ALL\"\n"));
+                    },
+                    Install::Broken,
+                    Sudo::Actions,
+                    "unknown field",
+                ),
+                (
+                    "full on a declared machine",
+                    |f| full(f, &environments("")),
+                    Install::System,
+                    Sudo::Full,
+                    "install: system (worker rack-worker, sudo full, environment rtx)",
+                ),
+                (
+                    "full on an undeclared machine",
+                    |f| {
+                        full(f, &environments(""));
+                        f.hostname = Some("laptop".to_owned());
+                    },
+                    Install::System,
+                    Sudo::Actions,
+                    "sudo actions, environment rtx",
+                ),
+                (
+                    "full, declared but expired",
+                    |f| full(f, &environments("expires = 2026-12-14\n")),
+                    Install::System,
+                    Sudo::Actions,
+                    "sudo actions",
+                ),
+                (
+                    "full, expiring today still counts",
+                    |f| full(f, &environments("expires = 2026-12-15\n")),
+                    Install::System,
+                    Sudo::Full,
+                    "sudo full",
+                ),
+                (
+                    "full, hostname matches, machine id does not",
+                    |f| {
+                        full(f, &environments(""));
+                        f.machine_id = Some("f".repeat(32));
+                    },
+                    Install::System,
+                    Sudo::Actions,
+                    "sudo actions",
+                ),
+                (
+                    "full with a loose environments.toml",
+                    |f| {
+                        full(f, &environments(""));
+                        f.file(ENVIRONMENTS_FILE, 0, 0o666, &environments(""));
+                    },
+                    Install::System,
+                    Sudo::Actions,
+                    "sudo actions",
+                ),
+            ];
+            for (case, setup, install, sudo, line) in table {
+                let mut f = Fake::with_install(&actions);
+                setup(&mut f);
+                let l = resolve(&f);
+                assert_eq!((l.install(), l.sudo()), (install, sudo), "{case}: {}", l.install_line());
+                assert!(l.install_line().contains(line), "{case}: {}", l.install_line());
+                if install == Install::Broken {
+                    assert!(
+                        l.install_line().ends_with("): mode off"),
+                        "{case}: {}",
+                        l.install_line()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_refused_full_grant_says_why() {
+            let mut f = Fake::with_install("");
+            full(&mut f, &environments("expires = 2026-12-14\n"));
+            let why = resolve(&f).sudo_refused().expect("refused").to_owned();
+            assert_eq!(why, "environment `rtx` expired after 2026-12-14");
+            f.machine_id = Some("f".repeat(32));
+            assert!(
+                resolve(&f)
+                    .sudo_refused()
+                    .expect("refused")
+                    .contains("machine-id does not")
+            );
+            f.files.remove(Path::new(ENVIRONMENTS_FILE));
+            assert!(resolve(&f).sudo_refused().expect("refused").contains("cannot inspect"));
+            let mut f = Fake::with_install("");
+            full(&mut f, &environments(""));
+            assert_eq!(resolve(&f).sudo_refused(), None);
+            assert_eq!(f.machine_id().as_deref(), Some(MACHINE_ID));
+        }
+
+        #[test]
+        fn the_system_layout_ignores_the_environment_and_splits_owner_from_worker() {
+            let l = resolve(&Fake::with_install(&install_toml("actions", "")));
+            assert!(!l.env_overrides());
+            assert_eq!(l.dirs(), Dirs::Installed);
+            assert_eq!(l.owner_writes(), &Trust::Root(SystemRoot::real()));
+            assert_eq!(l.policy_file().expect("policy"), Path::new("/etc/rack/policy.toml"));
+            assert_eq!(l.mode_file().expect("mode"), Path::new("/etc/rack/mode.json"));
+            assert_eq!(l.mode_lock().expect("lock"), Path::new("/etc/rack/mode.json.lock"));
+            assert_eq!(l.rack_conf().expect("conf"), Path::new("/etc/rack/rack.conf"));
+            assert_eq!(l.rack_config(), None);
+            assert_eq!(l.rack_config_as_set(), None);
+            assert_eq!(
+                l.state_file(None).expect("state"),
+                Path::new("/var/lib/rack/state.json")
+            );
+            assert_eq!(l.state_file(Some("/f.json")).expect("flag"), Path::new("/f.json"));
+            assert_eq!(
+                l.audit_log().expect("audit"),
+                Path::new("/var/lib/rack/policy-audit.log")
+            );
+            assert_eq!(
+                l.active_file().expect("active"),
+                Path::new("/var/lib/rack/policy-active.json")
+            );
+            assert_eq!(l.spool_dir().expect("spool"), Path::new("/var/lib/rack/spool"));
+            assert_eq!(l.sessions_dir().expect("sessions"), Path::new("/var/lib/rack/sessions"));
+            assert_eq!(l.daemon_lock().expect("lock"), Path::new("/var/lib/rack/daemon.lock"));
+            assert_eq!(
+                l.notified_file().expect("notified"),
+                Path::new("/var/lib/rack/daemon-notified.json")
+            );
+            assert_eq!(l.bin_dir(), Some(Path::new("/usr/local/bin")));
+            // The same variables move the user install, so the table above is not vacuous.
+            let mut f = Fake::with_install("");
+            f.files.remove(Path::new(INSTALL_FILE));
+            let u = resolve(&f);
+            assert_eq!(u.policy_file().expect("policy"), Path::new("/tmp/p.toml"));
+            assert_eq!(u.rack_config(), Some(Path::new("/tmp/r.conf")));
+            assert_eq!(u.state_dir().expect("dir"), Path::new("/tmp/x/rack"));
+        }
+
+        #[test]
+        fn a_test_root_prefixes_every_system_path() {
+            let root = SystemRoot::for_test(Path::new("/t"), 1000);
+            let mut f = Fake::with_install("");
+            f.files.clear();
+            for d in ["/t", "/t/etc", "/t/etc/rack"] {
+                f.dir(d, 1000, 0o755);
+            }
+            f.file("/t/etc/rack/install.toml", 1000, 0o644, &install_toml("actions", ""));
+            let l = Layout::resolve_with(&f, &root, &|_| None);
+            assert_eq!(l.install(), Install::System, "{}", l.install_line());
+            assert_eq!(l.mode_file().expect("mode"), Path::new("/t/etc/rack/mode.json"));
+            assert_eq!(l.state_dir().expect("state"), Path::new("/t/var/lib/rack"));
+            assert_eq!(l.bin_dir(), Some(Path::new("/t/usr/local/bin")));
+            f.file("/t/etc/rack/install.toml", 0, 0o644, &install_toml("actions", ""));
+            assert_eq!(
+                Layout::resolve_with(&f, &root, &|_| None).install(),
+                Install::Broken,
+                "not the test root's owner"
+            );
+        }
+
+        #[test]
+        fn a_broken_install_fails_closed_to_off() {
+            let mut f = Fake::with_install(&install_toml("actions", ""));
+            f.file(INSTALL_FILE, 0, 0o666, &install_toml("actions", ""));
+            let l = resolve(&f);
+            assert_eq!(l.install(), Install::Broken);
+            let m = l.mode(0).expect("a broken install still has a mode");
+            assert_eq!(m.mode, crate::policy::mode::Mode::Off);
+            let why = m.fallback.expect("why");
+            assert!(
+                why.starts_with("the system install is broken (") && why.contains("has mode 666"),
+                "{why}"
+            );
+            for err in [
+                l.mode_file().expect_err("mode"),
+                l.policy_file().expect_err("policy"),
+                l.rack_conf().expect_err("conf"),
+                l.state_file(None).expect_err("state"),
+                l.spool_dir().expect_err("spool"),
+            ] {
+                let text = err.to_string();
+                assert!(
+                    text.contains("the system install is broken") && text.contains("mode is off"),
+                    "{text}"
+                );
+            }
+            assert!(!l.env_overrides());
+            assert_eq!(l.rack_config(), None);
+        }
+
+        #[test]
+        fn installed_dirs_are_never_created_on_demand() {
+            let dir = std::env::temp_dir().join(format!("rack-layout-dirs-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let err = Dirs::Installed.check(&dir).expect_err("missing").to_string();
+            assert!(err.contains("only the installer creates"), "{err}");
+            assert!(!dir.exists());
+            assert!(Dirs::OnDemand.check(&dir).is_ok());
+            std::fs::create_dir_all(&dir).expect("dir");
+            assert!(Dirs::Installed.check(&dir).is_ok());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// `Trust::Root` on the real file system, under a test root owned by this test's uid.
+        #[test]
+        fn root_trust_on_real_files() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let top = std::env::temp_dir().join(format!("rack-layout-root-trust-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            std::fs::create_dir_all(top.join("etc/rack")).expect("dirs");
+            let top = std::fs::canonicalize(&top).expect("canonical");
+            let chmod =
+                |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+            for d in [&top, &top.join("etc"), &top.join("etc/rack")] {
+                chmod(d, 0o755);
+            }
+            let me = std::fs::metadata(&top).expect("top").uid();
+            let trust = Trust::Root(SystemRoot::for_test(&top, me));
+            let file = top.join("etc/rack/policy.toml");
+            assert_eq!(trust.check(&file), None, "absent: fails where it is read");
+            std::fs::write(&file, "x").expect("write");
+            chmod(&file, 0o640);
+            assert_eq!(trust.check(&file), None);
+            chmod(&file, 0o646);
+            assert!(trust.check(&file).expect("other write").contains("chmod go-w"));
+            chmod(&file, 0o644);
+            chmod(&top.join("etc"), 0o775);
+            assert!(trust.check(&file).expect("parent").contains("above"));
+            chmod(&top.join("etc"), 0o755);
+            std::os::unix::fs::symlink(&file, top.join("etc/rack/link.toml")).expect("link");
+            assert!(
+                trust
+                    .check(&top.join("etc/rack/link.toml"))
+                    .expect("link")
+                    .contains("is a link")
+            );
+            let other = Trust::Root(SystemRoot::for_test(&top, me + 1));
+            assert!(other.check(&file).expect("owner").contains("is owned by uid"));
+            let _ = std::fs::remove_dir_all(&top);
+        }
     }
 }

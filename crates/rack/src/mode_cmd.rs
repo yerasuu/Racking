@@ -36,9 +36,9 @@ fn printable(text: &str) -> String {
 const CONFIRM_WAIT: Duration = Duration::from_secs(120);
 
 pub fn show(layout: &Layout) -> Result<()> {
-    let files = Files::locate(layout)?;
-    let m = files.mode();
     let now = journal::now();
+    // Not through `Files`: a broken install has no files, and still shows its mode (off) and why.
+    let m = layout.mode(now)?;
     println!("mode: {}", m.mode);
     if let Some(r) = &m.recipe {
         out(&format!("recipe: {r}"));
@@ -69,6 +69,10 @@ pub fn show(layout: &Layout) -> Result<()> {
             ""
         };
         out(&format!("  limit {l}: {}{note}", l.describe()));
+    }
+    out(&layout.install_line());
+    if let Some(why) = layout.sudo_refused() {
+        out(&format!("sudo: full refused ({why}), so actions only"));
     }
     Ok(())
 }
@@ -204,9 +208,9 @@ pub(crate) fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Re
             Err(e) => return refuse(format!("`{item}`: {e}")),
         }
     }
-    let path = mode::mode_path(&files.dir);
+    let path = &files.mode;
     let _lock = lock(files)?;
-    let stored = mode::load(&path, now)
+    let stored = mode::load(path, now)
         .map_err(|why| RackError::Local(format!("limit apply {}: refused, {why}; nothing changed", job.id)))?;
     let mut stored = stored.unwrap_or(Stored {
         mode: Mode::Auto,
@@ -217,7 +221,7 @@ pub(crate) fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Re
         recipe: None,
     });
     let before: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
-    let was_off = mode::read(&path, now).mode == Mode::Off;
+    let was_off = mode::read(path, now).mode == Mode::Off;
     stored.limits = merged(std::mem::take(&mut stored.limits), added);
     let after: Vec<String> = stored.limits.iter().map(ToString::to_string).collect();
     let to_off = off && !was_off;
@@ -393,7 +397,7 @@ fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str
     }
     #[cfg(test)]
     tests::widen_race();
-    mode::write(&mode::mode_path(&files.dir), &change.stored).map_err(RackError::Local)?;
+    mode::write(&files.mode, &change.stored).map_err(RackError::Local)?;
     Ok(change.done)
 }
 
@@ -508,18 +512,23 @@ fn plan_set(files: &Files, name: &str, secs: Option<u64>, extra: &[Limit], now: 
 
 /// The `mode.json` lock, held by every writer from its read to its write.
 fn lock(files: &Files) -> Result<std::fs::File> {
-    mode::lock(&files.dir).map_err(RackError::Local)
+    let dir = files
+        .mode
+        .parent()
+        .ok_or_else(|| RackError::Local(format!("{} has no directory", files.mode.display())))?;
+    files.dirs.check(dir)?;
+    mode::lock(dir).map_err(RackError::Local)
 }
 
 /// `limit add|remove|list|clear` on the stored mode: adding only tightens, so the agent may do it;
 /// removing loosens, so only the owner does, outside Claude Code.
 fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Option<String>) -> Result<()> {
-    let path = mode::mode_path(&files.dir);
+    let path = &files.mode;
     let _lock = match action {
         LimitAction::List => None,
         _ => Some(lock(files)?),
     };
-    let stored = mode::load(&path, now).map_err(|why| {
+    let stored = mode::load(path, now).map_err(|why| {
         RackError::Local(format!(
             "{why}; the mode is off until the owner sets it (rack mode set NAME)"
         ))
@@ -710,10 +719,7 @@ mod tests {
         }
 
         fn files(&self) -> Files {
-            Files {
-                policy: self.0.join("policy.toml"),
-                dir: self.0.clone(),
-            }
+            Files::in_dir(self.0.join("policy.toml"), self.0.clone())
         }
     }
 

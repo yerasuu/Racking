@@ -24,6 +24,8 @@ use serde::Deserialize;
 
 use paths::Resolved;
 
+use crate::layout::Trust;
+
 /// `docs/policy-example.toml`: the file `rack policy init` writes, with its comments.
 pub const TEMPLATE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/policy-example.toml"));
 
@@ -214,18 +216,18 @@ impl fmt::Display for Problems {
 }
 
 /// Reads and validates the policy at `path`; `state_dir` is where the active profile and audit
-/// log live, which no profile may reach.
+/// log live, which no profile may reach; `trust` is the owner rule of the install
+/// (`Layout::owner_writes`).
 ///
 /// # Errors
 ///
-/// Every problem found: unreadable file, loose permissions, bad TOML, unknown keys, bad values.
-pub fn load(path: &Path, state_dir: &Path) -> std::result::Result<Policy, Problems> {
+/// Every problem found: unreadable file, loose permissions or owner, bad TOML, unknown keys, bad
+/// values.
+pub fn load(path: &Path, state_dir: &Path, trust: &Trust) -> std::result::Result<Policy, Problems> {
     let text =
         std::fs::read_to_string(path).map_err(|e| Problems(vec![format!("cannot read {}: {e}", path.display())]))?;
     let mut problems = Vec::new();
-    // NOTE(layout): the user install's rule; once another install exists, its `Layout::owner_writes`
-    // must reach here instead (phase 2).
-    if let Some(p) = crate::layout::Trust::OwnerPrivate.check(path) {
+    if let Some(p) = trust.check(path) {
         problems.push(p);
     }
     let raw: RawPolicy = match toml::from_str(&text) {
@@ -249,10 +251,10 @@ pub fn load(path: &Path, state_dir: &Path) -> std::result::Result<Policy, Proble
 /// # Errors
 ///
 /// As `load`, for a file that exists.
-pub fn load_optional(path: &Path, state_dir: &Path) -> std::result::Result<Option<Policy>, Problems> {
+pub fn load_optional(path: &Path, state_dir: &Path, trust: &Trust) -> std::result::Result<Option<Policy>, Problems> {
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => load(path, state_dir).map(Some),
+        _ => load(path, state_dir, trust).map(Some),
     }
 }
 
@@ -759,7 +761,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn load(&self, text: &str) -> std::result::Result<Policy, Problems> {
-            load(&self.write(text), &self.conf)
+            load(&self.write(text), &self.conf, &Trust::OwnerPrivate)
         }
     }
 
@@ -802,7 +804,7 @@ description = "disabled"
         let f = Fixture::new("template");
         let text = TEMPLATE.replace(TEMPLATE_WORKDIR, &format!("workdir = '{}'", f.work.display()));
         assert_ne!(text, TEMPLATE, "the template must hold the workdir line init replaces");
-        let p = load(&f.write(&text), &f.conf).expect("template validates");
+        let p = load(&f.write(&text), &f.conf, &Trust::OwnerPrivate).expect("template validates");
         let enabled: Vec<&str> = p
             .profiles
             .iter()
@@ -830,7 +832,7 @@ description = "disabled"
             .filter(|l| l.starts_with('[') || l.starts_with("base") || l.starts_with("limits"))
             .collect::<Vec<_>>()
             .join("\n");
-        let p = load(&f.write(&format!("{head}\n{tail}\n")), &f.conf).expect("recipes validate");
+        let p = load(&f.write(&format!("{head}\n{tail}\n")), &f.conf, &Trust::OwnerPrivate).expect("recipes validate");
         let names: Vec<&str> = p.recipes.keys().map(String::as_str).collect();
         assert_eq!(names, ["dev", "quarantine", "review", "test-unit"]);
         assert_eq!(p.recipes["quarantine"].base, mode::Mode::Off);
@@ -953,7 +955,7 @@ returns = ["files:../x", "stdout"]
             "only additions"
         );
         assert!(
-            load_optional(&f.conf.join("absent.toml"), &f.conf)
+            load_optional(&f.conf.join("absent.toml"), &f.conf, &Trust::OwnerPrivate)
                 .expect("absent")
                 .is_none()
         );
@@ -967,7 +969,7 @@ returns = ["files:../x", "stdout"]
             .expect_err("unknown key");
         assert!(err.to_string().contains("shell"), "{err}");
         assert!(f.load("version = ").is_err());
-        assert!(load(&f.conf.join("missing.toml"), &f.conf).is_err());
+        assert!(load(&f.conf.join("missing.toml"), &f.conf, &Trust::OwnerPrivate).is_err());
     }
 
     #[test]
@@ -992,7 +994,7 @@ returns = ["files:../x", "stdout"]
         let err = f.load(&text).expect_err("reaches config");
         assert!(err.to_string().contains("could change its own policy"), "{err}");
         let inside = Fixture::new("policy-in-work");
-        let err = load(&inside.write(BASIC), &inside.work).expect_err("config dir in workdir");
+        let err = load(&inside.write(BASIC), &inside.work, &Trust::OwnerPrivate).expect_err("config dir in workdir");
         assert!(err.to_string().contains("inside the workdir"), "{err}");
     }
 
@@ -1003,8 +1005,44 @@ returns = ["files:../x", "stdout"]
         let f = Fixture::new("mode");
         let path = f.write(BASIC);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
-        let err = load(&path, &f.conf).expect_err("mode 644");
+        let err = load(&path, &f.conf, &Trust::OwnerPrivate).expect_err("mode 644");
         assert!(err.to_string().contains("chmod 600"), "{err}");
+    }
+
+    /// The system install's rule: group read is how the worker reads a root policy, so 640
+    /// passes there and fails the user's rule; any write bit for group or others fails both.
+    /// Root is this test's uid under a test root at the fixture, since a test cannot chown.
+    #[cfg(unix)]
+    #[test]
+    fn each_trust_judges_the_policy_by_its_own_rule() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let f = Fixture::new("trust");
+        let me = fs::metadata(&f.root).expect("root").uid();
+        let root = Trust::Root(crate::layout::SystemRoot::for_test(&f.root, me));
+        let path = f.write(BASIC);
+        fs::set_permissions(&f.root, fs::Permissions::from_mode(0o755)).expect("chmod root");
+        fs::set_permissions(&f.conf, fs::Permissions::from_mode(0o755)).expect("chmod conf");
+        assert!(load(&path, &f.conf, &root).is_ok(), "600 passes both");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod");
+        assert!(load(&path, &f.conf, &root).is_ok(), "group read passes Root");
+        let err = load(&path, &f.conf, &Trust::OwnerPrivate).expect_err("640 is not owner-private");
+        assert!(err.to_string().contains("chmod 600"), "{err}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).expect("chmod");
+        let err = load(&path, &f.conf, &root).expect_err("group write");
+        assert!(err.to_string().contains("chmod go-w"), "{err}");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        fs::set_permissions(&f.conf, fs::Permissions::from_mode(0o775)).expect("chmod conf");
+        let err = load(&path, &f.conf, &root).expect_err("writable parent");
+        assert!(err.to_string().contains("above"), "{err}");
+        let other = Trust::Root(crate::layout::SystemRoot::for_test(&f.root, me + 1));
+        fs::set_permissions(&f.conf, fs::Permissions::from_mode(0o755)).expect("chmod conf");
+        let err = load(&path, &f.conf, &other).expect_err("not root's");
+        assert!(err.to_string().contains("is owned by uid"), "{err}");
+        assert!(
+            load_optional(&f.conf.join("absent.toml"), &f.conf, &root)
+                .expect("absent")
+                .is_none()
+        );
     }
 
     #[test]

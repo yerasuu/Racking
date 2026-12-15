@@ -289,12 +289,10 @@ impl Watch<'_> {
 }
 
 /// Whether this machine's worker is in mode `off` (`rack mode`); a config directory that cannot be
-/// found counts as not off, since then no mode was ever set.
+/// found counts as not off, since then no mode was ever set, and a broken system install is off.
 pub fn mode_is_off(layout: &Layout) -> bool {
     use rack::policy::{journal, mode};
-    layout
-        .mode_file()
-        .is_ok_and(|path| mode::read(&path, journal::now()).mode == mode::Mode::Off)
+    layout.mode(journal::now()).is_ok_and(|m| m.mode == mode::Mode::Off)
 }
 
 /// Reloads the state before writing so links that `rack pull` saved meanwhile survive.

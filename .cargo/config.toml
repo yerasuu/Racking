@@ -1,0 +1,6 @@
+# Tests (and `cargo run`) of a debug build never see this machine's real system install: the
+# binaries they spawn resolve `/etc/rack/install.toml`, `/etc/machine-id`... under this directory,
+# which does not exist, so they are the user install unless a test sets its own `RACK_TEST_ROOT`.
+# A release build ignores the variable (`rack::layout::SystemRoot::from_env`, docs/layout.md).
+[env]
+RACK_TEST_ROOT = { value = "target/no-system-install", relative = true }

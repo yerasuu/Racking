@@ -63,7 +63,7 @@ All of this is best effort against the same user. The agent runs as the owner's 
 
 Subcommands:
 
-- `show` (also plain `rack mode`) prints `mode:`, `recipe:` when one was set, `since:`, `expires:`, `reason:` when the mode fell back, and the layers in force: the mode's, then each limit and what it denies.
+- `show` (also plain `rack mode`) prints `mode:`, `recipe:` when one was set, `since:`, `expires:`, `reason:` when the mode fell back, and the layers in force: the mode's, then each limit and what it denies. Last comes the install, read from this machine's files only (never from the server): `install: user`; `install: system (worker USER, sudo actions|full, environment NAME)` for the worker of a system install (decision #101); or `install: BROKEN (REASON): mode off` when `/etc/rack/install.toml` exists but fails a check, and then the mode is `off` whatever `mode.json` says. When `install.toml` asks for `sudo = "full"` but this machine is not, or no longer, declared in `/etc/rack/environments.toml` (hostname and machine id, not expired), a line `sudo: full refused (REASON), so actions only` says why. See [the layout note](../layout.md) for what each install means.
 - `list` prints the five modes and the recipes of `policy.toml`, the current one marked `*`, then the limits in force.
 - `set NAME [--for DURATION] [--limit KIND=VALUE]...` switches to the mode or recipe NAME. A mode keeps the limits in force; a recipe replaces them with its own; `--limit` adds to either. `open` asks for the owner's `y` on the terminal; the others need no confirmation.
 - `off [--for DURATION]` is `set off`.
