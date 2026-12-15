@@ -43,7 +43,7 @@ pub(super) fn narrow_with(files: &Files, name: &str, now: u64) -> Result<()> {
         }
         return Ok(());
     }
-    let _lock = lock(files)?;
+    let held = lock(files)?;
     let before = files.mode_at(now);
     refuse_wider(m, before.mode)?;
     if m == before.mode {
@@ -60,7 +60,7 @@ pub(super) fn narrow_with(files: &Files, name: &str, now: u64) -> Result<()> {
         stored,
         job: None,
     };
-    apply(files, change, None, &format!("narrow {m}")).map(|done| out(&done))
+    apply(files, &held, change, None, &format!("narrow {m}")).map(|done| out(&done))
 }
 
 fn refuse_wider(m: Mode, in_force: Mode) -> Result<()> {

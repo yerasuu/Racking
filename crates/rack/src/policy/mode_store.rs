@@ -129,6 +129,9 @@ pub struct Reading {
 #[must_use]
 pub struct StoreLock {
     _held: Vec<fs::File>,
+    /// Whether the worker's state directory is locked too. Root only tries it: the worker can
+    /// hold that lock forever, and must never be able to veto the owner's change (`set off`).
+    overlay: bool,
 }
 
 impl ModeStore {
@@ -265,7 +268,10 @@ impl ModeStore {
 
     /// Takes what a change holds across its read, decision and write: `mode.json.lock` for the user
     /// and for root, and the worker's state directory (locked as a directory, so root creates no
-    /// file there) for root and the worker of a system install.
+    /// file there) for the worker of a system install. Root only tries the state directory's lock
+    /// once: `mode.json.lock` in root's directory alone orders root's changes, and a worker holding
+    /// its own directory's lock must not block the owner's kill switch; then the overlay is folded
+    /// in but left in place (`save`), which only keeps a narrowing.
     ///
     /// # Errors
     ///
@@ -277,6 +283,7 @@ impl ModeStore {
                 .ok_or_else(|| RackError::Local(format!("{} has no directory", p.display())))
         };
         let mut held = Vec::with_capacity(2);
+        let mut overlay = true;
         if self.writer() != Writer::Worker {
             let dir = parent(&self.file)?;
             dirs.check(&dir)?;
@@ -285,11 +292,30 @@ impl ModeStore {
         if let Some(s) = &self.system {
             let dir = parent(&s.overlay)?;
             dirs.check(&dir)?;
-            let file =
-                fs::File::open(&dir).map_err(|e| RackError::Local(format!("cannot open {}: {e}", dir.display())))?;
-            held.push(mode::wait_lock(file, &dir).map_err(RackError::Local)?);
+            let file = fs::File::open(&dir);
+            if self.writer() == Writer::Root {
+                match file.map_err(|e| e.to_string()).and_then(|f| match f.try_lock() {
+                    Ok(()) => Ok(f),
+                    Err(fs::TryLockError::WouldBlock) => Err("another process holds it".to_owned()),
+                    Err(fs::TryLockError::Error(e)) => Err(e.to_string()),
+                }) {
+                    Ok(f) => held.push(f),
+                    Err(why) => {
+                        overlay = false;
+                        eprintln!(
+                            "rack: warning: cannot lock the worker's {} ({}); the owner's change goes ahead and the \
+                             worker's overlay is folded in but left in place",
+                            printable(&dir.display().to_string()),
+                            printable(&why)
+                        );
+                    }
+                }
+            } else {
+                let file = file.map_err(|e| RackError::Local(format!("cannot open {}: {e}", dir.display())))?;
+                held.push(mode::wait_lock(file, &dir).map_err(RackError::Local)?);
+            }
         }
-        Ok(StoreLock { _held: held })
+        Ok(StoreLock { _held: held, overlay })
     }
 
     /// What a change of the user or of root starts from, under `lock`: the stored mode (`auto` in
@@ -323,12 +349,14 @@ impl ModeStore {
     }
 
     /// Writes a change of the user or of root, under `lock`: the user's `mode.json` as always;
-    /// root's `mode.json` mode 644, then the overlay it folded in is removed.
+    /// root's `mode.json` mode 644, then the overlay it folded in is removed, unless `lock` could
+    /// not take the worker's directory (the overlay then stays: it only narrows, and a worker
+    /// writing it right now must not lose its narrowing).
     ///
     /// # Errors
     ///
     /// The file could not be written, or the worker tried (it writes only `save_overlay`).
-    pub fn save(&self, stored: &Stored) -> std::result::Result<(), String> {
+    pub fn save(&self, stored: &Stored, lock: &StoreLock) -> std::result::Result<(), String> {
         let Some(s) = &self.system else {
             return mode::write(&self.file, stored);
         };
@@ -339,6 +367,9 @@ impl ModeStore {
             ));
         }
         mode::write_shared(&self.file, stored)?;
+        if !lock.overlay {
+            return Ok(());
+        }
         match fs::remove_file(&s.overlay) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -522,9 +553,9 @@ mod tests {
             unset(Mode::Auto, 10),
             "never set is auto"
         );
-        let _lock = store.lock(Dirs::OnDemand).expect("lock");
+        let lock = store.lock(Dirs::OnDemand).expect("lock");
         store
-            .save(&mode::plan(Mode::Supervised, None, 5, Mode::Auto).expect("plan"))
+            .save(&mode::plan(Mode::Supervised, None, 5, Mode::Auto).expect("plan"), &lock)
             .expect("save");
         assert_eq!(store.read(10).mode, Mode::Supervised);
         assert!(store.save_overlay(&Overlay::default()).is_err(), "no overlay");
@@ -609,8 +640,8 @@ mod tests {
                 let mut stored = mode::plan(m, None, 100, Mode::Auto).expect("plan");
                 stored.limits = limits.iter().map(|l| l.parse().expect("limit")).collect();
                 let root = self.root();
-                let _lock = root.lock(Dirs::Installed).expect("lock");
-                root.save(&stored).expect("save");
+                let lock = root.lock(Dirs::Installed).expect("lock");
+                root.save(&stored, &lock).expect("save");
             }
 
             fn overlay_text(&self, text: &str) {
@@ -795,6 +826,37 @@ mod tests {
             );
         }
 
+        /// `flock /var/lib/rack sleep infinity` by the worker must not veto the owner's `off`: root
+        /// writes `mode.json` at once, folds the overlay in and leaves it (it only narrows).
+        #[test]
+        fn a_worker_holding_its_directory_lock_never_blocks_root() {
+            let t = Tree::new("veto");
+            t.set(Mode::Auto, &[]);
+            t.overlay_text(r#"{"limits":[{"kind":"net","values":["none"]}],"set_at":1}"#);
+            let held = fs::File::open(t.top.join("var/lib/rack")).expect("open");
+            held.try_lock().expect("the worker's lock");
+            let root = t.root();
+            let started = std::time::Instant::now();
+            let lock = root.lock(Dirs::Installed).expect("root locks its own file only");
+            let mut stored = root.load(200).expect("load");
+            assert_eq!(stored.limits.len(), 1, "the overlay is folded in");
+            stored.mode = Mode::Off;
+            root.save(&stored, &lock).expect("save");
+            drop(lock);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+            assert!(t.overlay().exists(), "left in place while the worker holds the lock");
+            let r = t.worker().reading(200);
+            assert_eq!((r.effective.mode, r.effective.limits.len()), (Mode::Off, 1));
+            drop(held);
+            let lock = root.lock(Dirs::Installed).expect("lock");
+            root.save(&root.load(200).expect("load"), &lock).expect("save");
+            assert!(!t.overlay().exists(), "removed once root holds the lock");
+        }
+
         #[test]
         fn only_root_writes_the_owners_mode_and_folds_the_overlay_in() {
             let t = Tree::new("writers");
@@ -802,7 +864,10 @@ mod tests {
             let w = t.worker();
             let err = w.require_owner("set auto").expect_err("worker").to_string();
             assert!(err.contains("run it with sudo from your own terminal"), "{err}");
-            assert!(w.save(&unset(Mode::Auto, 1)).is_err());
+            {
+                let lock = w.lock(Dirs::Installed).expect("lock");
+                assert!(w.save(&unset(Mode::Auto, 1), &lock).is_err());
+            }
             assert!(t.root().require_owner("set auto").is_ok());
             assert_eq!(
                 t.store(t.me + 1, t.me + 1).writer(),
@@ -822,10 +887,10 @@ mod tests {
             })
             .expect("narrow");
             let root = t.root();
-            let _lock = root.lock(Dirs::Installed).expect("lock");
+            let lock = root.lock(Dirs::Installed).expect("lock");
             let folded = root.load(200).expect("load");
             assert_eq!((folded.mode, folded.limits.len()), (Mode::Off, 1), "{folded:?}");
-            root.save(&folded).expect("save");
+            root.save(&folded, &lock).expect("save");
             assert!(!t.overlay().exists(), "folded in, then removed");
             let r = w.reading(200);
             assert_eq!((r.effective.mode, r.effective.limits.len()), (Mode::Off, 1));

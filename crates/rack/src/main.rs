@@ -308,6 +308,9 @@ fn run(all_args: &[String]) -> Result<()> {
         rack::out!("{}", c.help);
         return Ok(());
     }
+    if let Some(refused) = root_refusal(&layout, command, rest) {
+        return Err(refused);
+    }
     match command.as_str() {
         "help" | "--help" | "-h" => match rest {
             [] => {
@@ -369,6 +372,41 @@ fn run(all_args: &[String]) -> Result<()> {
         "root" => root(&layout, rest),
         other => Err(RackError::Usage(format!("unknown command `{other}`"))),
     }
+}
+
+/// Why root may not run `command` here: in a system install everything but the owner's commands
+/// writes into the worker's state directory (cursors, spool, sessions, the active profile, the
+/// daemon's files), which the worker can fill with links for root to write through. Root runs the
+/// mode, the policy's owner side, the root actions' listing, the installer, `join --config-dir`
+/// (into root's directory), `update` (which refuses itself but `--check`), `whoami` and the help;
+/// the rest runs as the worker (`sudo -u rack-worker rack ...`).
+fn root_refusal(layout: &Layout, command: &str, rest: &[String]) -> Option<RackError> {
+    if !layout.runs_as_root() {
+        return None;
+    }
+    let words: Vec<&str> = rest
+        .iter()
+        .map(String::as_str)
+        .filter(|w| !w.starts_with('-'))
+        .collect();
+    let allowed = match command {
+        "help" | "--help" | "-h" | "guide" | "version" | "--version" | "-V" | "whoami" | "mode" | "install"
+        | "update" => true,
+        "policy" => matches!(words.first(), Some(&("init" | "check" | "show" | "settings"))),
+        "root" => matches!(words.first(), Some(&("list" | "show" | "setup"))),
+        "join" => rest
+            .iter()
+            .any(|a| a == "--config-dir" || a.starts_with("--config-dir=")),
+        _ => false,
+    };
+    (!allowed).then(|| {
+        RackError::Usage(format!(
+            "`rack {command}` does not run as root in a system install: it would write into the worker's state \
+             directory, which the worker can fill with links. Root runs only the owner's commands (mode, policy \
+             init|check|show|settings, root list|show|setup, install, join --config-dir DIR, update --check, \
+             whoami, guide, help, version); run the rest as the worker: sudo -u rack-worker rack {command} ..."
+        ))
+    })
 }
 
 fn print_topic(topic: &Topic) -> Result<()> {

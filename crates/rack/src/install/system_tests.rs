@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::super::runner::{Ran, Recording};
+use super::super::source::Program;
 use super::super::{DryRun, Executor, Outcome, Real, execute, verify};
 use super::*;
 
@@ -70,8 +71,8 @@ impl Stage {
             settings: Ok("{}\n".to_owned()),
             existing_sudoers: None,
             user_daemon: None,
-            rack_src: self.dir.join("src/rack"),
-            mcp_src: Some(self.dir.join("src/racking-mcp")),
+            rack_src: Program::read(&self.dir.join("src/rack"), &[self.uid]).expect("rack"),
+            mcp_src: Some(Program::read(&self.dir.join("src/racking-mcp"), &[self.uid]).expect("mcp")),
             has_rack_conf: false,
             has_policy: false,
             shell: "/usr/sbin/nologin".to_owned(),
@@ -141,7 +142,7 @@ fn the_plan_is_pure_ordered_and_ends_with_install_toml() {
         matches!(
             st,
             Step::OwnedFile {
-                content: Content::Copy(_),
+                content: Content::Program(_),
                 ..
             }
         )
@@ -157,8 +158,18 @@ fn the_plan_is_pure_ordered_and_ends_with_install_toml() {
     let sudoers = position(&steps, |st| matches!(st, Step::Sudoers { .. }));
     let enable = position(&steps, run("systemctl"));
     let toml = position(&steps, |st| matches!(st, Step::InstallToml { .. }));
-    let order = [group, user, dirs, bins, settings, unit, sudoers, enable, toml];
+    let order = [group, user, dirs, bins, settings, unit, enable, sudoers, toml];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert_eq!(sudoers + 1, toml, "the grant goes in right before install.toml");
+    // The plan shows the hash of the very bytes it installs.
+    assert!(
+        steps[bins].describe().contains(&format!(
+            "sha256 {}",
+            rack::client::hex(&<sha2::Sha256 as sha2::Digest>::digest(b"rack-bytes"))
+        )),
+        "{}",
+        steps[bins].describe()
+    );
     assert!(
         steps[toml + 1..].iter().all(|st| matches!(st, Step::Note { .. })),
         "only notes after install.toml"
@@ -243,7 +254,7 @@ fn every_refusal_has_its_reason() {
     let ok = s.facts(Sudo::Actions);
     assert!(refusal(&ok, Task::Install, false).is_none());
     type Spoil = fn(&mut SystemFacts);
-    let cases: [(&str, Task, Spoil); 9] = [
+    let cases: [(&str, Task, Spoil); 11] = [
         ("Linux only", Task::Install, |f| f.supported = false),
         ("must run as root", Task::Verify, |f| f.euid = Some(f.root_uid + 1)),
         ("Claude Code session", Task::Uninstall { purge: false }, |f| {
@@ -259,11 +270,22 @@ fn every_refusal_has_its_reason() {
         ("login shell /bin/bash", Task::Install, |f| {
             f.accounts = Accounts::parse("rack-worker:x:990:990::/var/lib/rack/home:/bin/bash\n", "rack:x:990:\n");
         }),
+        ("has other members (ana)", Task::Install, |f| {
+            f.accounts = Accounts::parse(
+                "rack-worker:x:990:990::/var/lib/rack/home:/usr/sbin/nologin\nana:x:1000:1000::/home/ana:/bin/bash\n",
+                "rack:x:990:ana\n",
+            );
+        }),
         ("rack did not write it", Task::Install, |f| {
             f.existing_sudoers = Some("ana ALL=(ALL) ALL\n".to_owned());
         }),
         ("own rack daemon runs", Task::Install, |f| {
             f.user_daemon = Some("ana's own rack daemon runs".to_owned());
+        }),
+        ("root will not install it", Task::Install, |f| {
+            if let Some(m) = f.mcp_src.as_mut() {
+                m.problem = Some("racking-mcp is owned by uid 1234, neither root nor you".to_owned());
+            }
         }),
         ("fix the policy", Task::Install, |f| {
             f.actions = Err("policy.toml has problems".to_owned())
@@ -299,6 +321,8 @@ fn a_real_run_installs_with_owners_and_modes_and_a_second_changes_nothing() {
     // The accounts exist already, as if useradd had run: the test cannot run the real one.
     s.accounts(true);
     let f = s.facts(Sudo::Actions);
+    // Swapped after the plan was made: root installs the bytes the plan read, not these.
+    fs::write(s.at("/src/rack"), b"swapped").expect("swap");
     fs::create_dir_all(s.at("/etc/rack")).expect("etc/rack");
     fs::write(s.at("/etc/rack/rack.conf"), "url = \"http://x\"\ntoken = \"t\"\n").expect("conf");
     platform::set_mode(&s.at("/etc/rack/rack.conf"), 0o600).expect("mode");
@@ -406,6 +430,44 @@ fn a_sudoers_file_visudo_refuses_is_never_installed() {
     assert!(
         !s.at("/etc/rack/install.toml").exists(),
         "install.toml comes after, so not written"
+    );
+}
+
+#[test]
+fn a_run_cut_short_never_leaves_a_grant() {
+    let s = Stage::new("cut");
+    s.accounts(true);
+    let f = s.facts(Sudo::Actions);
+    let steps = plan(&f, Goal::Install);
+    let sudoers = s.at("/etc/sudoers.d/50-rack-worker");
+    // systemctl fails: the run stops before the sudoers step.
+    let failing = Recording {
+        answers: vec![(
+            "systemctl --root=",
+            Ran {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "unit broken".to_owned(),
+            },
+        )],
+        ..Recording::default()
+    };
+    let err = execute(&steps, &mut Real(&s.ctx(&failing))).expect_err("systemctl failed");
+    assert!(err.to_string().contains("unit broken"), "{err}");
+    assert!(!sudoers.exists(), "no grant written");
+    // install.toml cannot be written (a directory in its place): the grant written just before
+    // is removed.
+    fs::create_dir_all(s.at("/etc/rack/install.toml")).expect("in the way");
+    let runner = enabled();
+    let err = execute(&steps, &mut Real(&s.ctx(&runner))).expect_err("install.toml failed");
+    assert!(
+        err.to_string().contains("so the cut-short install grants nothing"),
+        "{err}"
+    );
+    assert!(!sudoers.exists(), "the grant was taken back");
+    assert!(
+        runner.calls.borrow().iter().any(|c| c.starts_with("visudo -cf ")),
+        "it was written"
     );
 }
 

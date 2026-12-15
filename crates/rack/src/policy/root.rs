@@ -19,6 +19,8 @@ use super::journal::Active;
 use super::limits::{Kind, Limit};
 use super::mode::Mode;
 use super::{Policy, shell_name};
+use crate::layout::facts::program_walk_root;
+use crate::layout::{SystemRoot, Trust};
 use crate::platform;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 600;
@@ -312,36 +314,36 @@ fn program_problem(program: &Path, enabled: bool) -> Option<String> {
     owned_by_root(program, enabled)
 }
 
-/// On Unix the program and its directory must be root's and writable by root only: otherwise the
-/// worker, as the owner's user, could replace the program and run anything as root. Not checked
-/// where files have no owner (`platform::FILE_MODES`, Windows).
+/// On Unix the program, after every link is resolved, must be a root file: a regular file owned by
+/// root that group and others cannot write, in directories that are root's and that group and
+/// others cannot write, all the way up to `/`. Otherwise someone else (the worker, as the owner's
+/// user) could replace it, or a directory above it, and run anything as root. Not checked where
+/// files have no owner (`platform::FILE_MODES`, Windows).
 fn owned_by_root(program: &Path, enabled: bool) -> Option<String> {
+    owned_by_root_in(program, enabled, |real| {
+        program_walk_root(real, &|k| std::env::var_os(k))
+    })
+}
+
+/// `owned_by_root` with `walk` naming, for the canonical program, the top the walk stops at and
+/// the uid that stands for root there (tests).
+fn owned_by_root_in(program: &Path, enabled: bool, walk: impl Fn(&Path) -> SystemRoot) -> Option<String> {
     if !platform::FILE_MODES {
         return None;
     }
-    let meta = match std::fs::metadata(program) {
-        Ok(m) => m,
+    let real = match std::fs::canonicalize(program) {
+        Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return enabled.then(|| "does not exist (an enabled action needs its program installed)".to_owned());
         }
         Err(e) => return Some(format!("cannot be read: {e}")),
     };
-    if !meta.is_file() {
-        return Some("is not a file".to_owned());
-    }
-    let dir = program.parent().and_then(|d| std::fs::metadata(d).ok());
-    for (what, m) in [("it", Some(&meta)), ("its directory", dir.as_ref())] {
-        let Some(m) = m else {
-            return Some("has a directory that cannot be read".to_owned());
-        };
-        if platform::file_uid(m) != Some(0) || platform::file_mode(m).is_some_and(|mode| mode & 0o022 != 0) {
-            return Some(format!(
-                "is not safe: {what} must be owned by root and writable by root only, or the worker could \
-                 replace the program"
-            ));
-        }
-    }
-    None
+    Trust::Root(walk(&real)).check(&real).map(|why| {
+        format!(
+            "is not safe: {why}; the program and every directory above it must be root's and writable by root \
+             only, or someone else could replace it"
+        )
+    })
 }
 
 fn allowed_value(v: &str) -> bool {
@@ -557,6 +559,48 @@ params.pkg = { allow = ["htop", "git"] }
 timeout_secs = 900
 "#;
 
+    /// The walk goes to `/` and through links: a root-owned program in a root-owned directory is
+    /// still unsafe below a directory someone else may write, and a link in a safe directory is
+    /// judged by where it leads. This test's uid stands for root.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_root_owned_all_the_way_up_and_through_links() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fixture::new("root-walk");
+        let top = std::fs::canonicalize(&f.root).expect("canonical");
+        let chmod = |p: &Path, m: u32| platform::set_mode(p, m).expect("chmod");
+        let me = std::fs::metadata(&top).expect("top").uid();
+        let root = SystemRoot::under(&top, me);
+        let bin = top.join("opt/x/bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let tool = bin.join("tool");
+        std::fs::write(&tool, "#!/bin/sh\n").expect("tool");
+        chmod(&tool, 0o755);
+        for d in [top.as_path(), &top.join("opt"), &top.join("opt/x"), &bin] {
+            chmod(d, 0o755);
+        }
+        assert_eq!(owned_by_root_in(&tool, true, |_| root.clone()), None);
+        chmod(&top.join("opt"), 0o777);
+        let why = owned_by_root_in(&tool, true, |_| root.clone()).expect("a writable directory two levels up");
+        assert!(why.contains("is not safe") && why.contains("opt, above"), "{why}");
+        chmod(&top.join("opt"), 0o755);
+        let open = top.join("open");
+        std::fs::create_dir_all(&open).expect("open");
+        chmod(&open, 0o777);
+        let real = open.join("real");
+        std::fs::write(&real, "#!/bin/sh\n").expect("real");
+        chmod(&real, 0o755);
+        let link = bin.join("linked");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let why = owned_by_root_in(&link, true, |_| root.clone()).expect("a link into a writable directory");
+        assert!(why.contains("open, above"), "{why}");
+        assert_eq!(
+            owned_by_root_in(&bin.join("absent"), false, |_| root.clone()),
+            None,
+            "a disabled action's missing program"
+        );
+    }
+
     #[test]
     fn a_good_action_loads_with_defaults() {
         let f = Fixture::new("root-good");
@@ -673,7 +717,7 @@ argv = ["/usr/bin/sudo", "id"]
         std::fs::write(&mine, "#!/bin/sh\n").expect("tool");
         let err = with(&f, &format!("[root.actions.mine]\nargv = [\"{}\"]\n", mine.display()))
             .expect_err("user-owned program");
-        assert!(err.contains("must be owned by root"), "{err}");
+        assert!(err.contains("is not safe") && err.contains("not root (uid 0)"), "{err}");
         let missing = format!("[root.actions.gone]\nargv = [\"{}\"]\n", f.root.join("nope").display());
         assert!(
             with(&f, &missing).is_ok(),

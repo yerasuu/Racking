@@ -128,6 +128,16 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     imp::set_mode(path, mode)
 }
 
+/// Sets the permission bits of an open file (`fchmod`), so a link swapped in at its path is never
+/// what changes; succeeds without doing anything on Windows.
+///
+/// # Errors
+///
+/// The permissions could not be changed.
+pub fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
+    imp::set_file_mode(file, mode)
+}
+
 /// The owner uid of a file; `None` where files have none (`FILE_MODES` false).
 #[must_use]
 pub fn file_uid(meta: &Metadata) -> Option<u32> {
@@ -180,6 +190,20 @@ pub fn give_to(file: &File, uid: u32) -> io::Result<()> {
 /// The owner could not be changed (not root, say), or the system has no file owners.
 pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     imp::set_owner(path, uid, gid)
+}
+
+/// Sets the owner, group and permission bits of the directory or regular file at `path` through
+/// one open descriptor (`fchown`, `fchmod`), never through a link: a link at `path` is refused, and
+/// so is an inode swapped in between the check and the open. For root changing a place someone
+/// else can write next to (the worker's state directory), where a path-based `chmod` would follow
+/// a link planted after the check. Fails with `Unsupported` on Windows.
+///
+/// # Errors
+///
+/// `path` is a link or something other than a directory or a file, was replaced while opened, or
+/// the owner or mode could not be changed.
+pub fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    imp::set_owner_and_mode(path, uid, gid, mode)
 }
 
 /// The group id of a file; `None` where files have none (`FILE_MODES` false).

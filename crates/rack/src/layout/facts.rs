@@ -79,6 +79,25 @@ impl SystemRoot {
     }
 }
 
+/// Where the walk up from `program` (a canonical path) to prove it root's stops: `/` with uid 0,
+/// except in a debug build run with `RACK_TEST_WALK_TOP=DIR` (absolute) and `program` under `DIR`:
+/// then the walk stops at `DIR`, still owned by uid 0. That lets the integration tests use a real
+/// root program such as `/usr/bin/true` on a host whose `/usr` belongs to someone else (a Steam
+/// Deck's, uid 1001); a release build never reads the variable.
+#[must_use]
+pub(crate) fn program_walk_root(program: &Path, env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> SystemRoot {
+    walk_top::<{ cfg!(debug_assertions) }>(env)
+        .filter(|top| program.starts_with(top))
+        .map_or_else(SystemRoot::real, |top| SystemRoot::under(&top, 0))
+}
+
+fn walk_top<const HONOURED: bool>(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if !HONOURED {
+        return None;
+    }
+    env("RACK_TEST_WALK_TOP").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 /// `RACK_TEST_ROOT` and `RACK_TEST_ROOT_UID`, only when `HONOURED`; `from_env` passes
 /// `cfg!(debug_assertions)`, so the release answer is fixed at compile time and testable here.
 fn test_root<const HONOURED: bool>(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<SystemRoot> {
@@ -233,6 +252,29 @@ mod tests {
         );
         let real = SystemRoot::real();
         assert_eq!(real.path(Path::new("/etc/machine-id")), Path::new("/etc/machine-id"));
+    }
+
+    #[test]
+    fn a_release_build_walks_to_the_real_top() {
+        let vars = env(&[("RACK_TEST_WALK_TOP", "/usr/bin")]);
+        assert_eq!(walk_top::<false>(&vars), None, "what a release build computes");
+        assert_eq!(walk_top::<true>(&vars), Some(PathBuf::from("/usr/bin")));
+        assert_eq!(
+            walk_top::<true>(&env(&[("RACK_TEST_WALK_TOP", "usr")])),
+            None,
+            "relative"
+        );
+        let got = program_walk_root(Path::new("/usr/bin/true"), &vars);
+        if cfg!(debug_assertions) {
+            assert_eq!((got.top(), got.uid()), (Path::new("/usr/bin"), 0));
+        } else {
+            assert_eq!(got, SystemRoot::real());
+        }
+        assert_eq!(
+            program_walk_root(Path::new("/opt/x"), &vars),
+            SystemRoot::real(),
+            "a program outside the top"
+        );
     }
 
     /// The same through `from_env`, for whichever build runs it: `cargo test --release` takes the

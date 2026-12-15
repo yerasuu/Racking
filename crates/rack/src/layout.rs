@@ -51,6 +51,16 @@ pub const WATCH_LOCK_SUFFIX: &str = ".watch.lock";
 /// The worker's home in a system install, in its state directory: its Claude Code config
 /// (`.claude/settings.json`, `.claude/hooks/`) lives there and is protected like any home's.
 pub const WORKER_HOME: &str = "home";
+/// The daemon's `claude` child: its caps' state (launches, the day's spending, a pause), the
+/// instruction files the owner trusted, its `--settings` in the user install, and the marker that a
+/// child's state was saved once (so a deleted state file reads as tampering, not a first start).
+pub const CHILD_STATE_FILE: &str = "daemon-child.json";
+pub const CHILD_TRUST_FILE: &str = "daemon-instructions.json";
+pub const CHILD_SETTINGS_FILE: &str = "daemon-child-settings.json";
+pub const CHILD_RAN_MARKER: &str = "daemon-child.ran";
+/// The worker's Claude Code settings in a system install's policy directory, root's: written by
+/// `rack install --system`, passed to the daemon's child as `--settings`.
+pub const WORKER_SETTINGS: &str = "worker-settings.json";
 
 /// The system install's fixed directories the protected set of `auto` names: the owner's, and
 /// those whose `rack*` entries are the install's sudoers drop-ins and service units.
@@ -199,6 +209,8 @@ enum Detail {
         environment: Option<String>,
         /// Why `install.toml`'s `sudo = "full"` was cut to actions.
         refused: Option<String>,
+        /// The process runs as root (uid 0, or the test root's uid): the owner's `sudo rack ...`.
+        as_root: bool,
     },
     Broken(String),
 }
@@ -254,7 +266,7 @@ impl Layout {
             // Any other uid is a person or agent of its own (the owner's main agent on the same
             // machine): the system install is not theirs.
             Some(uid) if uid != install.worker_uid && uid != 0 => Self::user_with(env),
-            Some(_) => {
+            Some(uid) => {
                 let (sudo, refused) = system::grant(facts, root, &install);
                 Self {
                     install: Install::System,
@@ -270,6 +282,7 @@ impl Layout {
                         worker_uid: install.worker_uid,
                         environment: install.environment,
                         refused,
+                        as_root: uid == 0 || uid == root.uid(),
                     },
                 }
             }
@@ -354,6 +367,41 @@ impl Layout {
             Detail::System { refused, .. } => refused.as_deref(),
             Detail::User | Detail::Broken(_) => None,
         }
+    }
+
+    /// Whether this process is root in a system install (the owner's `sudo rack ...`): it may
+    /// only run the owner's commands, since everything else writes into the worker's directory.
+    #[must_use]
+    pub fn runs_as_root(&self) -> bool {
+        matches!(&self.detail, Detail::System { as_root: true, .. })
+    }
+
+    /// The loud warning for a system install cut to actions (an expired or undeclared environment)
+    /// whose installed sudoers drop-in, when this process can read it (root can, the worker cannot),
+    /// still grants the worker every command: `rack` only stops letting `sudo` through its own
+    /// checks, while `sudo` itself keeps obeying the file until the owner reinstalls.
+    #[must_use]
+    pub fn sudoers_overgrant(&self) -> Option<String> {
+        let (Detail::System { .. }, Trust::Root(root), Sudo::Actions) = (&self.detail, &self.owner_writes, self.sudo)
+        else {
+            return None;
+        };
+        let path = root.path(Path::new(SYSTEM_SUDOERS));
+        let text = std::fs::read_to_string(&path).ok()?;
+        let full = text.lines().map(str::trim).any(|l| {
+            !l.starts_with('#')
+                && l.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .ends_with(&["NOPASSWD:", "ALL"])
+        });
+        full.then(|| {
+            format!(
+                "WARNING: {} still grants the worker every command as root (NOPASSWD: ALL), but this install is cut to \
+                 sudo actions{}: sudo obeys the file, not rack. Revoke it: sudo rack install --system --sudo actions",
+                path.display(),
+                self.sudo_refused().map_or_else(String::new, |why| format!(" ({why})"))
+            )
+        })
     }
 
     /// Why the install is broken, when it is.
@@ -605,6 +653,16 @@ impl Layout {
         Ok(self.state_dir()?.join(NOTIFIED_FILE))
     }
 
+    /// The root-owned `--settings` of the daemon's child in a system install (`WORKER_SETTINGS` in
+    /// the policy directory); `None` in the user install, where the daemon writes its own.
+    #[must_use]
+    pub fn worker_settings(&self) -> Option<PathBuf> {
+        match self.install {
+            Install::System => self.policy_dir.as_ref().map(|d| d.join(WORKER_SETTINGS)),
+            Install::User | Install::Broken => None,
+        }
+    }
+
     /// The worker's home: `WORKER_HOME` in the state directory of a system install, `None` in the
     /// user install (the user's own home, from the environment).
     #[must_use]
@@ -695,6 +753,10 @@ impl Layout {
                 DAEMON_LOCK,
                 NOTIFIED_FILE,
                 STATE_FILE,
+                CHILD_STATE_FILE,
+                CHILD_TRUST_FILE,
+                CHILD_SETTINGS_FILE,
+                CHILD_RAN_MARKER,
             ]
             .iter()
             .map(|name| state.join(name)),
@@ -1212,6 +1274,76 @@ mod tests {
                 Install::Broken,
                 "not the test root's owner"
             );
+        }
+
+        #[test]
+        fn root_is_told_apart_from_the_worker() {
+            let mut f = Fake::with_install(&install_toml("actions", ""));
+            assert!(!resolve(&f).runs_as_root(), "the worker");
+            f.euid = Some(0);
+            assert!(resolve(&f).runs_as_root());
+            f.files.remove(Path::new(INSTALL_FILE));
+            assert!(
+                !resolve(&f).runs_as_root(),
+                "root in a user install is not the system's root"
+            );
+        }
+
+        /// The child's caps, trust record and settings are `rack`'s alone, like the spool.
+        #[test]
+        fn the_daemon_child_files_are_protected() {
+            let l = resolve(&Fake::with_install(&install_toml("actions", "")));
+            let sys = l
+                .protected_sources_with(&|_| None, Flavor::Unix)
+                .expect("sources")
+                .system
+                .expect("system");
+            for name in [
+                "daemon-child.json",
+                "daemon-instructions.json",
+                "daemon-child-settings.json",
+                "daemon-child.ran",
+            ] {
+                assert!(sys.places.contains(&Path::new("/var/lib/rack").join(name)), "{name}");
+            }
+            assert_eq!(
+                l.worker_settings().as_deref(),
+                Some(Path::new("/etc/rack/worker-settings.json"))
+            );
+            assert_eq!(Layout::user_in(Path::new("/x")).worker_settings(), None);
+        }
+
+        /// An install cut to actions warns, when the drop-in it can read still grants everything.
+        #[test]
+        fn a_full_sudoers_under_actions_is_a_loud_warning() {
+            let top = std::env::temp_dir().join(format!("rack-layout-overgrant-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&top);
+            std::fs::create_dir_all(top.join("etc/sudoers.d")).expect("dirs");
+            let root = SystemRoot::for_test(&top, 1000);
+            let mut f = Fake::with_install("");
+            f.files.clear();
+            for d in [top.as_path(), &top.join("etc"), &top.join("etc/rack")] {
+                f.dir(&d.display().to_string(), 1000, 0o755);
+            }
+            let install = top.join("etc/rack/install.toml").display().to_string();
+            f.file(&install, 1000, 0o644, &install_toml("full", "environment = \"rtx\"\n"));
+            let l = Layout::resolve_with(&f, &root, &|_| None);
+            assert_eq!((l.install(), l.sudo()), (Install::System, Sudo::Actions), "undeclared");
+            assert_eq!(l.sudoers_overgrant(), None, "no drop-in readable");
+            let sudoers = top.join("etc/sudoers.d/50-rack-worker");
+            std::fs::write(&sudoers, "# grant: full\nrack-worker ALL=(ALL:ALL) NOPASSWD: ALL\n").expect("sudoers");
+            let warning = l.sudoers_overgrant().expect("warned");
+            assert!(
+                warning.starts_with("WARNING: ") && warning.contains("sudo rack install --system --sudo actions"),
+                "{warning}"
+            );
+            std::fs::write(
+                &sudoers,
+                "# NOPASSWD: ALL\nrack-worker ALL=(root) NOPASSWD: /usr/bin/apt-get update\n",
+            )
+            .expect("actions");
+            assert_eq!(l.sudoers_overgrant(), None, "an actions drop-in");
+            let _ = std::fs::remove_dir_all(&top);
         }
 
         #[test]

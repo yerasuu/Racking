@@ -9,7 +9,7 @@ use rack::client::{Client, Job, RackError, Result, job_id};
 use rack::policy::journal::{self, Entry};
 use rack::policy::limits::{Kind, Limit};
 use rack::policy::mode::{self, Mode, Stored};
-use rack::policy::mode_store::Writer;
+use rack::policy::mode_store::{StoreLock, Writer};
 
 mod narrow;
 
@@ -80,6 +80,9 @@ pub fn show(layout: &Layout) -> Result<()> {
     out(&layout.install_line());
     if let Some(why) = layout.sudo_refused() {
         out(&format!("sudo: full refused ({why}), so actions only"));
+    }
+    if let Some(warning) = layout.sudoers_overgrant() {
+        out(&warning);
     }
     if let Some(overlay) = &reading.overlay {
         out(&overlay.line());
@@ -237,7 +240,7 @@ pub(crate) fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Re
             ),
         });
     }
-    let _lock = lock(files)?;
+    let held = lock(files)?;
     let mut stored = files
         .store
         .load(now)
@@ -278,7 +281,7 @@ pub(crate) fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Re
         stored,
         job: Some((job.id.clone(), job.from.clone())),
     };
-    apply(files, change, None, "limit apply")
+    apply(files, &held, change, None, "limit apply")
 }
 
 pub fn limit(layout: &Layout, action: &LimitAction) -> Result<()> {
@@ -361,7 +364,7 @@ struct Change {
 
 /// Audits and writes a change. One that loosens is refused inside Claude Code and when it cannot
 /// be audited; one that only tightens goes ahead in both cases, since it only narrows the worker.
-fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str) -> Result<String> {
+fn apply(files: &Files, lock: &StoreLock, change: Change, under_claude: Option<String>, what: &str) -> Result<String> {
     if change.raises
         && let Some(why) = under_claude
     {
@@ -390,7 +393,7 @@ fn apply(files: &Files, change: Change, under_claude: Option<String>, what: &str
     }
     #[cfg(test)]
     tests::widen_race();
-    files.store.save(&change.stored).map_err(RackError::Local)?;
+    files.store.save(&change.stored, lock).map_err(RackError::Local)?;
     Ok(change.done)
 }
 
@@ -435,11 +438,11 @@ fn set_with(
             )));
         }
     }
-    let _lock = lock(files)?;
+    let held = lock(files)?;
     // Decided again under the lock, from what is stored now.
     let planned = plan_set(files, name, secs, &extra, now)?;
     refuse_inside(&planned)?;
-    apply(files, planned.change, None, &format!("set {name}")).map(|done| out(&done))
+    apply(files, &held, planned.change, None, &format!("set {name}")).map(|done| out(&done))
 }
 
 /// What `set` would write, read from the mode stored now.
@@ -505,7 +508,7 @@ fn plan_set(files: &Files, name: &str, secs: Option<u64>, extra: &[Limit], now: 
 }
 
 /// The mode's locks (`ModeStore::lock`), held by every writer from its read to its write.
-fn lock(files: &Files) -> Result<rack::policy::mode_store::StoreLock> {
+fn lock(files: &Files) -> Result<StoreLock> {
     files.store.lock(files.dirs)
 }
 
@@ -515,7 +518,7 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
     if files.store.writer() == Writer::Worker {
         return narrow::limit_as_worker(files, action, now);
     }
-    let _lock = match action {
+    let held = match action {
         LimitAction::List => None,
         _ => Some(lock(files)?),
     };
@@ -581,7 +584,12 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
         stored,
         job: None,
     };
-    apply(files, change, under_claude, &what).map(|done| out(&done))
+    let Some(held) = &held else {
+        return Err(RackError::Local(
+            "internal: a limit change without the mode's lock".to_owned(),
+        ));
+    };
+    apply(files, held, change, under_claude, &what).map(|done| out(&done))
 }
 
 #[cfg(test)]

@@ -259,8 +259,9 @@ fn system_install_verify_and_uninstall_on_a_staged_root() {
     let order: Vec<usize> = [
         "groupadd --prefix",
         "useradd --prefix",
-        "visudo -cf",
         "systemctl --root=",
+        // The grant goes in last but one, after everything that can fail (decision #101).
+        "visudo -cf",
     ]
     .iter()
     .map(|c| calls.find(c).unwrap_or_else(|| panic!("{c} not run: {calls}")))

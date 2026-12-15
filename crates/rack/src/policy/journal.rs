@@ -87,27 +87,49 @@ pub fn write_private(path: &Path, text: &str) -> Result<(), String> {
 ///
 /// The file could not be written.
 pub fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
-    // One temp file per process and write, so two writers never share (and truncate) one.
-    static WRITES: AtomicU64 = AtomicU64::new(0);
-    let n = WRITES.fetch_add(1, Ordering::Relaxed);
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let write = || -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let mut f = private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        if mode != 0o600 {
-            crate::platform::set_mode(&tmp, mode)?;
+        let (tmp, mut f) = new_temp(path, &name)?;
+        let written = (|| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            if mode != 0o600 {
+                crate::platform::set_file_mode(&f, mode)?;
+            }
+            fs::rename(&tmp, path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, path)
+        written
     };
     write().map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// One temp file per process and write, so two writers never share (and truncate) one.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// A new temp file next to `path`, created exclusively: its name is guessable, and in a directory
+/// someone else can write (the worker's, for root) a link planted under that name must never be
+/// followed, so an existing name is skipped, never opened.
+fn new_temp(path: &Path, name: &str) -> std::io::Result<(PathBuf, File)> {
+    let mut last = None;
+    for _ in 0..64 {
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match private(OpenOptions::new().write(true).create_new(true)).open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free temporary name")))
 }
 
 /// Ends the active profile; nothing to do when there is none.
@@ -317,6 +339,31 @@ mod tests {
         std::os::unix::fs::symlink(&other, &log).expect("link");
         assert!(audit_for(&log, &entry("x"), me).is_err(), "never through a link");
         assert_eq!(fs::read_to_string(&other).expect("other").lines().count(), 2);
+    }
+
+    /// The temp names are guessable, so links planted under every name this process may pick next
+    /// must be skipped, never written through (root writes next to the worker's files).
+    #[cfg(unix)]
+    #[test]
+    fn an_atomic_write_never_follows_a_planted_temp_link() {
+        let f = Fixture::new("atomic-links");
+        let victim = f.root.join("victim");
+        fs::write(&victim, "untouched").expect("victim");
+        let target = f.conf.join("state.json");
+        let start = WRITES.load(Ordering::Relaxed);
+        let planted: Vec<PathBuf> = (start..start + 32)
+            .map(|n| f.conf.join(format!(".state.json.{}.{n}.tmp", std::process::id())))
+            .collect();
+        for link in &planted {
+            std::os::unix::fs::symlink(&victim, link).expect("plant");
+        }
+        write_atomic(&target, "new", 0o644).expect("written past the links");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "untouched");
+        assert_eq!(fs::read_to_string(&target).expect("target"), "new");
+        assert!(!fs::symlink_metadata(&target).expect("meta").file_type().is_symlink());
+        for link in &planted {
+            let _ = fs::remove_file(link);
+        }
     }
 
     fn entry(reason: &str) -> Entry<'_> {

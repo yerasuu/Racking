@@ -14,6 +14,7 @@ mod accounts;
 mod files;
 mod json;
 pub(crate) mod runner;
+mod source;
 pub(crate) mod system;
 
 use std::fs;
@@ -221,8 +222,8 @@ impl std::fmt::Display for Owner {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Content {
     Text(String),
-    /// The bytes of this file (a program being installed).
-    Copy(PathBuf),
+    /// A program being installed, read once by `SystemFacts::gather`.
+    Program(source::Program),
 }
 
 /// When a `Run` step has work to do. `--verify` reports the account conditions as drift and skips
@@ -317,13 +318,14 @@ impl Step {
             }
             Step::OwnedFile {
                 path,
-                content: Content::Copy(from),
+                content: Content::Program(program),
                 owner,
                 mode,
             } => format!(
-                "install {} from {} ({owner}, mode {mode:o})",
+                "install {} from {}, sha256 {} ({owner}, mode {mode:o})",
                 path.display(),
-                from.display()
+                program.from.display(),
+                program.sha256
             ),
             Step::OwnedFile { path, owner, mode, .. } => format!("write {} ({owner}, mode {mode:o})", path.display()),
             Step::FixMeta { path, owner, mode } => {
@@ -702,8 +704,20 @@ fn rewrite_settings(
 /// Applies `steps` in order, printing one line each; the first failure stops it.
 pub(crate) fn execute(steps: &[Step], exec: &mut dyn Executor) -> Result<()> {
     let (mut changed, mut kept) = (0, 0);
+    let mut granted: Option<&Path> = None;
     for step in steps {
-        let outcome = exec.apply(step)?;
+        let outcome = match exec.apply(step) {
+            Ok(o) => o,
+            Err(e) => {
+                return Err(match granted {
+                    Some(path) => revoke(path, &e),
+                    None => e,
+                });
+            }
+        };
+        if let (Step::Sudoers { path, .. }, Outcome::Changed) = (step, &outcome) {
+            granted = Some(path);
+        }
         let label = match outcome {
             Outcome::Changed => {
                 changed += 1;
@@ -723,6 +737,23 @@ pub(crate) fn execute(steps: &[Step], exec: &mut dyn Executor) -> Result<()> {
     }
     rack::outln!("{changed} to change or changed, {kept} already as wanted");
     Ok(())
+}
+
+/// A run cut short after it wrote a sudoers drop-in: the grant must not outlive the install it
+/// belongs to, so it is removed (best effort) and the error says what happened to it.
+fn revoke(path: &Path, cause: &RackError) -> RackError {
+    let what = match std::fs::remove_file(path) {
+        Ok(()) => format!(
+            "removed {}, written by this run, so the cut-short install grants nothing",
+            path.display()
+        ),
+        Err(e) => format!(
+            "could not remove {} ({e}), written by this run: remove it yourself (sudo rm {})",
+            path.display(),
+            path.display()
+        ),
+    };
+    RackError::Local(format!("{cause}; {what}"))
 }
 
 /// Re-reads everything `steps` (an install plan) made and returns what differs. Steps that run a

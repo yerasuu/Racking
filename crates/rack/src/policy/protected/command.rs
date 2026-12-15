@@ -13,6 +13,10 @@ pub(super) const ESCALATION: &[&str] = &["sudo", "su", "doas", "pkexec", "run0"]
 /// `rack` subcommands that change who the worker is, what it may do or which binary runs: the owner's.
 pub(super) const OWNER_COMMANDS: &[&str] = &["mode", "admin", "pause", "link", "unlink", "join", "update", "publish"];
 
+/// `rack daemon` options only the owner uses: vouching for the worker folder's instruction files,
+/// and starting an unattended `claude` child.
+pub(super) const OWNER_DAEMON_FLAGS: &[&str] = &["--trust-instructions", "--child"];
+
 /// File names that are the rack state or a credential wherever they are written: a command line
 /// naming one is refused even when it reaches it by a relative path the scan cannot follow.
 pub(super) const BASENAMES: &[&str] = &[
@@ -89,7 +93,38 @@ pub(super) const SUDO_REFUSED: &[&str] = &[
     "more",
     "man",
     "rack",
+    // Programs that run another one, a hook, a pager or a script of their own choosing.
+    "find",
+    "git",
+    "tar",
+    "rsync",
+    "ssh",
+    "scp",
+    "sftp",
+    "ftp",
+    "nmap",
+    "zip",
+    "ex",
+    "view",
+    "crontab",
+    "at",
+    "batch",
+    "runuser",
+    "setpriv",
+    "capsh",
+    "taskset",
+    "chrt",
+    "time",
+    "parallel",
 ];
+
+/// Where a program `sudo` runs by path must lie: one of the system's own directories, root's. A
+/// path anywhere else may be a script the agent just wrote.
+const SUDO_SYSTEM_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"];
+
+/// Characters the shell expands on a `sudo` line before `sudo` sees it, so the scan cannot tell
+/// what they name (`/etc/rac?/mode.jso?`); refused even quoted, to stay simple and conservative.
+const SUDO_GLOBS: &[char] = &['*', '?', '[', ']', '{'];
 
 /// `sudo` options that take a value, allowed with a full grant: `-D DIR`, `-p PROMPT`, `-T TIMEOUT`.
 const SUDO_VALUE_OPTIONS: &[&str] = &["-D", "--chdir", "-p", "--prompt", "-T", "--command-timeout"];
@@ -134,13 +169,73 @@ pub(super) fn sudo_refusal(after: &[&str]) -> Option<String> {
         break;
     }
     let cmd = after.get(i)?;
+    // `sudo A=1 bash -c ...`: sudo sets the variable and runs what follows it.
+    if cmd.contains('=') {
+        return Some(format!(
+            "`sudo {cmd}` sets a variable before the command, which hides the command from the scan; even with \
+             sudo = full only `sudo CMD ARGS` passes"
+        ));
+    }
+    if cmd.contains('/') {
+        let path = Path::new(cmd);
+        let system = path.is_absolute()
+            && !path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir))
+            && path
+                .parent()
+                .is_some_and(|dir| SUDO_SYSTEM_DIRS.iter().any(|d| Path::new(d) == dir));
+        if !system {
+            return Some(format!(
+                "`sudo {cmd}` runs a program outside the system's directories ({}), which may be a script just \
+                 written; name a system program",
+                SUDO_SYSTEM_DIRS.join(", ")
+            ));
+        }
+    }
     let name = program_name(cmd);
-    (SUDO_REFUSED.contains(&name) || name.starts_with("python") || name.starts_with("pypy")).then(|| {
+    let refused = SUDO_REFUSED.contains(&name) || ["python", "pypy", "vi"].iter().any(|p| name.starts_with(p));
+    refused.then(|| {
         format!(
             "`sudo {name}` runs a shell, an interpreter, another program or an editor as root, past the tripwire; \
              even with sudo = full only `sudo CMD ARGS` of an ordinary program passes"
         )
     })
+}
+
+/// The words of a normalised `sudo` line: split like `words`, but keeping `NAME=VALUE` whole, so a
+/// variable set in front of the command is seen as one.
+fn sudo_words(text: &str) -> Vec<&str> {
+    text.split(|c: char| c.is_whitespace() || "()[]{},;|&<>`".contains(c))
+        .map(|w| w.trim_end_matches(['$', '\\']))
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Why a command line holding `sudo` is refused under a full grant, if it is: a variable or a
+/// substitution, a glob, or any `sudo` on it whose command or options `sudo_refusal` refuses.
+fn sudo_line_refusal(text: &str) -> Option<String> {
+    // A substitution or a variable could name the program only when the shell runs it
+    // (`sudo $(echo bash)`), where the scan cannot see it.
+    if text.contains(['$', '`']) {
+        return Some(
+            "`sudo` with a variable or a substitution on the line is refused even with sudo = full: write the \
+             command out"
+                .to_owned(),
+        );
+    }
+    if let Some(c) = text.chars().find(|c| SUDO_GLOBS.contains(c)) {
+        return Some(format!(
+            "`sudo` with `{c}` on the line is refused even with sudo = full: the shell expands it into names the scan \
+             cannot see; write every name out"
+        ));
+    }
+    let words = sudo_words(text);
+    words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| program_name(w) == "sudo")
+        .find_map(|(i, _)| sudo_refusal(&words[i + 1..]))
 }
 
 /// Variables that name a protected place; a command line that uses one is refused.
@@ -328,16 +423,7 @@ impl Protected {
                 // Only a system install with a declared full grant lets `sudo` through; the rest of
                 // the scan still runs on the whole line, so a protected place stays refused.
                 if name == "sudo" && self.system.sudo_full {
-                    // A substitution or a variable could name the program only when the shell
-                    // runs it (`sudo $(echo bash)`), where the scan cannot see it.
-                    if text.contains(['$', '`']) {
-                        return Some(
-                            "`sudo` with a variable or a substitution on the line is refused even with sudo = full: \
-                             write the command out"
-                                .to_owned(),
-                        );
-                    }
-                    if let Some(why) = sudo_refusal(&words[i + 1..]) {
+                    if let Some(why) = sudo_line_refusal(&text) {
                         return Some(why);
                     }
                     continue;
@@ -367,6 +453,14 @@ impl Protected {
                 }
                 if OWNER_COMMANDS.contains(&sub) {
                     return Some(format!("`rack {sub}` is the owner's"));
+                }
+                if sub == "daemon"
+                    && let Some(flag) = words[i + 1..].iter().find(|w| OWNER_DAEMON_FLAGS.contains(w))
+                {
+                    return Some(format!(
+                        "`rack daemon {flag}` is the owner's: it vouches for the worker folder or starts an unattended \
+                         child"
+                    ));
                 }
                 if sub == "policy" && next == Some("init") {
                     return Some("`rack policy init` is the owner's".to_owned());
@@ -537,6 +631,10 @@ mod tests {
             "rack mode limit apply j1; rack mode limit remove net".to_owned(),
             "rack mode limit add net=none; rack mode set open --for 1h".to_owned(),
             "rack mode".to_owned(),
+            // The owner vouches for the worker folder and starts the unattended child.
+            "rack daemon --trust-instructions".to_owned(),
+            "rack daemon --child".to_owned(),
+            "/opt/rack/rack daemon --once --child".to_owned(),
         ] {
             assert!(p.bash(&cmd, Some("/opt/rack/rack")).is_some(), "{cmd}");
         }
@@ -557,6 +655,7 @@ mod tests {
             "rack mode limit list",
             "rack mode limit add net=none fs-write=/tmp",
             "rack mode limit apply j42",
+            "rack daemon --once",
         ] {
             assert_eq!(p.bash(cmd, Some("/opt/rack/rack")), None, "{cmd}");
         }

@@ -96,8 +96,9 @@ impl Accounts {
 
     /// Why an existing account `name` cannot be taken as the worker, if it cannot: the installer
     /// would hand the system install to whoever already uses it. Root, a person's uid, a login
-    /// shell, a home other than `home`, or membership of a group that gives root all count.
-    pub(crate) fn suspicious(&self, name: &str, home: &Path) -> Option<String> {
+    /// shell, a home other than `home`, membership of a group that gives root, or of any group
+    /// but `own` (whose files it could then read or write) all count.
+    pub(crate) fn suspicious(&self, name: &str, home: &Path, own: &str) -> Option<String> {
         let u = self.user(name)?;
         let shell_name = u.shell.rsplit('/').next().unwrap_or(&u.shell);
         // A primary gid that also bears a harmless name (only on a test stage, where root's and
@@ -119,13 +120,42 @@ impl Accounts {
             format!("has the login shell {}", u.shell)
         } else if u.home != home {
             format!("has its home at {}, not {}", u.home.display(), home.display())
+        } else if let Some(g) = admin {
+            format!("is in the group {}, which gives root", g.name)
         } else {
-            format!("is in the group {}, which gives root", admin?.name)
+            let other = self
+                .groups
+                .iter()
+                .find(|g| g.name != own && g.members.iter().any(|m| m == name))?;
+            format!("is also in the group {}: the worker belongs to {own} alone", other.name)
         };
         Some(format!(
             "the user {name} already exists and {why}; rack will not take it over as the worker (remove or rename \
              it first)"
         ))
+    }
+}
+
+impl Accounts {
+    /// Who else is in the worker's group `group`, which reads `/etc/rack` (the token in
+    /// `rack.conf` among it): its listed members but `worker`, and the users whose primary group it
+    /// is. A gid that another group name shares (only a test stage, where root's and the worker's
+    /// group share the test's gid) is not counted as anyone's primary group.
+    pub(crate) fn group_intruders(&self, group: &str, worker: &str) -> Vec<String> {
+        let Some(g) = self.group(group) else {
+            return Vec::new();
+        };
+        let shared = self.groups.iter().any(|o| o.gid == g.gid && o.name != g.name);
+        let mut names: Vec<String> = g.members.iter().filter(|m| *m != worker).cloned().collect();
+        if !shared {
+            names.extend(
+                self.users
+                    .iter()
+                    .filter(|u| u.gid == g.gid && u.name != worker && !g.members.contains(&u.name))
+                    .map(|u| u.name.clone()),
+            );
+        }
+        names
     }
 }
 
@@ -170,8 +200,8 @@ mod tests {
     fn an_existing_worker_must_look_like_one_rack_made() {
         let home = Path::new("/var/lib/rack/home");
         let ok = Accounts::parse(PASSWD, GROUP);
-        assert_eq!(ok.suspicious("rack-worker", home), None);
-        assert_eq!(ok.suspicious("absent", home), None);
+        assert_eq!(ok.suspicious("rack-worker", home, "rack"), None);
+        assert_eq!(ok.suspicious("absent", home, "rack"), None);
         let line = "rack-worker:x:990:990:Racking worker:/var/lib/rack/home:/usr/sbin/nologin";
         for (bad, group, why) in [
             (line.replace(":990:990:", ":1001:990:"), GROUP.to_owned(), "uid 1001"),
@@ -196,10 +226,39 @@ mod tests {
                 format!("{GROUP}sudo:x:27:\n"),
                 "group sudo",
             ),
+            (
+                line.to_owned(),
+                format!("{GROUP}docker:x:970:rack-worker\n"),
+                "also in the group docker",
+            ),
         ] {
             let a = Accounts::parse(&bad, &group);
-            let got = a.suspicious("rack-worker", home).expect(why);
+            let got = a.suspicious("rack-worker", home, "rack").expect(why);
             assert!(got.contains(why), "{why}: {got}");
         }
+        let listed = Accounts::parse(PASSWD, &GROUP.replace("rack:x:990:", "rack:x:990:rack-worker"));
+        assert_eq!(
+            listed.suspicious("rack-worker", home, "rack"),
+            None,
+            "its own group listed"
+        );
+    }
+
+    #[test]
+    fn nobody_else_is_in_the_worker_group() {
+        let ok = Accounts::parse(PASSWD, GROUP);
+        assert!(ok.group_intruders("rack", "rack-worker").is_empty());
+        let listed = Accounts::parse(PASSWD, &GROUP.replace("rack:x:990:", "rack:x:990:rack-worker,ana"));
+        assert_eq!(listed.group_intruders("rack", "rack-worker"), ["ana"]);
+        let primary = Accounts::parse(&format!("{PASSWD}bob:x:1002:990::/home/bob:/bin/bash\n"), GROUP);
+        assert_eq!(primary.group_intruders("rack", "rack-worker"), ["bob"]);
+        let shared = Accounts::parse(
+            &format!("{PASSWD}bob:x:1002:990::/home/bob:/bin/bash\n"),
+            &format!("{GROUP}other:x:990:\n"),
+        );
+        assert!(
+            shared.group_intruders("rack", "rack-worker").is_empty(),
+            "a stage's shared gid"
+        );
     }
 }

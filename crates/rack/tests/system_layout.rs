@@ -340,3 +340,59 @@ fn root_sets_the_owners_mode_and_the_worker_only_narrows_it() {
     assert!(show.starts_with("mode: off\n"), "{show}");
     assert!(line(&show, "reason:").contains("chmod go-w"), "{show}");
 }
+
+/// Root (this test's uid stands for it and the worker) runs only the owner's commands; the rest
+/// would write into the worker's state directory, which the worker can fill with links.
+#[test]
+fn root_runs_only_the_owners_commands() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let t = Tree::new("root-guard");
+    t.install(t.uid, "sudo = \"actions\"\n");
+    for args in [
+        &["inbox"][..],
+        &["session", "register"],
+        &["policy", "decide", "j1", "allow"],
+        &["daemon", "--trust-instructions"],
+        &["listen"],
+    ] {
+        let out = t.rack(args);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(
+            err.contains("does not run as root in a system install"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("sudo -u rack-worker rack"), "{args:?}: {err}");
+    }
+    assert!(!t.root.join("var").exists(), "nothing written for the worker");
+    // The owner's side still runs.
+    assert!(line(&t.show(), "install:").starts_with("install: system ("));
+    let out = t.rack(&["root", "list"]);
+    assert_ne!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A sudoers drop-in that still grants everything while the install is cut to actions: sudo obeys
+/// the file, not rack, so `mode show` says so loudly.
+#[test]
+fn a_full_sudoers_left_under_actions_is_shouted() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let t = Tree::new("overgrant");
+    t.install(t.uid, "sudo = \"actions\"\n");
+    assert!(!t.show().contains("WARNING:"));
+    fs::create_dir_all(t.root.join("etc/sudoers.d")).expect("sudoers.d");
+    chmod(&t.root.join("etc/sudoers.d"), 0o755);
+    t.root_file(
+        "etc/sudoers.d/50-rack-worker",
+        "# rack install --system\nrack-worker ALL=(ALL:ALL) NOPASSWD: ALL\n",
+    );
+    let show = t.show();
+    let warning = line(&show, "WARNING:");
+    assert!(
+        warning.contains("NOPASSWD: ALL") && warning.contains("sudo rack install --system --sudo actions"),
+        "{show}"
+    );
+}

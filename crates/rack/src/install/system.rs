@@ -22,6 +22,7 @@ use rack::policy::{self, Policy};
 
 use super::accounts::Accounts;
 use super::runner::Runner;
+use super::source::Program;
 use super::{Content, Ctx, Goal, Owner, Step, When, files, local};
 
 pub(crate) const WORKER_USER: &str = "rack-worker";
@@ -137,8 +138,10 @@ pub(crate) struct SystemFacts {
     pub(crate) existing_sudoers: Option<String>,
     /// A user-level daemon of the same agent holds its lock: why that blocks the install.
     pub(crate) user_daemon: Option<String>,
-    pub(crate) rack_src: PathBuf,
-    pub(crate) mcp_src: Option<PathBuf>,
+    /// The running `rack` and the `racking-mcp` beside it, read once: what the plan shows and what
+    /// root installs are the same bytes.
+    pub(crate) rack_src: Program,
+    pub(crate) mcp_src: Option<Program>,
     pub(crate) has_rack_conf: bool,
     pub(crate) has_policy: bool,
     pub(crate) shell: String,
@@ -188,9 +191,16 @@ impl SystemFacts {
         let loaded = policy::load_optional(&policy_path, &places.state_dir(), &Trust::Root(root.clone()))
             .map_err(|p| format!("{} has problems: {}", policy_path.display(), p.0.join("; ")));
         let environment = (sudo == Sudo::Full).then(|| Layout::this_machine_environment(root));
-        let rack_src = std::env::current_exe().map_err(|e| local("cannot find the running rack", e))?;
-        let mcp_src = rack_src.parent().map(|d| d.join("racking-mcp")).filter(|p| p.is_file());
+        let rack_path = std::env::current_exe().map_err(|e| local("cannot find the running rack", e))?;
         let owner_uid = std::env::var("SUDO_UID").ok().and_then(|v| v.parse().ok());
+        let trusted: Vec<u32> = [Some(root.uid()), owner_uid].into_iter().flatten().collect();
+        let rack_src = Program::read(&rack_path, &trusted)?;
+        let mcp_src = rack_path
+            .parent()
+            .map(|d| d.join("racking-mcp"))
+            .filter(|p| p.is_file())
+            .map(|p| Program::read(&p, &trusted))
+            .transpose()?;
         Ok(Self {
             supported: platform::SYSTEM_INSTALL,
             euid: platform::effective_uid(),
@@ -395,11 +405,20 @@ pub(crate) fn refusal(f: &SystemFacts, task: Task, force: bool) -> Option<RackEr
              not expired): {why}"
         ));
     }
-    if let Some(why) = f
-        .accounts
-        .suspicious(WORKER_USER, Path::new(&format!("{STATE_DIR}/{WORKER_HOME}")))
-    {
+    if let Some(why) = f.accounts.suspicious(
+        WORKER_USER,
+        Path::new(&format!("{STATE_DIR}/{WORKER_HOME}")),
+        WORKER_GROUP,
+    ) {
         return usage(why);
+    }
+    let intruders = f.accounts.group_intruders(WORKER_GROUP, WORKER_USER);
+    if f.accounts.user(WORKER_USER).is_some() && !intruders.is_empty() {
+        return usage(format!(
+            "the group {WORKER_GROUP} has other members ({}): they would read /etc/rack and the worker's token; \
+             take them out of it first",
+            intruders.join(", ")
+        ));
     }
     if let Some(group) = f.accounts.group(WORKER_GROUP)
         && f.accounts.user(WORKER_USER).is_none()
@@ -422,6 +441,15 @@ pub(crate) fn refusal(f: &SystemFacts, task: Task, force: bool) -> Option<RackEr
     }
     if let Some(why) = &f.user_daemon {
         return usage(why.clone());
+    }
+    if let Some(why) = std::iter::once(&f.rack_src)
+        .chain(&f.mcp_src)
+        .find_map(|p| p.problem.as_ref())
+    {
+        return usage(format!(
+            "{why}; root will not install it. Copy the programs somewhere only root or you can write (or reinstall \
+             rack there) and run that copy"
+        ));
     }
     for problems in [&f.actions, &f.settings] {
         if let Err(why) = problems {
@@ -449,9 +477,9 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
         mode,
     };
     let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-    let mut programs = vec![("rack", f.rack_src.clone())];
+    let mut programs = vec![("rack", &f.rack_src)];
     if let Some(mcp) = &f.mcp_src {
-        programs.push(("racking-mcp", mcp.clone()));
+        programs.push(("racking-mcp", mcp));
     }
     match goal {
         Goal::Install => {
@@ -503,7 +531,12 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                 },
             ];
             for (name, from) in &programs {
-                steps.push(owned(p.exe(name), Content::Copy(from.clone()), Owner::Root, 0o755));
+                steps.push(owned(
+                    p.exe(name),
+                    Content::Program((*from).clone()),
+                    Owner::Root,
+                    0o755,
+                ));
             }
             for (name, owner, mode) in [
                 (POLICY_FILE, Owner::RootGroup, 0o640),
@@ -528,10 +561,6 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                 0o644,
             ));
             steps.push(owned(p.unit(), Content::Text(f.unit_text()), Owner::Root, 0o644));
-            steps.push(Step::Sudoers {
-                path: p.sudoers(),
-                content: f.sudoers_text(),
-            });
             if p.prefix.is_none() {
                 steps.push(Step::Run {
                     program: "systemctl",
@@ -543,6 +572,12 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                 program: "systemctl",
                 args: f.systemctl(&["enable", UNIT_NAME]),
                 when: When::Always,
+            });
+            // The grant goes in last but one, right before install.toml, so that every step that can
+            // fail has run before it; `execute` takes it out again if install.toml then fails.
+            steps.push(Step::Sudoers {
+                path: p.sudoers(),
+                content: f.sudoers_text(),
             });
             steps.push(Step::InstallToml {
                 path: p.install_toml(),
@@ -647,11 +682,19 @@ pub(crate) fn verify_extra(f: &SystemFacts, root: &SystemRoot, runner: &dyn Runn
     if ran.stdout.trim() != "enabled" {
         drift.push(format!("{UNIT_NAME} is not enabled ({})", ran.said()));
     }
-    if let Some(why) = f
-        .accounts
-        .suspicious(WORKER_USER, Path::new(&format!("{STATE_DIR}/{WORKER_HOME}")))
-    {
+    if let Some(why) = f.accounts.suspicious(
+        WORKER_USER,
+        Path::new(&format!("{STATE_DIR}/{WORKER_HOME}")),
+        WORKER_GROUP,
+    ) {
         drift.push(why);
+    }
+    let intruders = f.accounts.group_intruders(WORKER_GROUP, WORKER_USER);
+    if !intruders.is_empty() {
+        drift.push(format!(
+            "the group {WORKER_GROUP} has other members: {}",
+            intruders.join(", ")
+        ));
     }
     let p = &f.places;
     let mut root_files = vec![
@@ -728,10 +771,10 @@ fn content_drift(path: &Path, bytes: &[u8]) -> Result<Option<String>> {
     }
 }
 
-fn bytes_of(content: &Content) -> Result<Vec<u8>> {
+fn bytes_of(content: &Content) -> &[u8] {
     match content {
-        Content::Text(t) => Ok(t.as_bytes().to_vec()),
-        Content::Copy(from) => fs::read(from).map_err(|e| local(from.display(), e)),
+        Content::Text(t) => t.as_bytes(),
+        Content::Program(p) => &p.bytes,
     }
 }
 
@@ -745,7 +788,7 @@ pub(crate) fn pending(step: &Step, ctx: &Ctx) -> Result<Option<String>> {
             content,
             owner,
             mode,
-        } => match content_drift(path, &bytes_of(content)?)? {
+        } => match content_drift(path, bytes_of(content))? {
             Some(why) => Ok(Some(why)),
             None => node_drift(path, false, ctx.ids(*owner), *mode),
         },
@@ -850,15 +893,15 @@ pub(crate) fn perform(step: &Step, ctx: &Ctx) -> Result<()> {
                 fs::create_dir(path).map_err(io_err(path))?;
             }
             let (uid, gid) = ids(ctx, *owner)?;
-            platform::set_owner(path, uid, gid).map_err(io_err(path))?;
-            platform::set_mode(path, *mode).map_err(io_err(path))
+            // Through one descriptor: the worker can swap a link in for its home after the check.
+            platform::set_owner_and_mode(path, uid, gid, *mode).map_err(io_err(path))
         }
         Step::OwnedFile {
             path,
             content,
             owner,
             mode,
-        } => write_owned(path, &bytes_of(content)?, ids(ctx, *owner)?, *mode),
+        } => write_owned(path, bytes_of(content), ids(ctx, *owner)?, *mode),
         Step::FixMeta { path, owner, mode } => {
             let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
             if !meta.is_file() {
@@ -868,8 +911,7 @@ pub(crate) fn perform(step: &Step, ctx: &Ctx) -> Result<()> {
                 )));
             }
             let (uid, gid) = ids(ctx, *owner)?;
-            platform::set_owner(path, uid, gid).map_err(io_err(path))?;
-            platform::set_mode(path, *mode).map_err(io_err(path))
+            platform::set_owner_and_mode(path, uid, gid, *mode).map_err(io_err(path))
         }
         Step::Sudoers { path, content } => {
             refuse_link(path)?;

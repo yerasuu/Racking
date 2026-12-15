@@ -54,6 +54,10 @@ pub fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+pub fn set_file_mode(_file: &File, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
 pub fn file_uid(_meta: &Metadata) -> Option<u32> {
     None
 }
@@ -79,6 +83,13 @@ pub fn give_to(_file: &File, _uid: u32) -> io::Result<()> {
 }
 
 pub fn set_owner(_path: &Path, _uid: u32, _gid: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "files have no owner uid on Windows",
+    ))
+}
+
+pub fn set_owner_and_mode(_path: &Path, _uid: u32, _gid: u32, _mode: u32) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "files have no owner uid on Windows",

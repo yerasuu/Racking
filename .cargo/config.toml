@@ -4,3 +4,9 @@
 # A release build ignores the variable (`rack::layout::SystemRoot::from_env`, docs/layout.md).
 [env]
 RACK_TEST_ROOT = { value = "target/no-system-install", relative = true }
+
+# A debug build proves a root action's program root's by walking its directories only from
+# `RACK_TEST_WALK_TOP` up, for a program under it: the tests name `/usr/bin/true`, and some hosts
+# (a Steam Deck) give `/usr` to another uid, which the real walk to `/` refuses. A release build
+# ignores the variable (`rack::layout::facts::program_walk_root`, docs/layout.md).
+RACK_TEST_WALK_TOP = "/usr/bin"

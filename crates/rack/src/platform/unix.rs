@@ -76,6 +76,10 @@ pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
+pub fn set_file_mode(file: &File, mode: u32) -> io::Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(mode))
+}
+
 pub fn file_uid(meta: &Metadata) -> Option<u32> {
     Some(meta.uid())
 }
@@ -106,6 +110,34 @@ pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
 
 pub fn file_gid(meta: &Metadata) -> Option<u32> {
     Some(meta.gid())
+}
+
+pub fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    let before = fs::symlink_metadata(path)?;
+    if before.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a link", path.display()),
+        ));
+    }
+    if !(before.is_dir() || before.is_file()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is neither a directory nor a regular file", path.display()),
+        ));
+    }
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    // A link or another file swapped in between the lstat and the open is a different inode.
+    if (opened.dev(), opened.ino()) != (before.dev(), before.ino()) {
+        return Err(io::Error::other(format!(
+            "{} was replaced while being opened",
+            path.display()
+        )));
+    }
+    // The owner first: a chown may clear mode bits, never the reverse.
+    std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+    file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -324,6 +356,33 @@ mod tests {
         assert_ne!(id(&a), id(&b));
         let uid = file_uid(&opened.metadata().expect("meta")).expect("uid");
         give_to(&opened, uid).expect("chown to itself");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Root's `chmod` of the worker's directories goes through one descriptor: a link planted at
+    /// the path is refused and its target keeps its mode (a path `chmod` would follow it).
+    #[test]
+    fn owner_and_mode_are_set_through_the_descriptor_never_a_link() {
+        let dir = temp("own");
+        let me = fs::metadata(&dir).expect("meta");
+        let (uid, gid) = (me.uid(), me.gid());
+        let sub = dir.join("sub");
+        fs::create_dir(&sub).expect("sub");
+        set_owner_and_mode(&sub, uid, gid, 0o750).expect("own the directory");
+        let mode = |p: &Path| fs::metadata(p).expect("meta").mode() & 0o7777;
+        assert_eq!(mode(&sub), 0o750);
+        let file = dir.join("f");
+        fs::write(&file, "x").expect("file");
+        set_owner_and_mode(&file, uid, gid, 0o640).expect("own the file");
+        assert_eq!(mode(&file), 0o640);
+        let victim = dir.join("victim");
+        fs::create_dir(&victim).expect("victim");
+        set_mode(&victim, 0o700).expect("chmod");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&victim, &link).expect("link");
+        let err = set_owner_and_mode(&link, uid, gid, 0o777).expect_err("a link");
+        assert!(err.to_string().contains("is a link"), "{err}");
+        assert_eq!(mode(&victim), 0o700, "the link's target is untouched");
         let _ = fs::remove_dir_all(&dir);
     }
 

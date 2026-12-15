@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use rack::config::{self, ChildCaps};
-use rack::layout::Sudo;
+use rack::layout::{Sudo, Trust};
 use rack::platform;
 use rack::policy::{Policy, hook, journal};
 
@@ -37,11 +37,14 @@ mod limit;
 pub mod trust;
 
 /// Launch times, the day's spending and a pause, in the state directory.
-pub const STATE_FILE: &str = "daemon-child.json";
+pub const STATE_FILE: &str = rack::layout::CHILD_STATE_FILE;
 /// The instruction files the owner trusted (`rack daemon --trust-instructions`).
-pub const TRUST_FILE: &str = "daemon-instructions.json";
-/// The `--settings` file of the child: `rack policy settings` for the worker's policy.
-pub const SETTINGS_FILE: &str = "daemon-child-settings.json";
+pub const TRUST_FILE: &str = rack::layout::CHILD_TRUST_FILE;
+/// The `--settings` file of the child in the user install: `rack policy settings` for the
+/// worker's policy. A system install passes the installer's root-owned one instead.
+pub const SETTINGS_FILE: &str = rack::layout::CHILD_SETTINGS_FILE;
+/// Created with the first saved state: from then on a missing `STATE_FILE` was deleted.
+pub const RAN_MARKER: &str = rack::layout::CHILD_RAN_MARKER;
 
 /// A turn running longer than this is cut off with its child.
 const TURN_SECS: u64 = 15 * 60;
@@ -62,6 +65,9 @@ pub struct Setup {
     pub sudo: Sudo,
     /// A broken system install: no child, ever.
     pub broken: bool,
+    /// A system install's `--settings` (`Layout::worker_settings`), root's, and the rule it must
+    /// pass; `None` in the user install, where the daemon writes its own into the state directory.
+    pub installed_settings: Option<(PathBuf, Trust)>,
     /// `claude` itself; `None` looks it up on `PATH` at each launch.
     pub program: Option<PathBuf>,
 }
@@ -134,20 +140,26 @@ pub struct ChildSlot {
 impl ChildSlot {
     pub fn new(setup: Setup) -> Self {
         let path = setup.state_dir.join(STATE_FILE);
+        // Losing the launch times must not lift the caps: a damaged file, an unreadable one, or one
+        // deleted after a child ran (the marker says so) starts paused for an hour instead.
+        let lost = |why: &str| {
+            eprintln!("rack: daemon: {} {why}; no claude child for an hour", path.display());
+            Budget {
+                paused_until: journal::now() + HOUR,
+                pause_reason: Some("budget".to_owned()),
+                ..Budget::default()
+            }
+        };
         let budget = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-                // Losing the launch times must not lift the caps: start paused for an hour instead.
-                eprintln!(
-                    "rack: daemon: {} is damaged; no claude child for an hour",
-                    path.display()
-                );
-                Budget {
-                    paused_until: journal::now() + HOUR,
-                    pause_reason: Some("budget".to_owned()),
-                    ..Budget::default()
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|_| lost("is damaged")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if fs::symlink_metadata(setup.state_dir.join(RAN_MARKER)).is_ok() {
+                    lost("is missing although a child ran before")
+                } else {
+                    Budget::default()
                 }
-            }),
-            Err(_) => Budget::default(),
+            }
+            Err(_) => lost("cannot be read"),
         };
         Self {
             setup,
@@ -259,6 +271,11 @@ impl ChildSlot {
             self.refuse(&why);
             return Deliver::Held("instructions_changed", now + RECHECK_SECS);
         }
+        if let Err(why) = self.installed_settings_match(policy) {
+            self.stop("the installed settings are not this policy's");
+            self.refuse(&why);
+            return Deliver::Held("settings_changed", now + RECHECK_SECS);
+        }
         if let Some(run) = &self.running
             && (!run.in_flight.is_empty() || run.turns >= self.setup.caps.turns_per_child)
         {
@@ -333,12 +350,19 @@ impl ChildSlot {
             self.refuse(&format!("no {} on PATH", platform::CLAUDE_EXE));
             return Err("no_claude");
         };
-        let settings = hook::settings_in(Some(policy), &self.setup.rack_exe, self.setup.sudo);
-        let settings_path = self.setup.state_dir.join(SETTINGS_FILE);
-        if let Err(e) = journal::write_private(&settings_path, &settings.to_string()) {
-            self.refuse(&e);
-            return Err("launch_error");
-        }
+        let settings_path = match &self.setup.installed_settings {
+            // Checked against this policy and grant by `deliver` just before.
+            Some((path, _)) => path.clone(),
+            None => {
+                let settings = hook::settings_in(Some(policy), &self.setup.rack_exe, self.setup.sudo);
+                let path = self.setup.state_dir.join(SETTINGS_FILE);
+                if let Err(e) = journal::write_private(&path, &settings.to_string()) {
+                    self.refuse(&e);
+                    return Err("launch_error");
+                }
+                path
+            }
+        };
         let caps = &self.setup.caps;
         let share = caps.max_turn_usd * f64::from(caps.turns_per_child);
         let budget = share.min(caps.max_day_usd - self.budget.day_usd).max(0.0);
@@ -405,6 +429,28 @@ impl ChildSlot {
     }
 
     /// Drops launches older than an hour and starts a new day's spending.
+    /// In a system install, whether the installer's root-owned settings are a root file and hold
+    /// exactly what `rack policy settings` makes for this policy and grant: the child must run the
+    /// owner's hook, never a file the worker could have written, nor one made for another policy.
+    fn installed_settings_match(&self, policy: &Policy) -> Result<(), String> {
+        let Some((path, rule)) = &self.setup.installed_settings else {
+            return Ok(());
+        };
+        let shown = path.display();
+        if let Some(why) = rule.check(path) {
+            return Err(format!("{why}; reinstall (sudo rack install --system)"));
+        }
+        let text = fs::read_to_string(path).map_err(|e| format!("cannot read {shown}: {e}"))?;
+        let got: Value = serde_json::from_str(&text).map_err(|e| format!("{shown} is damaged ({e})"))?;
+        if got != hook::settings_in(Some(policy), &self.setup.rack_exe, self.setup.sudo) {
+            return Err(format!(
+                "{shown} is not what rack policy settings makes for this policy and grant (the policy or the \
+                 grant changed since the install): run sudo rack install --system again"
+            ));
+        }
+        Ok(())
+    }
+
     fn roll(&mut self, now: u64) {
         let before = (self.budget.launches.len(), self.budget.day);
         self.budget.launches.retain(|t| t + HOUR > now);
@@ -462,7 +508,14 @@ impl ChildSlot {
     fn save(&self) {
         let written = serde_json::to_string(&self.budget)
             .map_err(|e| e.to_string())
-            .and_then(|text| journal::write_private(&self.setup.state_dir.join(STATE_FILE), &text));
+            .and_then(|text| journal::write_private(&self.setup.state_dir.join(STATE_FILE), &text))
+            .and_then(|()| {
+                let marker = self.setup.state_dir.join(RAN_MARKER);
+                if fs::symlink_metadata(&marker).is_ok() {
+                    return Ok(());
+                }
+                journal::write_private(&marker, "").map_err(|e| format!("{e} (the marker of a saved state)"))
+            });
         if let Err(e) = written {
             eprintln!("rack: daemon: {e}");
         }
@@ -600,15 +653,20 @@ mod tests {
             trust::trust(&self.root.join(TRUST_FILE), &self.work, T0).expect("trust");
         }
 
-        fn slot(&self, caps: ChildCaps) -> ChildSlot {
-            ChildSlot::new(Setup {
+        fn setup(&self, caps: ChildCaps) -> Setup {
+            Setup {
                 caps,
                 state_dir: self.root.clone(),
                 rack_exe: "/opt/rack/rack".to_owned(),
                 sudo: Sudo::Actions,
                 broken: false,
+                installed_settings: None,
                 program: Some(self.bin.clone()),
-            })
+            }
+        }
+
+        fn slot(&self, caps: ChildCaps) -> ChildSlot {
+            ChildSlot::new(self.setup(caps))
         }
 
         fn read(&self, name: &str) -> String {
@@ -930,6 +988,7 @@ mod tests {
             rack_exe: "/opt/rack/rack".to_owned(),
             sudo: Sudo::Actions,
             broken: true,
+            installed_settings: None,
             program: Some(f.bin.clone()),
         });
         assert_eq!(
@@ -937,6 +996,96 @@ mod tests {
             Deliver::Failed("layout_broken")
         );
         assert_eq!(f.launches(2), 1);
+    }
+
+    /// A system install passes the installer's root-owned settings, never a file of the state
+    /// directory, and holds the jobs while that file is not this policy's (or not a root file).
+    #[test]
+    fn a_system_install_runs_the_installed_settings_or_holds() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fake::new("installed", OK_TURN);
+        f.trust();
+        let policy = f.policy();
+        let etc = f.root.join("etc");
+        fs::create_dir_all(&etc).expect("etc");
+        let me = fs::metadata(&f.root).expect("meta").uid();
+        let installed = etc.join("worker-settings.json");
+        let wanted = hook::settings_in(Some(&policy), "/opt/rack/rack", Sudo::Actions);
+        let write = |v: &Value| {
+            fs::write(
+                &installed,
+                format!("{}\n", serde_json::to_string_pretty(v).expect("json")),
+            )
+            .expect("write");
+            platform::set_mode(&installed, 0o644).expect("chmod");
+        };
+        write(&serde_json::json!({"hooks": {}}));
+        let mut slot = ChildSlot::new(Setup {
+            installed_settings: Some((
+                installed.clone(),
+                Trust::Root(rack::layout::SystemRoot::under(&f.root, me)),
+            )),
+            ..f.setup(ChildCaps::default())
+        });
+        assert_eq!(
+            slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0),
+            Deliver::Held("settings_changed", T0 + RECHECK_SECS),
+            "another policy's settings"
+        );
+        write(&wanted);
+        platform::set_mode(&installed, 0o666).expect("chmod");
+        assert_eq!(
+            slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0),
+            Deliver::Held("settings_changed", T0 + RECHECK_SECS),
+            "a file others may write"
+        );
+        assert_eq!(f.launches(1), 0, "nothing started");
+        write(&wanted);
+        assert!(matches!(
+            slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0),
+            Deliver::Written(_)
+        ));
+        finish(&mut slot, T0);
+        let args = f.read("args");
+        assert_eq!(args.lines().last(), Some(installed.display().to_string().as_str()));
+        assert!(
+            !f.root.join(SETTINGS_FILE).exists(),
+            "no settings file in the state directory"
+        );
+    }
+
+    /// The caps' state deleted after a child ran pauses launches an hour, as a damaged one does;
+    /// only a first start (no marker) begins with fresh caps.
+    #[test]
+    fn a_deleted_state_file_does_not_reset_the_caps() {
+        let f = Fake::new("deleted", OK_TURN);
+        f.trust();
+        let policy = f.policy();
+        let mut slot = f.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0),
+            Deliver::Written(_)
+        ));
+        finish(&mut slot, T0);
+        drop(slot);
+        assert!(
+            f.root.join(RAN_MARKER).exists(),
+            "the marker comes with the first saved state"
+        );
+        fs::remove_file(f.root.join(STATE_FILE)).expect("delete the caps");
+        let mut slot = f.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j1"]), Some(&policy), false, journal::now()),
+            Deliver::Held("budget", _)
+        ));
+        drop(slot);
+        let fresh = Fake::new("fresh", OK_TURN);
+        fresh.trust();
+        let mut slot = fresh.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j1"]), Some(&fresh.policy()), false, T0),
+            Deliver::Written(_)
+        ));
     }
 
     #[test]

@@ -134,6 +134,9 @@ impl Daemon<'_> {
         self.layout.dirs().check(self.config_dir)?;
         // Held until the process ends; the OS releases it even on a kill.
         let _lock = lock(self.config_dir, &self.layout.daemon_lock()?)?;
+        if let Some(warning) = self.layout.sudoers_overgrant() {
+            eprintln!("rack: daemon: {warning}");
+        }
         let mut backoff = Backoff::new();
         let mut outage = Outage::default();
         // A machine often boots before its network or the server: wait for it instead of exiting.
@@ -250,6 +253,10 @@ impl Daemon<'_> {
             rack_exe,
             sudo: self.layout.sudo(),
             broken: self.layout.install() == Install::Broken,
+            installed_settings: self
+                .layout
+                .worker_settings()
+                .map(|path| (path, self.layout.owner_writes().clone())),
             program: None,
         })))
     }
@@ -401,6 +408,16 @@ impl Daemon<'_> {
 /// as they are now; a `claude` child starts only while they stay so. Refused inside a Claude Code
 /// session, where an agent could vouch for a file it just rewrote.
 pub fn trust_instructions(layout: &Layout) -> Result<()> {
+    // The record lies in the worker's state directory: root would write it as root, through
+    // whatever the worker put there. The owner runs it as the worker (sudo -u rack-worker).
+    if layout.runs_as_root() {
+        return Err(RackError::Local(
+            "rack daemon --trust-instructions does not run as root in a system install: run it as the worker, \
+             sudo -u rack-worker rack daemon --trust-instructions"
+                .to_owned(),
+        ));
+    }
+    refuse_root(effective_uid())?;
     if let Some(why) = crate::mode_cmd::claude_session() {
         return Err(RackError::Local(format!(
             "rack daemon --trust-instructions is the owner's, run from a terminal, not inside a Claude Code session \

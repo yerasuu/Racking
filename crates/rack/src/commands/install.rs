@@ -143,7 +143,7 @@ fn system(opts: &Opts) -> Result<()> {
         Sudo::Actions
     };
     let sudo = grant(opts.value("sudo"), default)?;
-    let runner = PathRunner::from_env();
+    let runner = PathRunner::for_root(root.uid());
     let facts = SystemFacts::gather(&root, task, sudo, &runner)?;
     if let Some(refused) = system::refusal(&facts, task, opts.flag("force")) {
         return Err(refused);

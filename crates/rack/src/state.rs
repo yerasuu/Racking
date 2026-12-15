@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::client::{RackError, Result, local, with_suffix};
+use crate::client::{RackError, Result, local};
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
@@ -55,9 +55,9 @@ impl State {
             fs::create_dir_all(dir).map_err(|e| local(&format!("create {}", dir.display()), e))?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| local("encode state", e))?;
-        let tmp = with_suffix(path, ".tmp");
-        fs::write(&tmp, text).map_err(|e| local(&format!("write {}", tmp.display()), e))?;
-        fs::rename(&tmp, path).map_err(|e| local(&format!("replace {}", path.display()), e))
+        // An exclusive temp file, never a fixed name: one planted as a link in the state directory
+        // would be written through.
+        rack::policy::journal::write_private(path, &text).map_err(RackError::Local)
     }
 }
 
@@ -87,6 +87,23 @@ mod tests {
         );
         fs::write(&path, "{nope").expect("write");
         assert!(State::load(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The old fixed `state.json.tmp`, planted as a link, is never written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_temp_link_is_not_followed() {
+        let dir = std::env::temp_dir().join(format!("rack-state-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let victim = dir.join("victim");
+        fs::write(&victim, "untouched").expect("victim");
+        std::os::unix::fs::symlink(&victim, dir.join("state.json.tmp")).expect("plant");
+        let path = dir.join("state.json");
+        State::default().save(&path).expect("save");
+        assert_eq!(fs::read_to_string(&victim).expect("victim"), "untouched");
+        assert!(State::load(&path).is_ok());
         let _ = fs::remove_dir_all(&dir);
     }
 }

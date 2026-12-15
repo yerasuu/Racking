@@ -58,6 +58,26 @@ impl PathRunner {
         Self { dirs }
     }
 
+    /// For the system installer, which runs these programs as root: only the directories of
+    /// `PATH` that nobody but root (`root_uid`: 0, or a debug build's `RACK_TEST_ROOT_UID`) can
+    /// change, all the way up to `/`, since a program planted in any other would run as root;
+    /// none left, the usual system ones.
+    pub(crate) fn for_root(root_uid: u32) -> Self {
+        let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .filter(|d| d.is_absolute() && only_root_writes(d, root_uid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if dirs.is_empty() {
+            return Self {
+                dirs: FALLBACK_DIRS.iter().map(PathBuf::from).collect(),
+            };
+        }
+        Self { dirs }
+    }
+
     fn path_var(&self) -> std::ffi::OsString {
         std::env::join_paths(&self.dirs).unwrap_or_default()
     }
@@ -86,6 +106,29 @@ impl Runner for PathRunner {
     fn find(&self, program: &str) -> Option<PathBuf> {
         self.dirs.iter().map(|d| d.join(program)).find(|p| executable(p))
     }
+}
+
+/// sudo's usual `secure_path`, for a `PATH` with no directory only root can write.
+const FALLBACK_DIRS: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
+
+/// Whether `dir`, once its links are resolved, and every directory above it are owned by root
+/// (`root_uid` or 0) and not writable by group or others; above it, a sticky directory (`/tmp`)
+/// may be, since nobody can replace another's entry there. Where files have no owner
+/// (`platform::FILE_MODES`), nothing passes and the fixed directories are used.
+fn only_root_writes(dir: &Path, root_uid: u32) -> bool {
+    let Ok(real) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    real.ancestors().enumerate().all(|(depth, d)| {
+        let Ok(m) = std::fs::metadata(d) else {
+            return false;
+        };
+        let (Some(uid), Some(mode)) = (rack::platform::file_uid(&m), rack::platform::file_mode(&m)) else {
+            return false;
+        };
+        let sticky = depth > 0 && mode & 0o1000 != 0;
+        m.is_dir() && (uid == 0 || uid == root_uid) && (mode & 0o022 == 0 || sticky)
+    })
 }
 
 fn executable(path: &Path) -> bool {
@@ -126,5 +169,35 @@ impl Runner for Recording {
 
     fn find(&self, program: &str) -> Option<PathBuf> {
         (!self.missing.contains(&program)).then(|| PathBuf::from("/usr/sbin").join(program))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_runs_programs_only_from_directories_only_root_writes() {
+        let top = std::env::temp_dir().join(format!("rack-runner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&top);
+        let (good, open) = (top.join("good"), top.join("open"));
+        std::fs::create_dir_all(&good).expect("good");
+        std::fs::create_dir_all(&open).expect("open");
+        let top = std::fs::canonicalize(&top).expect("canonical");
+        let (good, open) = (top.join("good"), top.join("open"));
+        rack::platform::set_mode(&top, 0o755).expect("chmod");
+        rack::platform::set_mode(&good, 0o755).expect("chmod");
+        rack::platform::set_mode(&open, 0o777).expect("chmod");
+        let me = rack::platform::file_uid(&std::fs::metadata(&top).expect("meta")).expect("uid");
+        // The temp directory is root's and sticky (`/tmp`), as `tests/install.rs` also needs.
+        assert!(only_root_writes(&good, me), "below a sticky /tmp");
+        assert!(!only_root_writes(&open, me), "writable by others");
+        assert!(!only_root_writes(&good, me.wrapping_add(1)) || me == 0, "another owner");
+        assert!(!only_root_writes(&top.join("absent"), me), "missing");
+        rack::platform::set_mode(&top, 0o777).expect("chmod");
+        assert!(!only_root_writes(&good, me), "a parent others may write, not sticky");
+        rack::platform::set_mode(&top, 0o1777).expect("chmod");
+        assert!(only_root_writes(&good, me), "a sticky parent, like /tmp");
+        let _ = std::fs::remove_dir_all(&top);
     }
 }

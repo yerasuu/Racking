@@ -158,7 +158,15 @@ pub fn init(layout: &Layout, workdir: Option<&str>) -> Result<()> {
     };
     file.write_all(text.as_bytes())
         .map_err(|e| local(&format!("write {}", files.policy.display()), e))?;
-    fs::create_dir_all(&workdir).map_err(|e| local(&format!("create {shown}"), e))?;
+    if layout.runs_as_root() {
+        // Root makes nothing in the worker's places: a folder root made there would be root's,
+        // and a link the worker planted on the way would be followed.
+        if !workdir.is_dir() {
+            rack::outln!("note: create the worker folder as the worker: sudo -u rack-worker mkdir -p {shown}");
+        }
+    } else {
+        fs::create_dir_all(&workdir).map_err(|e| local(&format!("create {shown}"), e))?;
+    }
     rack::outln!(
         "wrote {} (workdir {shown}); only the workdir profile is enabled. Read it, then run rack policy check",
         files.policy.display()
