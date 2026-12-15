@@ -290,6 +290,7 @@ fn answer(app: &App, request: &mut Request, client: Client, in_flight: usize) ->
     } else {
         app.store.purge_if_due();
         app.store.sweep_if_due();
+        app.store.retire_if_due(app.registry.main_agent().as_ref());
         let mut agent = None;
         let (status, response) = match serve(app, request, client, &mut agent) {
             Ok(reply) => into_response(reply),

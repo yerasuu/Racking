@@ -82,3 +82,6 @@ token = "CHANGE-ME-windows-token"
 # result_secs = 86400    # a task received or accepted with no result (a task's due_secs wins)
 # deliver_secs = 120     # reserved for the delivery daemon; never fires yet
 # handoff_secs = 300     # reserved for the delivery daemon; never fires yet
+# retire_secs = 1209600  # 14 days: an agent whose delivery daemon was not seen that long (never
+#                        # ran one: its last request; main agent: never) has every open job to it
+#                        # closed as `failed`/`abandoned` by the server; 0 turns this off

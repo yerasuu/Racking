@@ -121,6 +121,8 @@ pub struct Timers {
     handoff: i64,
     read: i64,
     result: i64,
+    /// Seconds without a daemon after which an agent is retired; 0 means never.
+    retire: i64,
 }
 
 impl From<Deadlines> for Timers {
@@ -132,6 +134,7 @@ impl From<Deadlines> for Timers {
             handoff: secs(d.handoff_secs),
             read: secs(d.read_secs),
             result: secs(d.result_secs),
+            retire: secs(d.retire_secs),
         }
     }
 }
@@ -236,6 +239,123 @@ impl Store {
             }
             Err(e) => tracing::warn!(target: "racking::store", error = %e.message, "overdue sweep failed"),
         }
+    }
+
+    /// Retires agents at most every `SWEEP_SECS` of the store's clock, like `sweep_if_due`.
+    /// `main` is the main agent, which is never retired.
+    pub fn retire_if_due(&self, main: Option<&AgentName>) {
+        let now = self.clock.now();
+        let last = self.last_retire.load(Ordering::Relaxed);
+        if self.deadlines.retire <= 0
+            || now.saturating_sub(last) < SWEEP_SECS
+            || self
+                .last_retire
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
+        }
+        match self.retire(now, main) {
+            Ok(retired) if retired.is_empty() => {}
+            Ok(retired) => {
+                for (agent, jobs) in &retired {
+                    tracing::info!(target: "racking::store", agent = %agent, jobs, "retired agent: closed its open jobs");
+                    let result = format!("{}; closed {jobs} jobs", self.retire_detail());
+                    let entry = super::admin::AuditEntry {
+                        actor: "server",
+                        action: "retire_agent",
+                        target: Some(agent),
+                        result: &result,
+                    };
+                    if let Err(e) = self.audit(&entry) {
+                        tracing::warn!(target: "racking::store", error = %e.message, "could not audit a retirement");
+                    }
+                }
+                self.changes.bump();
+            }
+            Err(e) => tracing::warn!(target: "racking::store", error = %e.message, "retire sweep failed"),
+        }
+    }
+
+    /// The detail of a retirement, e.g. `retired: no daemon for 14 days`.
+    fn retire_detail(&self) -> String {
+        let secs = self.deadlines.retire;
+        if secs % 86_400 == 0 {
+            let days = secs / 86_400;
+            format!("retired: no daemon for {days} day{}", if days == 1 { "" } else { "s" })
+        } else {
+            format!("retired: no daemon for {secs} s")
+        }
+    }
+
+    /// Closes every open job addressed to an agent whose daemon has not been seen for
+    /// `[delivery] retire_secs`, as `close_job` does for an overdue one: a task becomes `failed`
+    /// with reason `abandoned`, any other kind keeps its state, and all get `dead_at`, so the purge
+    /// treats them as closed (an unread delivery job is no longer kept forever). The age of an
+    /// agent counts from `daemon_seen_at`; one that never ran a daemon, from its `last_seen`, and
+    /// one never seen at all, from its oldest open job (jobs stored before receipts have no start
+    /// time, so such an agent is left alone). Agents with no open job, the `main` agent and
+    /// `retire_secs = 0` are never touched. Returns each retired agent with how many jobs it closed.
+    pub(super) fn retire(&self, now: i64, main: Option<&AgentName>) -> ApiResult<Vec<(String, usize)>> {
+        let limit = self.deadlines.retire;
+        if limit <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
+        let waiting: Vec<(String, Option<i64>)> = {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT to_agent, MIN(tracked_at) FROM jobs WHERE dead_at IS NULL AND state IN {OPEN_STATES} \
+                 GROUP BY to_agent"
+            ))?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let wall = clock::now();
+        let mut retired = Vec::new();
+        for (agent, oldest) in waiting {
+            if main.is_some_and(|m| m.as_str() == agent) {
+                continue;
+            }
+            let (daemon_seen, last_seen) = tx
+                .query_row(
+                    "SELECT daemon_seen_at, last_seen FROM agents WHERE name = ?1",
+                    [&agent],
+                    |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?)),
+                )
+                .optional()?
+                .unwrap_or((None, None));
+            let Some(since) = daemon_seen.or(last_seen).or(oldest) else {
+                continue;
+            };
+            if now.saturating_sub(since) < limit {
+                continue;
+            }
+            let open: Vec<(i64, Kind)> = {
+                let mut stmt = tx.prepare_cached(&format!(
+                    "SELECT id, kind FROM jobs WHERE to_agent = ?1 AND dead_at IS NULL AND state IN {OPEN_STATES}"
+                ))?;
+                let rows = stmt.query_map([&agent], |row| {
+                    Ok((row.get(0)?, row.get::<_, super::Parsed<Kind>>(1)?.0))
+                })?;
+                rows.collect::<Result<_, _>>()?
+            };
+            for (id, kind) in &open {
+                if *kind == Kind::Task {
+                    set_state(&tx, JobId::new(*id), State::Failed, Some(ABANDONED), wall)?;
+                } else {
+                    let updated_seq = bump_counter(&tx, "updated")?;
+                    tx.execute(
+                        "UPDATE jobs SET updated_seq = ?2, updated_at = ?3 WHERE id = ?1",
+                        params![id, updated_seq, wall],
+                    )?;
+                }
+                tx.execute("UPDATE jobs SET dead_at = ?2 WHERE id = ?1", params![id, now])?;
+            }
+            retired.push((agent, open.len()));
+        }
+        tx.commit()?;
+        Ok(retired)
     }
 
     /// Sets `overdue_at` and `overdue_stage` on each job past the deadline of the step it waits
@@ -1317,5 +1437,183 @@ mod tests {
         }
         let listing = s.outbox(&linux, Seq::new(0), 50).expect("outbox").to_json();
         assert!(listing["jobs"][0]["delivery"].is_object());
+    }
+
+    const DAY: i64 = 86_400;
+
+    fn seen(s: &Store, who: &AgentName, at: i64) {
+        let flush = crate::presence::Flush {
+            at,
+            rack_version: None,
+            os: None,
+        };
+        s.save_seen(who, &flush).expect("seen");
+    }
+
+    fn is_closed(s: &Store, me: &AgentName, id: JobId) -> (State, Option<i64>) {
+        let job = s.get_job_with(me, id, Delivery::Peek).expect("job");
+        (job.state, job.receipts.dead_at)
+    }
+
+    #[test]
+    fn a_worker_without_a_daemon_for_14_days_is_retired() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        s.save_daemon_seen(&windows, T0).expect("daemon");
+        let t = s.create_job(&linux, task("windows")).expect("task");
+        let n = s
+            .create_job(&linux, delivery(Kind::Notice, "windows", "heads up"))
+            .expect("notice");
+        let other = s.create_job(&windows, task("linux")).expect("other");
+        seen(&s, &linux, T0 + 14 * DAY);
+
+        clock.advance(14 * DAY - 1);
+        assert!(
+            s.retire(clock.now(), None).expect("retire").is_empty(),
+            "not at 13 days 23:59:59"
+        );
+        assert_eq!(is_closed(&s, &linux, t.id), (State::Sent, None));
+
+        clock.advance(1);
+        let retired = s.retire(clock.now(), None).expect("retire");
+        assert_eq!(retired, [("windows".to_owned(), 2)]);
+        let now = clock.now();
+        let closed = s.get_job_with(&linux, t.id, Delivery::Peek).expect("task");
+        assert_eq!((closed.state, closed.receipts.dead_at), (State::Failed, Some(now)));
+        assert_eq!(closed.reason.as_deref(), Some(ABANDONED));
+        assert_eq!(
+            is_closed(&s, &linux, n.id),
+            (State::Sent, Some(now)),
+            "a notice keeps its state"
+        );
+        assert_eq!(
+            is_closed(&s, &linux, other.id).1,
+            None,
+            "jobs to other agents stay open"
+        );
+        assert!(s.retire_detail().contains("retired: no daemon for 14 days"));
+
+        let seq = closed.updated_seq;
+        clock.advance(DAY);
+        assert!(s.retire(clock.now(), None).expect("again").is_empty(), "idempotent");
+        let again = s.get_job_with(&linux, t.id, Delivery::Peek).expect("task");
+        assert_eq!((again.updated_seq, again.receipts.dead_at), (seq, Some(now)));
+        let (_, closed_now) = s.close_job(&linux, t.id, Closer::Sender).expect("close");
+        assert!(!closed_now, "close_job sees it closed");
+    }
+
+    #[test]
+    fn a_daemon_seen_again_resets_the_clock() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        s.save_daemon_seen(&windows, T0).expect("daemon");
+        let t = s.create_job(&linux, task("windows")).expect("task");
+        clock.advance(13 * DAY);
+        s.save_daemon_seen(&windows, clock.now()).expect("daemon again");
+        clock.advance(13 * DAY);
+        assert!(s.retire(clock.now(), None).expect("retire").is_empty());
+        assert_eq!(is_closed(&s, &linux, t.id).1, None);
+        clock.advance(DAY);
+        assert_eq!(s.retire(clock.now(), None).expect("retire").len(), 1);
+        assert_eq!(is_closed(&s, &linux, t.id).0, State::Failed);
+    }
+
+    #[test]
+    fn zero_disables_retirement() {
+        let clock = Clock::manual(T0);
+        let dir = TempDir::new();
+        let timers: Timers = Deadlines {
+            retire_secs: 0,
+            ..Deadlines::default()
+        }
+        .into();
+        let s = Store::open(&dir.0).expect("open").with_receipts(clock.clone(), timers);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        s.save_daemon_seen(&windows, T0).expect("daemon");
+        let t = s.create_job(&linux, task("windows")).expect("task");
+        clock.advance(400 * DAY);
+        assert!(s.retire(clock.now(), None).expect("retire").is_empty());
+        s.retire_if_due(None);
+        assert_eq!(is_closed(&s, &linux, t.id), (State::Sent, None));
+    }
+
+    #[test]
+    fn the_main_agent_and_agents_without_open_jobs_are_not_retired() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows, boss) = (agent("linux"), agent("windows"), agent("boss"));
+        s.save_daemon_seen(&boss, T0).expect("daemon");
+        s.save_daemon_seen(&windows, T0).expect("daemon");
+        let to_boss = s.create_job(&linux, task("boss")).expect("task");
+        let done = s.create_job(&linux, task("windows")).expect("task");
+        s.get_job(&windows, done.id).expect("read");
+        s.move_job(&windows, done.id, Move::Accept, None).expect("accept");
+        s.move_job(&windows, done.id, Move::Finish(Outcome::Done), None)
+            .expect("finish");
+        clock.advance(100 * DAY);
+        assert!(s.retire(clock.now(), Some(&boss)).expect("retire").is_empty());
+        assert_eq!(is_closed(&s, &linux, to_boss.id), (State::Sent, None));
+        assert_eq!(
+            is_closed(&s, &linux, done.id),
+            (State::Done, None),
+            "a finished job is left as it is"
+        );
+    }
+
+    #[test]
+    fn an_agent_that_never_ran_a_daemon_counts_from_its_last_activity() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows, mac) = (agent("linux"), agent("windows"), agent("mac"));
+        seen(&s, &windows, T0 + 10 * DAY);
+        let w = s.create_job(&linux, task("windows")).expect("task");
+        let m = s.create_job(&linux, task("mac")).expect("task");
+        // mac was never seen: it counts from its oldest open job.
+        clock.advance(14 * DAY);
+        assert_eq!(s.retire(clock.now(), None).expect("retire"), [("mac".to_owned(), 1)]);
+        assert_eq!(is_closed(&s, &linux, w.id).1, None, "windows was active 4 days ago");
+        assert_eq!(is_closed(&s, &linux, m.id).0, State::Failed);
+        clock.advance(10 * DAY);
+        assert_eq!(
+            s.retire(clock.now(), None).expect("retire"),
+            [("windows".to_owned(), 1)]
+        );
+        let _ = mac;
+    }
+
+    #[test]
+    fn a_retired_agents_unread_delivery_jobs_can_be_purged() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        s.save_daemon_seen(&windows, T0).expect("daemon");
+        let n = s
+            .create_job(&linux, delivery(Kind::Notice, "windows", "unread"))
+            .expect("notice");
+        s.db().execute("UPDATE jobs SET updated_at = 0", []).expect("age");
+        assert!(s.purge(clock::now()).expect("purge").jobs.is_empty(), "unread is kept");
+        clock.advance(14 * DAY);
+        s.retire(clock.now(), None).expect("retire");
+        s.db().execute("UPDATE jobs SET updated_at = 0", []).expect("age");
+        assert_eq!(s.purge(clock::now()).expect("purge").jobs, [n.id]);
+    }
+
+    #[test]
+    fn retire_if_due_audits_and_waits_for_the_sweep_interval() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        s.save_daemon_seen(&windows, T0).expect("daemon");
+        let t = s.create_job(&linux, task("windows")).expect("task");
+        clock.advance(14 * DAY);
+        s.retire_if_due(None);
+        assert_eq!(is_closed(&s, &linux, t.id).0, State::Failed);
+        let audit = s.audit_page(None, 10).expect("audit").to_string();
+        assert!(
+            audit.contains("retire_agent") && audit.contains("retired: no daemon for 14 days"),
+            "{audit}"
+        );
     }
 }

@@ -7,7 +7,7 @@ Lists the jobs you sent that are past a server deadline and still open, so nothi
 - `read`: a task, notice, message or report its recipient has not read after `[delivery] read_secs` (900 s by default). Reading it (an inbox read that delivers it, `rack show`, any move or reply) ends the mark.
 - `result`: a task received or accepted with no result after its own `due_secs` or `[delivery] result_secs` (a day by default).
 
-The server checks with requests, at most every 15 s, and the mark also wakes `rack outbox --wait`. Finished jobs (done, failed, rejected, answered), closed ones and jobs from before the server had receipts are never listed. Give up on one with `rack close JOB`.
+The server checks with requests, at most every 15 s, and the mark also wakes `rack outbox --wait`. Finished jobs (done, failed, rejected, answered), closed ones and jobs from before the server had receipts are never listed. Give up on one with `rack close JOB`. Jobs to an agent whose delivery daemon has not been seen for `[delivery] retire_secs` (14 days) are closed by the server itself (`failed`, `abandoned`, never listed).
 
 ## Options
 

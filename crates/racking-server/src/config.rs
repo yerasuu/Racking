@@ -154,6 +154,9 @@ impl Default for Quota {
 /// retention of closed jobs, so a job cannot be due after its sender's view of it is purged.
 pub const MAX_DEADLINE_SECS: u64 = 30 * 24 * 3600;
 
+/// The longest `[delivery] retire_secs`: 10 years.
+pub const MAX_RETIRE_SECS: u64 = 3650 * 24 * 3600;
+
 /// `[delivery]`: how long a job may wait at each stage before the server marks it overdue.
 /// Times run from when the job was stored.
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -168,6 +171,9 @@ pub struct Deadlines {
     pub read_secs: u64,
     /// A task received or accepted with no result; a task's own `due_secs` replaces it.
     pub result_secs: u64,
+    /// An agent whose delivery daemon has not been seen for this long is retired: the sweep closes
+    /// every open job addressed to it. 0 turns retirement off; at most 10 years.
+    pub retire_secs: u64,
 }
 
 impl Default for Deadlines {
@@ -177,6 +183,7 @@ impl Default for Deadlines {
             handoff_secs: 300,
             read_secs: 900,
             result_secs: 86_400,
+            retire_secs: 14 * 86_400,
         }
     }
 }
@@ -189,6 +196,11 @@ impl Deadlines {
             ("read_secs", self.read_secs),
             ("result_secs", self.result_secs),
         ];
+        if self.retire_secs > MAX_RETIRE_SECS {
+            return Err(format!(
+                "delivery: retire_secs must be 0 (off) or at most {MAX_RETIRE_SECS} (10 years)"
+            ));
+        }
         match fields.iter().find(|(_, v)| !(1..=MAX_DEADLINE_SECS).contains(v)) {
             Some((name, _)) => Err(format!("delivery: {name} must be 1 to {MAX_DEADLINE_SECS} (30 days)")),
             None => Ok(()),
@@ -581,6 +593,16 @@ mod tests {
             cfg(&format!("{agents}[delivery]\nack_secs = 5\n")).is_err(),
             "unknown keys are refused"
         );
+    }
+
+    #[test]
+    fn retire_secs_defaults_to_14_days_and_zero_turns_it_off() {
+        let agents = format!("[agents.a]\ntoken = \"{T1}\"\n[agents.b]\ntoken = \"{T2}\"\n");
+        assert_eq!(cfg(&agents).expect("config").delivery.retire_secs, 1_209_600);
+        let off = cfg(&format!("{agents}[delivery]\nretire_secs = 0\n")).expect("config");
+        assert_eq!(off.delivery.retire_secs, 0);
+        let too_long = format!("{agents}[delivery]\nretire_secs = {}\n", MAX_RETIRE_SECS + 1);
+        assert!(cfg(&too_long).is_err());
     }
 
     #[test]

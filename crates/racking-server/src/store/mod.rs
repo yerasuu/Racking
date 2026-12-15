@@ -705,6 +705,7 @@ pub struct Store {
     clock: Clock,
     deadlines: Timers,
     last_sweep: AtomicI64,
+    last_retire: AtomicI64,
     server_id: String,
 }
 
@@ -754,6 +755,7 @@ impl Store {
             clock: Clock::system(),
             deadlines: Timers::default(),
             last_sweep: AtomicI64::new(i64::MIN),
+            last_retire: AtomicI64::new(i64::MIN),
             server_id,
         })
     }
