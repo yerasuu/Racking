@@ -24,7 +24,7 @@ mod pairing;
 mod uploads;
 
 pub use admin::{AuditEntry, Managed};
-pub use delivery::{Closer, OverdueEntry, Receipts, SWEEP_SECS, Stage, Timers};
+pub use delivery::{Closer, Handoff, OverdueEntry, Receipts, SWEEP_SECS, Stage, Timers, Via};
 pub use history::{SearchQuery, ThreadQuery};
 pub use pairing::{Decision, Invite, InviteState, NewInvite, Redeem, bad_code};
 pub use uploads::{NewUpload, Opened, UploadRules, df_free_space};
@@ -1328,13 +1328,14 @@ impl Store {
     pub fn load_agents(&self) -> Result<Vec<presence::Stored>, String> {
         let conn = self.db();
         let mut stmt = conn
-            .prepare("SELECT name, last_seen, about, rack_version, os, capabilities FROM agents")
+            .prepare("SELECT name, last_seen, about, rack_version, os, capabilities, daemon_seen_at FROM agents")
             .map_err(|e| format!("cannot read the agents table: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
                 Ok(presence::Stored {
                     name: row.get(0)?,
                     last_seen: row.get(1)?,
+                    daemon_seen: row.get(6)?,
                     info: presence::Info {
                         about: row.get(2)?,
                         rack_version: row.get(3)?,
@@ -1358,6 +1359,17 @@ impl Store {
              ON CONFLICT (name) DO UPDATE SET last_seen = max(coalesce(last_seen, ?2), ?2), \
              rack_version = ?3, os = ?4",
             params![agent.as_str(), seen.at, seen.rack_version, seen.os],
+        )?;
+        Ok(())
+    }
+
+    /// When the agent's delivery daemon was last seen (`Presence::touch_daemon`). Once set, the
+    /// overdue sweep times `deliver` and `handoff` for the jobs sent to it.
+    pub fn save_daemon_seen(&self, agent: &AgentName, at: i64) -> ApiResult<()> {
+        self.db().execute(
+            "INSERT INTO agents (name, daemon_seen_at) VALUES (?1, ?2) \
+             ON CONFLICT (name) DO UPDATE SET daemon_seen_at = max(coalesce(daemon_seen_at, ?2), ?2)",
+            params![agent.as_str(), at],
         )?;
         Ok(())
     }

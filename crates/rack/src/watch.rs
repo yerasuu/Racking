@@ -326,7 +326,7 @@ pub fn poll_interval() -> Duration {
 }
 
 /// Lost connections and server-side trouble pass; a bad token or request does not.
-fn is_retryable(e: &RackError) -> bool {
+pub(crate) fn is_retryable(e: &RackError) -> bool {
     match e {
         RackError::Transport(_) => true,
         RackError::Api { status, .. } => *status == 429 || *status >= 500,
@@ -335,16 +335,16 @@ fn is_retryable(e: &RackError) -> bool {
 }
 
 /// Retry delays: 1 s, doubling up to 30 s.
-struct Backoff {
+pub(crate) struct Backoff {
     next: Duration,
 }
 
 impl Backoff {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { next: BACKOFF_FIRST }
     }
 
-    fn next_delay(&mut self) -> Duration {
+    pub(crate) fn next_delay(&mut self) -> Duration {
         let delay = self.next;
         self.next = (self.next * 2).min(BACKOFF_MAX);
         delay
@@ -353,12 +353,12 @@ impl Backoff {
 
 /// When the current run of failures was last reported.
 #[derive(Default)]
-struct Outage {
+pub(crate) struct Outage {
     reported: Option<Instant>,
 }
 
 impl Outage {
-    fn should_report(&mut self, now: Instant) -> bool {
+    pub(crate) fn should_report(&mut self, now: Instant) -> bool {
         match self.reported {
             Some(at) if now.duration_since(at) < REPORT_EVERY => false,
             _ => {

@@ -3,6 +3,12 @@
 //! at most once every `FLUSH_SECS` per agent, so serving a request never costs a
 //! write; a restart loses at most that much. `about` and `capabilities`
 //! (`PUT /agents/me`) are rare and written at once.
+//!
+//! The delivery daemon (`rack daemon`) labels its requests `X-Rack-Client: daemon`; its own
+//! last request is kept apart (`daemon_seen`), since it says whether the machine receives jobs
+//! on its own, not whether an agent works, so it never makes the agent `online`. The first
+//! sighting is written at once, because the overdue sweep reads it from the store to decide
+//! whether `deliver` and `handoff` apply.
 
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -67,6 +73,7 @@ pub struct Flush {
 pub struct Stored {
     pub name: String,
     pub last_seen: Option<i64>,
+    pub daemon_seen: Option<i64>,
     pub info: Info,
 }
 
@@ -77,6 +84,10 @@ struct Slot {
     flushed: AtomicI64,
     /// Waits in progress: counted, not flagged, since one agent may run several at once.
     waiting: AtomicU32,
+    /// The last request labelled `X-Rack-Client: daemon`, and the daemon's waits in progress.
+    daemon_seen: AtomicI64,
+    daemon_flushed: AtomicI64,
+    daemon_waiting: AtomicU32,
     /// Read on every request and `GET /agents`; written only by `PUT /agents/me` and
     /// when a request names different software, so reads dominate.
     info: RwLock<Info>,
@@ -89,12 +100,15 @@ pub struct Presence {
 }
 
 impl Slot {
-    fn new(name: AgentName, seen: i64, info: Info) -> Self {
+    fn new(name: AgentName, seen: i64, daemon_seen: i64, info: Info) -> Self {
         Self {
             name,
             last_seen: AtomicI64::new(seen),
             flushed: AtomicI64::new(seen),
             waiting: AtomicU32::new(0),
+            daemon_seen: AtomicI64::new(daemon_seen),
+            daemon_flushed: AtomicI64::new(daemon_seen),
+            daemon_waiting: AtomicU32::new(0),
             info: RwLock::new(info),
         }
     }
@@ -110,8 +124,9 @@ impl Presence {
                 .position(|s| s.name == name.as_str())
                 .map(|i| stored.swap_remove(i));
             let seen = kept.as_ref().and_then(|k| k.last_seen).unwrap_or(NEVER);
+            let daemon_seen = kept.as_ref().and_then(|k| k.daemon_seen).unwrap_or(NEVER);
             let info = kept.map(|k| k.info).unwrap_or_default();
-            slots.push(Arc::new(Slot::new(name.clone(), seen, info)));
+            slots.push(Arc::new(Slot::new(name.clone(), seen, daemon_seen, info)));
         }
         Self {
             clock,
@@ -128,7 +143,7 @@ impl Presence {
     pub fn add(&self, agent: &AgentName) {
         let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
         if !slots.iter().any(|s| &s.name == agent) {
-            slots.push(Arc::new(Slot::new(agent.clone(), NEVER, Info::default())));
+            slots.push(Arc::new(Slot::new(agent.clone(), NEVER, NEVER, Info::default())));
         }
     }
 
@@ -187,6 +202,39 @@ impl Presence {
         })
     }
 
+    /// Records a request of the agent's delivery daemon; it is not the agent's own activity, so
+    /// `last_seen` and `online` stay as they were. Returns the time to write to the store: at once
+    /// the first time ever, so the overdue sweep learns of the daemon without delay, then at most
+    /// once every `FLUSH_SECS`.
+    #[must_use]
+    pub fn touch_daemon(&self, agent: &AgentName) -> Option<i64> {
+        let slot = self.slot(agent)?;
+        let now = self.clock.now();
+        slot.daemon_seen.fetch_max(now, Ordering::Relaxed);
+        let flushed = slot.daemon_flushed.load(Ordering::Relaxed);
+        // `NEVER` is `i64::MIN`, so a daemon never written is always due.
+        let due = now.saturating_sub(flushed) >= FLUSH_SECS
+            && slot
+                .daemon_flushed
+                .compare_exchange(flushed, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        due.then_some(now)
+    }
+
+    pub fn begin_daemon_wait(&self, agent: &AgentName) {
+        if let Some(slot) = self.slot(agent) {
+            slot.daemon_waiting.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Ends a wait of `begin_daemon_wait`; its end is a daemon request too.
+    pub fn end_daemon_wait(&self, agent: &AgentName) {
+        if let Some(slot) = self.slot(agent) {
+            slot.daemon_waiting.fetch_sub(1, Ordering::Relaxed);
+            slot.daemon_seen.fetch_max(self.clock.now(), Ordering::Relaxed);
+        }
+    }
+
     pub fn begin_wait(&self, agent: &AgentName) {
         if let Some(slot) = self.slot(agent) {
             slot.waiting.fetch_add(1, Ordering::Relaxed);
@@ -243,6 +291,14 @@ fn entry(slot: &Slot, now: i64) -> Value {
         (seen != NEVER).then_some(seen)
     };
     let idle = last_seen.map(|t| now.saturating_sub(t).max(0));
+    let daemon_waiting = slot.daemon_waiting.load(Ordering::Relaxed) > 0;
+    let daemon_seen = slot.daemon_seen.load(Ordering::Relaxed);
+    let daemon_last = if daemon_waiting {
+        Some(now)
+    } else {
+        (daemon_seen != NEVER).then_some(daemon_seen)
+    };
+    let daemon_idle = daemon_last.map(|t| now.saturating_sub(t).max(0));
     let info = slot.info.read().unwrap_or_else(PoisonError::into_inner);
     json!({
         "name": slot.name.as_str(),
@@ -253,6 +309,9 @@ fn entry(slot: &Slot, now: i64) -> Value {
         "os": info.os,
         "about": info.about,
         "capabilities": info.capabilities,
+        "daemon": daemon_waiting || daemon_idle.is_some_and(|i| i <= ONLINE_SECS),
+        "daemon_last_seen": daemon_last.map(clock::rfc3339),
+        "daemon_idle_secs": daemon_idle,
     })
 }
 
@@ -327,12 +386,62 @@ mod tests {
     }
 
     #[test]
+    fn the_daemon_is_shown_apart_and_written_first_then_throttled() {
+        let clock = Clock::manual(1_000_000);
+        let names = names();
+        let p = Presence::new(names.iter(), Vec::new(), clock.clone());
+        let win = &names[1];
+        let e = p.agent_json(win);
+        assert_eq!(
+            (e["daemon"].clone(), e["daemon_idle_secs"].clone()),
+            (json!(false), Value::Null)
+        );
+        assert_eq!(
+            p.touch_daemon(win),
+            Some(1_000_000),
+            "the first sighting is written at once"
+        );
+        assert_eq!(p.touch_daemon(win), None);
+        let e = p.agent_json(win);
+        assert_eq!(
+            (e["daemon"].clone(), e["online"].clone()),
+            (json!(true), json!(false)),
+            "not the agent"
+        );
+        assert_eq!(e["last_seen"], Value::Null);
+        p.begin_daemon_wait(win);
+        clock.advance(ONLINE_SECS + 5);
+        assert_eq!(p.agent_json(win)["daemon"], true, "a waiting daemon is present");
+        p.end_daemon_wait(win);
+        clock.advance(ONLINE_SECS + 1);
+        let e = p.agent_json(win);
+        assert_eq!(
+            (e["daemon"].clone(), e["daemon_idle_secs"].clone()),
+            (json!(false), json!(ONLINE_SECS + 1))
+        );
+        assert_eq!(
+            p.touch_daemon(win),
+            Some(1_000_000 + 2 * ONLINE_SECS + 6),
+            "due again after FLUSH_SECS"
+        );
+        let stored = vec![Stored {
+            name: "windows".to_owned(),
+            last_seen: None,
+            daemon_seen: Some(999_000),
+            info: Info::default(),
+        }];
+        let p = Presence::new(names.iter(), stored, Clock::manual(1_000_000));
+        assert_eq!(p.agent_json(win)["daemon_idle_secs"], 1_000, "kept across a restart");
+    }
+
+    #[test]
     fn writes_are_throttled() {
         let clock = Clock::manual(1_000_000);
         let names = names();
         let stored = vec![Stored {
             name: "windows".to_owned(),
             last_seen: Some(999_990),
+            daemon_seen: None,
             info: Info {
                 about: Some("kept".to_owned()),
                 ..Info::default()

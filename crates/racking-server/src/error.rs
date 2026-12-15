@@ -110,7 +110,8 @@ impl Code {
         (
             Code::Conflict,
             "Admin API: the agent name is taken (by an agent or a pending invite), a second main agent was asked \
-             for, or an invite is not in the state the call needs.",
+             for, or an invite is not in the state the call needs. `POST /jobs/{id}/delivered`: the `server_id` sent \
+             is another server's (the daemon's spool belongs to another database).",
         ),
         (
             Code::RateLimited,

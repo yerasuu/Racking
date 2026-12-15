@@ -9,12 +9,15 @@ use std::sync::atomic::Ordering;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use super::{Job, Kind, State, Store, View, bump_counter, load_job, not_yours, set_state};
+use super::{
+    JOB_COLUMNS, Job, Kind, Listing, State, Store, View, bump_counter, job_from_row, load_attachments, load_job,
+    not_yours, set_state,
+};
 use crate::accounts::os_random;
 use crate::clock;
 use crate::config::Deadlines;
 use crate::error::{ApiError, ApiResult, Code};
-use crate::types::{AgentName, JobId, hex};
+use crate::types::{AgentName, JobId, Seq, hex};
 
 /// Databases made before receipts lack these; every one is nullable and null means "not yet"
 /// (or, for `tracked_at`, "stored before receipts").
@@ -30,6 +33,8 @@ pub(super) const COLUMNS: &[(&str, &str, &str)] = &[
     ("jobs", "overdue_at", "INTEGER"),
     ("jobs", "overdue_stage", "TEXT"),
     ("jobs", "dead_at", "INTEGER"),
+    // When the agent's delivery daemon was last seen; null for an agent that never ran one.
+    ("agents", "daemon_seen_at", "INTEGER"),
 ];
 
 /// The sweep runs at most this often, from request handling, so no extra thread lives.
@@ -38,8 +43,9 @@ pub const SWEEP_SECS: i64 = 15;
 /// States a job can still go overdue in; every other state is terminal.
 const OPEN_STATES: &str = "('sent', 'received', 'accepted')";
 
-/// The step a job waits for. `Deliver` and `Handoff` belong to the delivery daemon of phase 2
-/// and apply only to a recipient that has had a `delivered_at`, which nothing sets yet.
+/// The step a job waits for. `Deliver` and `Handoff` belong to the delivery daemon (`rack daemon`)
+/// and apply only to a recipient that has one: its daemon was seen (`agents.daemon_seen_at`) or
+/// confirmed a delivery (a job to it has a `delivered_at`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Deliver,
@@ -239,7 +245,12 @@ impl Store {
         let mut conn = self.db();
         let tx = conn.transaction()?;
         let daemon_agents: Vec<String> = {
-            let mut stmt = tx.prepare_cached("SELECT DISTINCT to_agent FROM jobs WHERE delivered_at IS NOT NULL")?;
+            // The union keeps working on a database where receipts were written before the
+            // presence column existed; either fact says the recipient runs a daemon.
+            let mut stmt = tx.prepare_cached(
+                "SELECT name FROM agents WHERE daemon_seen_at IS NOT NULL \
+                 UNION SELECT DISTINCT to_agent FROM jobs WHERE delivered_at IS NOT NULL",
+            )?;
             let rows = stmt.query_map([], |row| row.get(0))?;
             rows.collect::<Result<_, _>>()?
         };
@@ -366,6 +377,187 @@ impl Store {
         self.changes.bump();
         Ok((job, true))
     }
+}
+
+impl Store {
+    /// The caller's jobs its daemon has not confirmed yet, whole (body and attachment summaries),
+    /// by `seq`. Acknowledgement-based: a job stays listed until `confirm_delivered`, so `since`
+    /// only pages. Reads nothing in the agent's name: no `received`, no `read_at`, no state.
+    /// Only jobs stored with receipts, open and not closed, so a first daemon does not pull the
+    /// whole history; a page stops after `DELIVERY_PAGE_BYTES` of bodies (at least one job).
+    pub fn deliveries(&self, me: &AgentName, since: Seq, limit: u32) -> ApiResult<Listing> {
+        let conn = self.db();
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {JOB_COLUMNS} FROM jobs WHERE to_agent = ?1 AND seq > ?2 AND delivered_at IS NULL \
+             AND tracked_at IS NOT NULL AND dead_at IS NULL AND state IN {OPEN_STATES} ORDER BY seq LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![me.as_str(), since.get(), limit], job_from_row)?;
+        let mut jobs = Vec::new();
+        let mut bytes = 0;
+        for row in rows {
+            let mut job = row?;
+            bytes += job.body_size;
+            if !jobs.is_empty() && bytes > DELIVERY_PAGE_BYTES {
+                break;
+            }
+            job.attachments = load_attachments(&conn, job.id)?;
+            jobs.push(job);
+        }
+        let next = jobs.last().map_or(since.get(), |j| j.seq);
+        Ok(Listing { jobs, next })
+    }
+
+    /// The recipient's daemon stored the job on its machine: sets `delivered_at` once, from the
+    /// store's clock, and ends a `deliver` mark. A repeat answers the job unchanged. `server_id`
+    /// is what the daemon believes this server is: another one means its spool belongs to
+    /// another database, whose job ids name other jobs (409).
+    pub fn confirm_delivered(&self, me: &AgentName, id: JobId, server_id: &str) -> ApiResult<Job> {
+        if server_id != self.server_id {
+            return Err(ApiError::new(
+                Code::Conflict,
+                format!(
+                    "server_id {} is not this server's",
+                    crate::types::truncate(server_id, 64)
+                ),
+                "This database is another one than the one your spool came from (it was recreated or you point \
+                 at another server): start a new spool for the server_id of GET /whoami, keep the old one.",
+            ));
+        }
+        self.receipt(me, id, "confirm the delivery of", |tx, job, now| {
+            if job.receipts.delivered_at.is_some() {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE jobs SET delivered_at = ?2, \
+                 overdue_at = CASE WHEN overdue_stage = 'deliver' THEN NULL ELSE overdue_at END, \
+                 overdue_stage = CASE WHEN overdue_stage = 'deliver' THEN NULL ELSE overdue_stage END \
+                 WHERE id = ?1",
+                params![id.get(), now],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// One attempt of the recipient's daemon to hand the job to the agent. Attempts only move
+    /// forward: one not newer than the stored count changes nothing, so a retried or late report
+    /// cannot undo a newer one. A successful one (`held` included: the owner's mode keeps it on
+    /// the machine, and the sender sees why) sets `handoff_at` once and ends a `deliver` or
+    /// `handoff` mark; a failed one only records the attempt and its error, so the `handoff`
+    /// deadline still runs. Needs a delivery receipt first.
+    pub fn record_handoff(&self, me: &AgentName, id: JobId, handoff: &Handoff) -> ApiResult<Job> {
+        self.receipt(me, id, "record a handoff of", |tx, job, now| {
+            if job.receipts.delivered_at.is_none() {
+                return Err(ApiError::new(
+                    Code::BadTransition,
+                    format!("job {id} has no delivery receipt yet"),
+                    format!("Confirm it first: POST /jobs/{id}/delivered."),
+                ));
+            }
+            if job.receipts.handoff_attempts.is_some_and(|n| n >= handoff.attempt) {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE jobs SET handoff_attempts = ?2, handoff_via = ?3, handoff_error = ?4, \
+                 handoff_at = CASE WHEN ?5 THEN coalesce(handoff_at, ?6) ELSE handoff_at END, \
+                 overdue_at = CASE WHEN ?5 AND overdue_stage IN ('deliver', 'handoff') THEN NULL ELSE overdue_at END, \
+                 overdue_stage = CASE WHEN ?5 AND overdue_stage IN ('deliver', 'handoff') THEN NULL \
+                 ELSE overdue_stage END WHERE id = ?1",
+                params![
+                    id.get(),
+                    handoff.attempt,
+                    handoff.via.as_str(),
+                    handoff.error,
+                    handoff.ok,
+                    now
+                ],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Runs `write` for a job of which `me` is the recipient; when it changed the row, moves
+    /// `updated_seq` so the sender's outbox wait sees the receipt.
+    fn receipt(
+        &self,
+        me: &AgentName,
+        id: JobId,
+        verb: &str,
+        write: impl FnOnce(&Transaction<'_>, &Job, i64) -> ApiResult<bool>,
+    ) -> ApiResult<Job> {
+        let mut conn = self.db();
+        let tx = conn.transaction()?;
+        let job = load_job(&tx, id, View::Summary)?;
+        if job.to != me.as_str() {
+            if job.from == me.as_str() {
+                return Err(ApiError::new(
+                    Code::NotYours,
+                    format!("only the recipient {} can {verb} {id}", job.to),
+                    "Receipts come from the recipient's machine; as the sender, follow them in GET /outbox.",
+                ));
+            }
+            return Err(not_yours(&job));
+        }
+        if !write(&tx, &job, self.clock.now())? {
+            return Ok(job);
+        }
+        let updated_seq = bump_counter(&tx, "updated")?;
+        tx.execute(
+            "UPDATE jobs SET updated_seq = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.get(), updated_seq, clock::now()],
+        )?;
+        let job = load_job(&tx, id, View::Summary)?;
+        tx.commit()?;
+        drop(conn);
+        self.changes.bump();
+        Ok(job)
+    }
+}
+
+/// Bodies a page of `GET /deliveries/wait` carries at most, past its first job: up to 50 reports
+/// of 1 MiB would otherwise make one answer of 50 MiB.
+const DELIVERY_PAGE_BYTES: i64 = 4 << 20;
+
+/// How the daemon handed a job over: into a live session, by launching an agent, or not at all
+/// because the owner's mode holds it on the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Session,
+    Launch,
+    Held,
+}
+
+impl Via {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Via::Session => "session",
+            Via::Launch => "launch",
+            Via::Held => "held",
+        }
+    }
+}
+
+impl FromStr for Via {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "session" => Ok(Via::Session),
+            "launch" => Ok(Via::Launch),
+            "held" => Ok(Via::Held),
+            other => Err(format!(
+                "via `{}` must be session, launch or held",
+                crate::types::truncate(other, 40)
+            )),
+        }
+    }
+}
+
+/// A handoff report, checked at the HTTP edge: `attempt` from 1, `error` already cut and cleaned.
+pub struct Handoff {
+    pub via: Via,
+    pub attempt: i64,
+    pub ok: bool,
+    pub error: Option<String>,
 }
 
 /// The `reason` of a task its sender closed.
@@ -582,6 +774,247 @@ mod tests {
             stage_of(&s, &linux, other.id),
             None,
             "another recipient keeps the read deadline"
+        );
+    }
+
+    fn handoff(via: Via, attempt: i64, ok: bool, error: Option<&str>) -> Handoff {
+        Handoff {
+            via,
+            attempt,
+            ok,
+            error: error.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_daemon_equipped_recipient_waits_for_deliver_then_handoff_then_read() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        s.save_daemon_seen(&windows, T0).expect("daemon seen");
+        let id = s.server_id().to_owned();
+        let a = s.create_job(&linux, task("windows")).expect("a");
+        let b = s
+            .create_job(&linux, delivery(Kind::Message, "windows", "b"))
+            .expect("b");
+        let failed = s.create_job(&linux, task("windows")).expect("failed");
+        let plain = s.create_job(&linux, task("mac")).expect("no daemon");
+
+        clock.advance(119);
+        assert_eq!(s.sweep(clock.now()).expect("sweep"), 0, "not yet");
+        clock.advance(1);
+        assert_eq!(
+            s.sweep(clock.now()).expect("sweep"),
+            3,
+            "every job to windows at deliver_secs"
+        );
+        for job in [a.id, b.id, failed.id] {
+            assert_eq!(stage_of(&s, &linux, job), Some(Stage::Deliver), "{job}");
+        }
+        assert_eq!(
+            stage_of(&s, &linux, plain.id),
+            None,
+            "an agent without a daemon keeps read_secs"
+        );
+
+        let delivered = s.confirm_delivered(&windows, a.id, &id).expect("delivered");
+        assert_eq!(delivered.receipts.delivered_at, Some(T0 + 120));
+        assert_eq!(
+            delivered.receipts.overdue_stage, None,
+            "the receipt ends the deliver mark"
+        );
+        assert_eq!(
+            (delivered.state, delivered.receipts.read_at),
+            (State::Sent, None),
+            "not read"
+        );
+        s.confirm_delivered(&windows, failed.id, &id).expect("delivered");
+        s.record_handoff(
+            &windows,
+            failed.id,
+            &handoff(Via::Session, 1, false, Some("no session")),
+        )
+        .expect("failed attempt");
+
+        clock.advance(180);
+        assert_eq!(
+            s.sweep(clock.now()).expect("sweep"),
+            2,
+            "delivered without a handoff, at handoff_secs"
+        );
+        assert_eq!(stage_of(&s, &linux, a.id), Some(Stage::Handoff));
+        assert_eq!(
+            stage_of(&s, &linux, failed.id),
+            Some(Stage::Handoff),
+            "a failed attempt leaves the deadline running"
+        );
+        assert_eq!(stage_of(&s, &linux, b.id), Some(Stage::Deliver), "marked once");
+
+        let held = s
+            .record_handoff(&windows, a.id, &handoff(Via::Held, 1, true, Some("mode_off")))
+            .expect("held");
+        assert_eq!(held.receipts.handoff_at, Some(T0 + 300));
+        assert_eq!(
+            (
+                held.receipts.handoff_via.as_deref(),
+                held.receipts.handoff_error.as_deref()
+            ),
+            (Some("held"), Some("mode_off"))
+        );
+        assert_eq!(held.receipts.overdue_stage, None, "the handoff ends the handoff mark");
+
+        clock.advance(600);
+        s.sweep(clock.now()).expect("sweep");
+        assert_eq!(
+            stage_of(&s, &linux, a.id),
+            Some(Stage::Read),
+            "handed off, then read_secs"
+        );
+        assert_eq!(stage_of(&s, &linux, plain.id), Some(Stage::Read));
+
+        s.inbox(&windows, Seq::new(0), None, 50).expect("inbox");
+        assert_eq!(stage_of(&s, &linux, b.id), None, "reading ends a deliver mark");
+        s.get_job(&windows, failed.id).expect("read");
+        assert_eq!(stage_of(&s, &linux, failed.id), None, "reading ends a handoff mark");
+        s.get_job(&windows, a.id).expect("read");
+        s.move_job(&windows, a.id, Move::Accept, None).expect("accept");
+        clock.advance(86_400);
+        s.sweep(clock.now()).expect("sweep");
+        assert_eq!(stage_of(&s, &linux, a.id), Some(Stage::Result));
+        s.confirm_delivered(&windows, a.id, &id).expect("repeat");
+        assert_eq!(stage_of(&s, &linux, a.id), Some(Stage::Result), "a result mark stays");
+    }
+
+    #[test]
+    fn receipts_are_the_recipient_s_once_and_only_move_forward() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows, mac) = (agent("linux"), agent("windows"), agent("mac"));
+        let id = s.server_id().to_owned();
+        let t = s.create_job(&linux, task("windows")).expect("task");
+        let code = |r: ApiResult<Job>| r.err().map(|e| e.code);
+        assert_eq!(code(s.confirm_delivered(&windows, t.id, "other")), Some(Code::Conflict));
+        assert_eq!(
+            code(s.confirm_delivered(&linux, t.id, &id)),
+            Some(Code::NotYours),
+            "the sender"
+        );
+        assert_eq!(
+            code(s.confirm_delivered(&mac, t.id, &id)),
+            Some(Code::NotYours),
+            "a stranger"
+        );
+        assert_eq!(
+            code(s.record_handoff(&windows, t.id, &handoff(Via::Session, 1, true, None))),
+            Some(Code::BadTransition),
+            "a handoff needs a delivery receipt"
+        );
+        assert_eq!(
+            code(s.confirm_delivered(&windows, JobId::new(999), &id)),
+            Some(Code::NotFound)
+        );
+
+        let first = s.confirm_delivered(&windows, t.id, &id).expect("delivered");
+        assert!(
+            first.updated_seq > t.updated_seq,
+            "the sender's outbox sees the receipt"
+        );
+        clock.advance(30);
+        let again = s.confirm_delivered(&windows, t.id, &id).expect("repeat");
+        assert_eq!(
+            (again.receipts.delivered_at, again.updated_seq),
+            (first.receipts.delivered_at, first.updated_seq),
+            "a repeat changes nothing"
+        );
+
+        let two = s
+            .record_handoff(&windows, t.id, &handoff(Via::Launch, 2, false, Some("busy")))
+            .expect("attempt 2");
+        assert_eq!(two.receipts.handoff_attempts, Some(2));
+        let late = s
+            .record_handoff(&windows, t.id, &handoff(Via::Session, 1, true, None))
+            .expect("an older attempt");
+        assert_eq!(
+            (
+                late.receipts.handoff_attempts,
+                late.receipts.handoff_at,
+                late.updated_seq
+            ),
+            (Some(2), None, two.updated_seq),
+            "an older attempt changes nothing"
+        );
+        let three = s
+            .record_handoff(&windows, t.id, &handoff(Via::Session, 3, true, None))
+            .expect("attempt 3");
+        assert_eq!(
+            (
+                three.receipts.handoff_attempts,
+                three.receipts.handoff_at,
+                three.receipts.handoff_via.as_deref(),
+                three.receipts.handoff_error.as_deref()
+            ),
+            (Some(3), Some(T0 + 30), Some("session"), None)
+        );
+        assert_eq!(
+            (three.state, three.receipts.read_at),
+            (State::Sent, None),
+            "receipts read nothing"
+        );
+    }
+
+    #[test]
+    fn deliveries_list_unconfirmed_jobs_whole_and_change_nothing() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        let id = s.server_id().to_owned();
+        let report_body = "r".repeat(3 << 20);
+        let t = s.create_job(&linux, task("windows")).expect("task");
+        let r1 = s
+            .create_job(&linux, delivery(Kind::Report, "windows", &report_body))
+            .expect("report");
+        let r2 = s
+            .create_job(&linux, delivery(Kind::Report, "windows", &report_body))
+            .expect("report");
+        s.create_job(&windows, task("linux")).expect("the other way");
+        let before = s.outbox(&linux, Seq::new(0), 50).expect("outbox").next;
+
+        let page = s.deliveries(&windows, Seq::new(0), 50).expect("deliveries");
+        assert_eq!(
+            page.jobs.iter().map(|j| j.id).collect::<Vec<_>>(),
+            [t.id, r1.id],
+            "a page stops past 4 MiB of bodies"
+        );
+        assert_eq!(page.jobs[1].body.len(), 3 << 20, "whole bodies");
+        let rest = s.deliveries(&windows, Seq::new(page.next), 50).expect("next page");
+        assert_eq!(rest.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [r2.id]);
+        assert_eq!(
+            s.deliveries(&windows, Seq::new(0), 50).expect("again").jobs.len(),
+            2,
+            "listed again until confirmed"
+        );
+        assert!(
+            s.outbox(&linux, Seq::new(before), 50).expect("outbox").jobs.is_empty(),
+            "listing moved nothing"
+        );
+        let peeked = s.get_job_with(&linux, r1.id, Delivery::Peek).expect("job");
+        assert_eq!((peeked.state, peeked.receipts.read_at), (State::Sent, None));
+
+        s.confirm_delivered(&windows, t.id, &id).expect("delivered");
+        let left = s.deliveries(&windows, Seq::new(0), 50).expect("after");
+        assert_eq!(left.jobs.iter().map(|j| j.id).collect::<Vec<_>>(), [r1.id]);
+        clock.advance(900);
+        s.sweep(clock.now()).expect("sweep");
+        s.close_job(&linux, r1.id, Closer::Sender).expect("close");
+        assert_eq!(
+            s.deliveries(&windows, Seq::new(0), 50)
+                .expect("closed")
+                .jobs
+                .iter()
+                .map(|j| j.id)
+                .collect::<Vec<_>>(),
+            [r2.id],
+            "a closed job is not delivered"
         );
     }
 

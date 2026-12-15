@@ -88,6 +88,11 @@ pub const COMMANDS: &[Command] = &[
         "experimental: like watch, into a Claude Code session's inbox socket",
         None
     ),
+    command!(
+        "daemon",
+        "per machine, user level: store every job sent to this agent locally and confirm its delivery",
+        None
+    ),
     command!("show", "show one job in full", Some("racking_show")),
     command!(
         "thread",

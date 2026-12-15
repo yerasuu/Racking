@@ -289,6 +289,9 @@ pub struct Agent {
     /// `main` or `worker`, from the server config; absent from servers before roles.
     #[serde(default)]
     pub role: Option<String>,
+    /// Whether its delivery daemon (`rack daemon`) is running; false from servers before it.
+    #[serde(default)]
+    pub daemon: bool,
 }
 
 #[derive(Deserialize)]
@@ -311,6 +314,8 @@ pub struct Client {
     auth: String,
     /// `rack_version` sent as `X-Rack-Version` (with `X-Rack-Os`) on every request, once set.
     version: Option<String>,
+    /// `X-Rack-Client` sent on every request once set: `daemon` for `rack daemon`.
+    label: Option<&'static str>,
 }
 
 impl Client {
@@ -331,6 +336,7 @@ impl Client {
             base,
             auth: format!("Bearer {token}"),
             version: None,
+            label: None,
         })
     }
 
@@ -342,9 +348,23 @@ impl Client {
         self
     }
 
-    /// The headers every request carries: the token and, once `identified`, version and OS.
+    /// Makes every request carry `X-Rack-Client: label`. The server keeps the delivery daemon's
+    /// requests (`daemon`) apart from the agent's own and lets only them read `/deliveries/wait`;
+    /// a label, not a credential.
+    #[must_use]
+    pub fn labelled(mut self, label: &'static str) -> Self {
+        self.label = Some(label);
+        self
+    }
+
+    /// The headers every request carries: the token, the label once `labelled`, and once
+    /// `identified` version and OS.
     fn headers<B>(&self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         let req = req.header("Authorization", &self.auth);
+        let req = match self.label {
+            Some(label) => req.header("X-Rack-Client", label),
+            None => req,
+        };
         match &self.version {
             Some(v) => req
                 .header("X-Rack-Version", v)

@@ -117,6 +117,9 @@ pub fn agent_line(a: &Agent) -> String {
     if let Some(os) = &a.os {
         let _ = write!(line, ", {os}");
     }
+    if a.daemon {
+        line.push_str(", daemon running");
+    }
     if !a.capabilities.is_empty() {
         let _ = write!(line, " [{}]", a.capabilities.join(", "));
     }
@@ -268,6 +271,8 @@ mod tests {
         assert_eq!(agent_line(&now), "mac online now");
         let main = agent(serde_json::json!({"name": "linux", "online": true, "idle_secs": 0, "role": "main"}));
         assert_eq!(agent_line(&main), "linux [main] online now");
+        let served = agent(serde_json::json!({"name": "w1", "online": false, "idle_secs": null, "daemon": true}));
+        assert_eq!(agent_line(&served), "w1 offline, never seen, daemon running");
         assert_eq!(
             (ago(59), ago(60), ago(7200), ago(200_000)),
             ("59s".into(), "1 min".into(), "2 h".into(), "2 d".into())

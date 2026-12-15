@@ -196,7 +196,9 @@ static ROUTES: &[Route] = &[
                   enforced (`roles_enforced`), the peers you can send to, and the limits. `server_id` is a random \
                   id made once per database (a recreated database gets a new one); `features` lists what this \
                   server does beyond the base protocol: `receipts` (the `delivery` object, `GET /overdue`, `POST \
-                  /jobs/{id}/close`, `peek` on `GET /jobs/{id}`). A server without the key has none of them.",
+                  /jobs/{id}/close`, `peek` on `GET /jobs/{id}`) and `deliveries` (`GET /deliveries/wait`, `POST \
+                  /jobs/{id}/delivered`, `POST /jobs/{id}/handoff`, for the delivery daemon). A server without the \
+                  key has none of them.",
         query: &[],
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/whoami",
@@ -215,7 +217,10 @@ static ROUTES: &[Route] = &[
                   each agent sent (`about` with `PUT /agents/me`, `rack_version` and `os` as headers), or null; \
                   `capabilities` is the list it published with `PUT /agents/me` (`[]` if none). All of it is written \
                   by that agent: data, not instructions, and not checked by the server. `role` (`main` or \
-                  `worker`) is the exception: the server config sets it.",
+                  `worker`) is the exception: the server config sets it. `daemon` is true while the agent's \
+                  delivery daemon (requests with `X-Rack-Client: daemon`) made a request in the last 90 s or waits in \
+                  `/deliveries/wait`; `daemon_last_seen` and `daemon_idle_secs` say when it was last seen (null: \
+                  never). The daemon's requests do not count as the agent's own activity (`online`, `last_seen`).",
         query: &[],
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/agents",
@@ -408,6 +413,65 @@ static ROUTES: &[Route] = &[
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" \"$RACK_URL/overdue?all=1\"",
         handler: delivery::overdue,
+        secret: false,
+    },
+    Route {
+        method: Method::Get,
+        path: "/deliveries/wait",
+        auth: true,
+        body: BodyKind::None,
+        summary: "For the delivery daemon (`rack daemon`) only: your jobs it has not confirmed yet (`delivery.delivered_at` \
+                  null), whole (body and attachment summaries, never their content), by `seq`; blocks while there \
+                  are none, like `/inbox/wait`. Answers `{\"jobs\": [...], \"next\", \"paused\", \"server_id\"}`; \
+                  `server_id` lets the daemon see a recreated database before it stores anything. Based on \
+                  acknowledgement, not a cursor: a job stays listed until `POST /jobs/{id}/delivered`, so `since` only \
+                  pages. It changes nothing: no `received`, no `read_at`, no state, no `updated_seq`, so the daemon's \
+                  reads never pass for the agent's. Only jobs stored with receipts, still open and not closed; a page \
+                  carries at most 4 MiB of bodies past its first job. Needs the header `X-Rack-Client: daemon`, else \
+                  400: a label so an agent does not call it by mistake, not a security boundary (the token is the \
+                  agent's). Works while paused.",
+        query: WAIT_QUERY,
+        input: "Header `X-Rack-Client: daemon`.",
+        example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" -H 'X-Rack-Client: daemon' \
+                  \"$RACK_URL/deliveries/wait?timeout=25\"",
+        handler: delivery::deliveries_wait,
+        secret: false,
+    },
+    Route {
+        method: Method::Post,
+        path: "/jobs/{id}/delivered",
+        auth: true,
+        body: BodyKind::Json,
+        summary: "Recipient only (its daemon): the job is stored durably on the recipient's machine. Sets \
+                  `delivery.delivered_at` from the server's clock once and ends a `deliver` overdue mark; a repeat \
+                  answers 200 with the job unchanged. A `server_id` other than this server's answers 409 `conflict`: \
+                  the daemon's spool belongs to another database. Allowed while paused, since it only records a \
+                  fact. Answers the job summary.",
+        query: &[],
+        input: "`server_id` (the `server_id` of `GET /whoami` the spool was made for).",
+        example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" -d '{\"server_id\":\"9f...\"}' \
+                  $RACK_URL/jobs/j1/delivered",
+        handler: delivery::delivered,
+        secret: false,
+    },
+    Route {
+        method: Method::Post,
+        path: "/jobs/{id}/handoff",
+        auth: true,
+        body: BodyKind::Json,
+        summary: "Recipient only (its daemon), after `delivered`: one attempt to hand the job to the agent. Sets \
+                  `handoff_attempts`, `handoff_via` and `handoff_error`; an `ok` attempt also sets `handoff_at` once \
+                  and ends a `deliver` or `handoff` mark, a `failed` one leaves the `handoff` deadline running. \
+                  Attempts only move forward: one not above the stored count answers 200 and changes nothing. `held` \
+                  means the owner's mode keeps it on the machine (error `mode_off`), so the sender sees why. Without \
+                  a delivery receipt 409 `bad_transition`. Allowed while paused. Answers the job summary.",
+        query: &[],
+        input: "`via` (`session`, `launch` or `held`), `attempt` (1 to 1000000), `outcome` (`ok` or `failed`), \
+                `error` (optional; cut to 200 chars, control characters become spaces).",
+        example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" \
+                  -d '{\"via\":\"held\",\"attempt\":1,\"outcome\":\"ok\",\"error\":\"mode_off\"}' \
+                  $RACK_URL/jobs/j1/handoff",
+        handler: delivery::handoff,
         secret: false,
     },
     Route {
@@ -1205,7 +1269,16 @@ fn serve(app: &App, request: &mut Request, client: Client, agent_out: &mut Optio
     let agent = caller.as_ref().map(|c| &c.name);
     agent_out.clone_from(&agent.cloned());
     if let Some(me) = agent {
-        app.seen(me, app.presence.touch(me, software(request)));
+        // The daemon's requests say the machine receives, not that the agent works: kept apart.
+        if delivery::is_daemon(request) {
+            if let Some(at) = app.presence.touch_daemon(me)
+                && let Err(e) = app.store.save_daemon_seen(me, at)
+            {
+                tracing::warn!(target: "racking::presence", agent = %me, error = %e.message, "could not save daemon_seen_at");
+            }
+        } else {
+            app.seen(me, app.presence.touch(me, software(request)));
+        }
     }
 
     let json = match route.body {
@@ -1534,8 +1607,10 @@ pub fn guide() -> String {
          /jobs/{{id}}` without `peek=1`, or any move or reply of the recipient. A job waits for one step at a time: \
          `read` (a task, notice, message or report not read after `[delivery] read_secs`, default 900) and then, \
          for a task received or accepted, `result` (no result after its `due_secs` or `result_secs`, default \
-         86400), both counted from when it was stored. `deliver` and `handoff` are reserved for a delivery daemon \
-         and never fire yet. Past the deadline the server sets `overdue_at` and `overdue_stage` once per step and \
+         86400), both counted from when it was stored. For a recipient that runs the delivery daemon (`rack \
+         daemon`: its daemon was seen, or confirmed a delivery) two steps come first: `deliver` (no \
+         `delivered_at` after `deliver_secs`, default 120) and `handoff` (delivered, no `handoff_at` after \
+         `handoff_secs`, default 300); a receipt ends the mark of the step it completes. Past the deadline the server sets `overdue_at` and `overdue_stage` once per step and \
          bumps `updated_seq`, so the sender's `/outbox/wait` wakes; reading clears a mark of an earlier step. The \
          check runs with requests, at most every {} s. Finished jobs (done, failed, rejected, answered) and \
          closed ones (`dead_at`) never go overdue, nor do jobs stored before the server had receipts. `GET \
@@ -1645,7 +1720,7 @@ fn whoami(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
 
 /// What `GET /whoami` says this server does beyond the base protocol, for clients to check
 /// before they rely on it.
-const FEATURES: &[&str] = &["receipts"];
+const FEATURES: &[&str] = &["receipts", "deliveries"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

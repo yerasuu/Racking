@@ -1,6 +1,7 @@
 //! `rack`: command-line client for a Racking server. Output is short, one line
 //! per job, so agents can read it cheaply.
 
+mod daemon;
 mod listen;
 mod mode_cmd;
 mod pairing;
@@ -71,6 +72,10 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack listen [--socket PATH] [--once] [--timeout SECS]
                                                  experimental: like watch, but each batch goes into a
                                                  Claude Code session's inbox socket and wakes it
+  rack daemon [--spool DIR] [--once] [--timeout SECS]
+                                                 per machine, user level: store every job sent to this
+                                                 agent in a local spool and confirm its delivery; run
+                                                 by a service manager (systemd user unit)
   rack show JOB
   rack thread JOB [--full] [--limit N] [--after CURSOR]
                                                  the whole conversation JOB belongs to, oldest first
@@ -316,6 +321,7 @@ fn run(all_args: &[String]) -> Result<()> {
         "wait" => wait(&connect()?, rest, &state_path()?),
         "watch" => watch(rest, &state_path()?),
         "listen" => listen(&connect()?, rest, &state_path()?),
+        "daemon" => daemon(rest),
         "show" => show(&connect()?, rest),
         "thread" => thread(&connect()?, rest),
         "search" => search(&connect()?, rest),
@@ -876,6 +882,30 @@ fn watch_with(
         sink,
         cursor,
         poll: watch::poll_interval(),
+    }
+    .run()
+}
+
+fn daemon(args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &["spool", "timeout"], &["once"])?;
+    opts.positionals(0, "no arguments besides options")?;
+    let config_dir = config::default_dir()?;
+    let spool = opts
+        .value("spool")
+        .map_or_else(|| config_dir.join("spool"), PathBuf::from);
+    let client = connect()?.labelled("daemon");
+    daemon::Daemon {
+        client: &client,
+        config_dir: &config_dir,
+        spool_root: &spool,
+        mode: if opts.flag("once") {
+            daemon::Mode::Once
+        } else {
+            daemon::Mode::Forever
+        },
+        deadline: opts
+            .number("timeout")?
+            .map(|s| Instant::now() + Duration::from_secs(s.unsigned_abs())),
     }
     .run()
 }

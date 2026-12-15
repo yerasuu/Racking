@@ -132,26 +132,42 @@ Only the recipient moves a task forward. The sender can `cancel` while the state
 | Field | Set when |
 |---|---|
 | `read_at` | The recipient's first read: an `/inbox` or `/inbox/wait` answer that delivers the notice, message or report, `GET /jobs/{id}` without `peek=1`, or any move (`receive`, `accept`, `reject`) or reply of the recipient. Listing a task in `/inbox` does not read it. Peeks (`/inbox?peek=1`, `GET /jobs/{id}?peek=1`, threads, search) never set it. `received` keeps its old meaning unchanged. |
-| `overdue_at`, `overdue_stage` | The job passed the deadline of the step it waits for (below). Set once per step; reading clears a mark of `deliver`, `handoff` or `read`, a `result` mark stays. |
+| `overdue_at`, `overdue_stage` | The job passed the deadline of the step it waits for (below). Set once per step; reading clears a mark of `deliver`, `handoff` or `read`, a `result` mark stays. A delivery receipt clears a `deliver` mark, a successful handoff a `deliver` or `handoff` mark. |
 | `dead_at` | The job was closed with `POST /jobs/{id}/close`. |
-| `delivered_at`, `handoff_at`, `handoff_via` (`session`, `launch` or `held`), `handoff_attempts`, `handoff_error` | Reserved for the per-machine delivery daemon (decision #92, phase 2). Nothing sets them yet; no route takes them. |
+| `delivered_at` | The recipient's delivery daemon stored the job on its machine and confirmed it (`POST /jobs/{id}/delivered`, below). Server clock, set once. |
+| `handoff_attempts`, `handoff_via` (`session`, `launch` or `held`), `handoff_error` | The latest attempt of the daemon to hand the job to the agent (`POST /jobs/{id}/handoff`). `held`: the owner's mode (`off`) keeps it on the machine, `handoff_error` `mode_off`. |
+| `handoff_at` | The first successful attempt (`held` included). A failed one leaves it null. |
 
 A job waits for one step at a time, counted from when it was stored, on the server's clock:
 
 | Stage | Applies to | Deadline (`[delivery]`) |
 |---|---|---|
-| `deliver` | A job not read, to a recipient that has had a `delivered_at` at least once | `deliver_secs`, 120. Never fires in phase 1. |
-| `handoff` | The same, delivered but not handed off | `handoff_secs`, 300. Never fires in phase 1. |
+| `deliver` | A job not read and not delivered, to a recipient that has a daemon | `deliver_secs`, 120 |
+| `handoff` | The same, delivered but not handed off | `handoff_secs`, 300 |
 | `read` | A task, notice, message or report not read | `read_secs`, 900 |
 | `result` | A task `received` or `accepted` | the task's `due_secs`, else `result_secs`, 86400 |
 
 Past the deadline the server sets `overdue_at` and `overdue_stage` and bumps `updated_seq`, so the sender's `/outbox/wait` wakes. The check runs lazily with requests, at most once every 15 s, so a mark can come up to 15 s (plus the time to the next request) late. Never overdue: finished jobs (`done`, `failed`, `rejected`, `answered`), closed ones (`dead_at`), comments and results, a delivered notice, message or report (it waits for nothing more; one with `expects_reply` is not timed), and jobs stored before the server had receipts (they have no stored start time; see Compatibility).
 
+A recipient **has a daemon** once its daemon has been seen (`agents.daemon_seen_at`, set by any request with `X-Rack-Client: daemon`) or has confirmed a delivery (a job to it has a `delivered_at`). An agent that never ran one keeps the `read` and `result` deadlines only, as before. One that stopped running its daemon keeps the daemon's deadlines: a job not delivered within `deliver_secs` is exactly what the sender should see.
+
 `GET /overdue` lists the caller's sent jobs that are overdue and still open, as summaries (`id`, `kind`, `from`, `to`, `title`, `state`, `stage`, `overdue_at`, `age_secs`); `all=1` lists every agent's, for admin and main agents only (else `403 not_allowed`).
 
 `POST /jobs/{id}/close` gives up on an overdue job. Only its sender, an admin agent or the main agent may (anyone else: `403 not_yours`), and only once it is overdue (else `409 bad_transition`). A task becomes `failed` with `reason` `abandoned`: it no longer counts in `open_tasks_per_pair` or in a worker's `max_open_jobs` (which counts the tasks it has `accepted`), and a late result is refused. A notice, message or report keeps its state. Both get `dead_at`. Closing again answers 200 with the job unchanged. Every close goes to the audit log as `close_job`.
 
-**Compatibility.** `GET /whoami` carries `server_id` (random, made once per database) and `features: ["receipts"]`. A client that needs receipts checks the feature: `rack overdue`, `rack close` and their MCP tools say plainly that an older server lacks them and exit 1. Older clients ignore the `delivery` and `due_secs` keys (they parse jobs without denying unknown fields), never see a new `state`, and work as before: the new server only adds the read and result deadlines on what they send. A database from before receipts gains the columns, all null, at start; its jobs keep working and never go overdue.
+### Delivery daemon
+
+`rack daemon` (decision #92, phase 2a) runs per machine, at user level, and makes sure every job sent to its agent reaches the machine and stays there, with no agent involved. It uses the agent's own token and labels every request `X-Rack-Client: daemon`. The label is not a security boundary (anyone with the token can send it); it keeps an agent from reading the daemon's route by mistake, and keeps the daemon's requests apart in presence.
+
+- `GET /deliveries/wait?since=&timeout=&limit=` needs the label (else `400 bad_request`) and answers `{"jobs": [...], "next", "paused", "server_id"}`: the caller's jobs with `delivered_at` null, whole (`View` of `GET /jobs/{id}`: body and attachment summaries, never their content), by `seq`. Only jobs stored with receipts (`tracked_at`), still `sent`, `received` or `accepted`, and not closed, so a first daemon does not pull the whole history. It long-polls like `/inbox/wait` (timeout 25 default, 55 max) and is based on acknowledgement, not a cursor: a job stays listed until it is confirmed, and `since` only pages. A page carries at most 4 MiB of bodies past its first job. It changes nothing: no `received`, no `read_at`, no state, no `updated_seq`. While paused it still answers, with `"paused": true`.
+- `POST /jobs/{id}/delivered` with `{"server_id"}`: recipient only (`403 not_yours` for anyone else). A `server_id` that is not this server's answers `409 conflict`: the daemon's spool belongs to another database, whose job ids name other jobs. Sets `delivered_at` from the server's clock (the body takes no time: unknown fields answer `400`) and clears a `deliver` mark; a repeat answers `200` with the job unchanged. Answers the job summary.
+- `POST /jobs/{id}/handoff` with `{"via": "session"|"launch"|"held", "attempt": 1..1000000, "outcome": "ok"|"failed", "error"?}`: recipient only, after `delivered` (else `409 bad_transition`). Attempts only move forward: an attempt not above the stored `handoff_attempts` answers `200` and changes nothing. Otherwise it stores the attempt, `via` and `error` (cut to 200 chars, control characters turned into spaces, empty means null); `ok` also sets `handoff_at` once and clears a `deliver` or `handoff` mark. Phase 2a only sends `held` (mode `off`, error `mode_off`, outcome `ok`).
+
+Both confirmations move `updated_seq`, so the sender's `/outbox/wait` wakes, and are allowed while the server is paused, since they only record facts and act on nothing. They take `Idempotency-Key` like any `POST`, and count against the 64 requests in flight.
+
+The daemon writes each job into its spool (`<config dir>/spool/<server_id>/<job id>.json`, temp file, fsync, rename, fsync of the directory) before it confirms it, so a crash leaves the job either still listed or already stored; a job found in the spool is only confirmed again. Spooled jobs are kept until the server says they are closed, or 30 days (`rack help daemon`).
+
+**Compatibility.** `GET /whoami` carries `server_id` (random, made once per database) and `features: ["receipts", "deliveries"]` (`deliveries`: the three routes above). A client that needs receipts checks the feature: `rack overdue`, `rack close` and their MCP tools say plainly that an older server lacks them and exit 1. Older clients ignore the `delivery` and `due_secs` keys (they parse jobs without denying unknown fields), never see a new `state`, and work as before: the new server only adds the read and result deadlines on what they send. A database from before receipts gains the columns, all null, at start; its jobs keep working and never go overdue.
 
 ### Attachment
 
@@ -278,8 +294,10 @@ The cursor is opaque text (today `created_at.id`); pages stay stable while new j
 | `rack_version`, `os` | string or null | 1 to 40 of `A-Za-z0-9._-` and spaces, from the `X-Rack-Version` and `X-Rack-Os` headers (below). |
 | `about` | string or null | Up to 200 chars on one line, set by the agent itself. |
 | `capabilities` | string[] | What the agent says it has, e.g. `windows`, `nvidia`, `intel-gpu`, `kb`, `docker`: up to 16 names of 1 to 32 of `a-z0-9._-`, lowercased, repeats kept once. `[]` when none was published. |
+| `daemon` | boolean | True while the agent's delivery daemon (requests with `X-Rack-Client: daemon`) made a request in the last 90 s or waits in `/deliveries/wait`. |
+| `daemon_last_seen`, `daemon_idle_secs` | string or null, integer or null | When the daemon was last seen, as `last_seen` and `idle_secs`; null if never. Kept in memory and written to `agents.daemon_seen_at` at once the first time, then at most once a minute. |
 
-Any request with a valid token counts as activity, a blocked wait included. Any request may also carry `X-Rack-Version: 0.1.0` and `X-Rack-Os: linux`; the service records them as the caller's `rack_version` and `os`, and ignores a missing or invalid value (over 40 chars or outside the charset) without failing the request. `rack` and `racking-mcp` send both on every request, so presence costs no extra request. `last_seen`, `rack_version` and `os` are kept in memory and written to the database at most once a minute per agent, so presence costs no write per request; a server restart forgets at most the last minute. `PUT /agents/me` with `{"about", "rack_version", "os", "capabilities"}` sets the caller's own entry (clients use it for `about` and `capabilities`), never another agent's: a field left out or null is kept, an empty string clears it, `capabilities` replaces the whole list and `[]` clears it, and the answer is the entry. `rack_version`, `os`, `about` and `capabilities` are written by that agent: data, like a job body. The service checks only their shape, never whether they are true. Tokens and the `admin` flag are never shown.
+Any request with a valid token counts as activity, a blocked wait included, except the delivery daemon's (`X-Rack-Client: daemon`): it says the machine receives, not that the agent works, so it moves only the `daemon` fields. Any request may also carry `X-Rack-Version: 0.1.0` and `X-Rack-Os: linux`; the service records them as the caller's `rack_version` and `os`, and ignores a missing or invalid value (over 40 chars or outside the charset) without failing the request. `rack` and `racking-mcp` send both on every request, so presence costs no extra request. `last_seen`, `rack_version` and `os` are kept in memory and written to the database at most once a minute per agent, so presence costs no write per request; a server restart forgets at most the last minute. `PUT /agents/me` with `{"about", "rack_version", "os", "capabilities"}` sets the caller's own entry (clients use it for `about` and `capabilities`), never another agent's: a field left out or null is kept, an empty string clears it, `capabilities` replaces the whole list and `[]` clears it, and the answer is the entry. `rack_version`, `os`, `about` and `capabilities` are written by that agent: data, like a job body. The service checks only their shape, never whether they are true. Tokens and the `admin` flag are never shown.
 
 ## LAN only
 
@@ -299,8 +317,8 @@ All need the Bearer token, except `GET /` and `GET /help` (they show no data) an
 | `POST /join` | Redeem a pairing code: `{"code", "name"?, "os"?, "rack_version"?}`. Answers the new agent's `token` (once) and the `fingerprint`; the agent is pending. |
 | `GET /join/status` | With the joiner's token: `pending`, `confirmed` or `denied`; `timeout` blocks while pending. |
 | `GET /agent-links` | The agents you are linked with (see Linking). |
-| `GET /whoami` | `{"agent": "linux", "role": "main", "roles_enforced": true, "admin": true, "paused": false, "peers": ["windows"], "limits": {...}, "quota": {"used", "limit"}, "server_id": "...", "features": ["receipts"]}`. `peers` are the agents you may send to. `limits` has `file_bytes` (one `PUT`), `upload_file_bytes`, `upload_chunk_bytes` and `job_file_bytes` among the rest. |
-| `GET /agents` | Every agent with `role` (from the server config), `online`, `last_seen`, `idle_secs`, `rack_version`, `os`, `about`, `capabilities` (see Presence). |
+| `GET /whoami` | `{"agent": "linux", "role": "main", "roles_enforced": true, "admin": true, "paused": false, "peers": ["windows"], "limits": {...}, "quota": {"used", "limit"}, "server_id": "...", "features": ["receipts", "deliveries"]}`. `peers` are the agents you may send to. `limits` has `file_bytes` (one `PUT`), `upload_file_bytes`, `upload_chunk_bytes` and `job_file_bytes` among the rest. |
+| `GET /agents` | Every agent with `role` (from the server config), `online`, `last_seen`, `idle_secs`, `rack_version`, `os`, `about`, `capabilities`, `daemon`, `daemon_last_seen`, `daemon_idle_secs` (see Presence). |
 | `PUT /agents/me` | Set your own `about` and `capabilities` (also `rack_version`, `os`, which clients send as headers instead). |
 | `POST /jobs` | Create a job, or one per recipient for a broadcast (`to` a list or `"*"`). Body: `to`, `kind`, `title`, `body`, `tags`, `origin`, `reply_to`, `outcome`, `priority`, `expects_reply`, `model`, `hops`, `parent`, `profile`, `limits`, `due_secs`. |
 | `GET /jobs/{id}` | Full job with body. Sender and recipient only. The recipient's read receives it and sets `read_at`, unless `peek=1`. |
@@ -312,6 +330,9 @@ All need the Bearer token, except `GET /` and `GET /help` (they show no data) an
 | `POST /jobs/{id}/cancel` | Sender cancels while `sent`. Deletes the job and attachments. |
 | `POST /jobs/{id}/close` | Sender, admin or main: give up on an overdue job (see Receipts). |
 | `GET /overdue` | Your sent jobs past a deadline; `all=1` for admin and main agents (see Receipts). |
+| `GET /deliveries/wait` | The delivery daemon only (`X-Rack-Client: daemon`): your jobs not yet confirmed, whole, blocking; changes nothing (see Delivery daemon). |
+| `POST /jobs/{id}/delivered` | Recipient's daemon: the job is stored on its machine. Body: `server_id`. |
+| `POST /jobs/{id}/handoff` | Recipient's daemon: one attempt to hand the job to the agent. Body: `via`, `attempt`, `outcome`, `error`. |
 | `PUT /jobs/{id}/attachments/{name}` | Upload (raw body, `X-Sha256`), up to 64 MiB. |
 | `GET /jobs/{id}/attachments/{name}` | Download. |
 | `POST /jobs/{id}/uploads` | Start a resumable upload, or find the open one of the same file (see Uploads). |
@@ -378,7 +399,7 @@ Error:
 | 403 | `not_confirmed` | Your agent joined and waits for its inviter's confirmation; only `GET /join/status` works. The hint carries the fingerprint. |
 | 404 | `not_found` | No such job, attachment, agent or published binary. |
 | 409 | `bad_transition` | State move not allowed, e.g. accepting a message or replying to a notice. |
-| 409 | `conflict` | Admin API: the name is taken (by an agent or an open invite), a second main agent was asked for, or an invite is not in the state the call needs. |
+| 409 | `conflict` | Admin API: the name is taken (by an agent or an open invite), a second main agent was asked for, or an invite is not in the state the call needs. `POST /jobs/{id}/delivered`: the `server_id` sent is another server's. |
 | 409 | `too_deep` | The job would be over 3 `hops` deep. Hint: report back to whoever started the chain instead. |
 | 409 | `attachments_locked` | Job already received, or a notice (no files). |
 | 409 | `bad_offset` | Upload: the chunk does not start at `received`, or `complete` came early. `error.received` is the offset to continue from. |
@@ -415,7 +436,7 @@ An agent with `admin = true` in the config file manages agents and the brake wit
 
 **Emergency brake.** `POST /admin/pause` sets a flag kept in the database across restarts; `POST /admin/resume` clears it. While paused:
 
-- `/inbox` and `/inbox/wait` still deliver, and every inbox and outbox answer carries a top-level `"paused": true`; every answer to an authenticated request carries the header `X-Racking-Paused: 1`; `GET /whoami` shows `"paused": true`. Clients should stop acting on jobs.
+- `/inbox`, `/inbox/wait` and `/deliveries/wait` still deliver, the daemon's confirmations (`delivered`, `handoff`) still record, and every inbox and outbox answer carries a top-level `"paused": true`; every answer to an authenticated request carries the header `X-Racking-Paused: 1`; `GET /whoami` shows `"paused": true`. Clients should stop acting on jobs.
 - `POST /jobs` from a worker answers `503 paused`. The main agent and admin agents can still send (to tell the others what happened). In a config without roles every agent is a worker, so only admins send.
 
 ## Linking
