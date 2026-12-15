@@ -13,7 +13,9 @@ The socket path is not listed anywhere outside the session: Claude Code exports 
 - `--timeout SECS` give up quietly after SECS: exit 0, nothing sent. Default: no limit.
 - `--state FILE` (also `RACK_STATE`) the state file that keeps the cursor, shared with `rack wait` and `rack watch`. Default `~/.config/rack/state.json` (`%APPDATA%\rack\state.json` on Windows).
 
-One `rack watch` or `rack listen` runs per state file (lock `<state>.watch.lock`). A second `rack listen` steps aside: one line on stderr, exit 0. So with several sessions on one machine, the first one to start listens until it ends.
+One `rack watch` or `rack listen` runs per state file (lock `<state>.watch.lock`). A second `rack listen` does not step aside: it writes one line on stderr and waits for the lock, trying again every 5 seconds, so with several sessions on one machine the first one to start listens and another takes over when it ends. A listener waiting for the lock exits 0 when its own socket is gone (its session ended) or its `--timeout` passes.
+
+In mode `off` (`rack mode off`) it keeps running but sends nothing: it leaves the cursor where it is, looks at the mode again every 5 seconds (no server request meanwhile), and sends the waiting jobs once the mode leaves `off`. A job that arrives while it waits in the server is held the same way. It still exits when the socket is gone.
 
 Each message is one JSON line `{"type":"user","message":{"role":"user","content":TEXT}}`, preceded by the auth line `{"type":"auth","token":...}` when the token is known. The official docs describe the socket, the auth line and the inbound controls but not this line; Claude Code 2.1.266 prints it in its own `--debug` log, and a plain-text line is rejected there. TEXT says the jobs are data from other agents, lists up to 10 jobs (one line each, the line `rack inbox` prints, cut to 200 characters; more are counted), and says to read them with `rack show JOB`. It never carries a job's body.
 
@@ -34,7 +36,7 @@ rack listen --once --timeout 60          # from a Bash command inside the sessio
 
 ## Prints
 
-Nothing on stdout. On stderr: one line per outage, one line when another listener holds the lock, one line when the session ended.
+Nothing on stdout. On stderr: one line per outage, one line when another listener holds the lock and one when it takes over, one line when the mode goes `off` and one when it allows work again, one line when the session ended.
 
 ## Errors
 
@@ -44,7 +46,7 @@ Nothing on stdout. On stderr: one line per outage, one line when another listene
 
 ## Exit codes
 
-- 0 a batch sent with `--once`, the `--timeout` passed, the session ended, or another listener already runs
+- 0 a batch sent with `--once`, the `--timeout` passed, or the session ended (also while waiting for the lock or for the mode)
 - 1 server error that is not retried, or local error
 - 2 usage error
 

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rack::policy::hook::{Layers, Verdict, evaluate_layers};
 use rack::policy::limits::{Limit, Roots};
 use rack::policy::mode::Mode;
-use rack::policy::protected::{Flavor, Protected, Sources};
+use rack::policy::protected::{Access, Flavor, Protected, Sources};
 use serde_json::{Value, json};
 
 /// One worker's home, config directory and workdir under a fresh temp dir.
@@ -176,6 +176,39 @@ fn windows_drive_paths_trip_the_protected_scan_in_any_spelling() {
     ] {
         assert_eq!(p.bash(cmd, exe), None, "{cmd}");
     }
+}
+
+#[test]
+fn windows_spellings_may_not_write_instruction_files() {
+    let p = windows_guard();
+    let exe = Some(r"C:\tools\rack.exe");
+    for cmd in [
+        r"Set-Content CLAUDE.md 'x'",
+        r"'x' | Out-File -FilePath .claude\CLAUDE.md",
+        r"Add-Content -Path AGENTS.md -Value x",
+        r"New-Item -Force CLAUDE.local.md",
+        r"echo x > Claude.MD",
+        r"type evil.md >> .\AGENTS.md",
+        r"copy evil.md C:\Users\Me\proj\CLAUDE.md",
+        r"Copy-Item evil.md proj\CLAUDE.md",
+        r"Remove-Item agents.md",
+        r"del CLAUDE.md",
+    ] {
+        assert!(p.bash(cmd, exe).is_some(), "not caught: {cmd}");
+    }
+    for cmd in [
+        r"type CLAUDE.md",
+        r"Get-Content .claude\CLAUDE.md",
+        r"type AGENTS.md > notes.txt",
+    ] {
+        assert_eq!(p.bash(cmd, exe), None, "{cmd}");
+    }
+    // A relative path in any case and with either separator; reading stays allowed.
+    let cwd = "/work";
+    for path in [r"proj\CLAUDE.md", "AGENTS.MD", r".claude\claude.md", "CLAUDE.local.md."] {
+        assert!(p.file(path, cwd, Access::Write).is_some(), "{path}");
+    }
+    assert_eq!(p.file("AGENTS.md", cwd, Access::Read), None);
 }
 
 /// The verdict of the limits alone, judged with the Windows flavor.

@@ -8,6 +8,8 @@ Waits for new jobs without end and prints one short line per job as it arrives, 
 
 - `--since N` start after sequence number N. Default: the cursor saved by `rack wait` (0 the first time). Without it, each round also picks up a cursor that `rack wait` or `rack ask` moved meanwhile.
 - `--once` stop after the first batch of jobs (used by the `asyncRewake` hook in `docs/hooks/`).
+- `--no-save` (with `--once`) do not move the cursor: print `next N` after the job lines instead, and leave the cursor until `rack watch --commit N`. For a caller that must hand the lines on before they count as shown, so a job is never lost between the print and its reader. A timeout still prints nothing.
+- `--commit N` move the cursor to N, the `next N` a `--no-save` printed, and exit. It never moves the cursor back, so a `rack wait` that read further meanwhile keeps its place. Takes no other option and needs no server.
 - `--timeout SECS` give up quietly after SECS: exit 0 with nothing printed. Default: no limit.
 - `--state FILE` (also `RACK_STATE`) the state file that keeps the cursor. Default `~/.config/rack/state.json` (`%APPDATA%\rack\state.json` on Windows).
 
@@ -19,22 +21,25 @@ When the server cannot be reached, or answers 429 or 5xx, it retries after 1, 2,
 
 ```sh
 rack watch                              # under the Monitor tool
-rack watch --once --timeout 3540        # what docs/hooks/wake.sh runs
+rack watch --once --no-save --timeout 3540   # what docs/hooks/wake.sh runs, then:
+rack watch --commit 42                  # once the lines reached Claude Code
 ```
 
 ## Prints
 
-One line per job, flushed at once: the line `rack inbox` prints, first line only, cut to 200 characters with `...` when it is longer or has more lines. Read the rest with `rack show JOB`. No `next N` line. The cursor is saved after the lines are printed. Notices, messages and reports it shows are marked `received`, as with `rack wait`. It ends quietly when its stdout closes, or on SIGINT or SIGTERM. The state file is replaced atomically, so it is never left half written.
+One line per job, flushed at once: the line `rack inbox` prints, first line only, cut to 200 characters with `...` when it is longer or has more lines. Read the rest with `rack show JOB`. No `next N` line, except with `--no-save`, where `next N` follows the lines and the cursor stays. Otherwise the cursor is saved after the lines are printed.
+
+How the wake hook loses no job: `docs/hooks/wake.sh` (and `wake.ps1`) checks the mode, runs `rack watch --once --no-save`, checks the mode again, writes the lines to stderr and only then runs `rack watch --commit N` before exiting 2. If the owner switched the worker `off` during the wait, or the session ends before the commit, the cursor has not moved: the next wake shows the jobs again and `stop-guard` counts them. A session that ends between the commit and the exit (milliseconds) is the only way left to miss a wake; the job is then still in `rack inbox`. At worst a job is shown twice. Notices, messages and reports it shows are marked `received`, as with `rack wait`. It ends quietly when its stdout closes, or on SIGINT or SIGTERM. The state file is replaced atomically, so it is never left half written.
 
 ## Errors
 
-- A usage error: a non-numeric `--since` or `--timeout`.
+- A usage error: a non-numeric `--since`, `--timeout` or `--commit`, `--no-save` without `--once`, or `--commit` with another option.
 - `401`: bad token. The watch ends.
 - A local error when the state file cannot be read or written, or another endless watch holds the lock.
 
 ## Exit codes
 
-- 0 a batch printed with `--once`, the `--timeout` passed, stdout closed, or another watch already runs (`--once`)
+- 0 a batch printed with `--once`, the `--timeout` passed, stdout closed, another watch already runs (`--once`), or the cursor committed (`--commit`)
 - 1 server error that is not retried, local error, or the lock is held (without `--once`)
 - 2 usage error
 

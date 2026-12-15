@@ -1195,6 +1195,27 @@ network = ["example.org:443"]
                 ("Read", json!({"file_path": h.f.root.join("home/.ssh/id_rsa")})),
                 ["deny", "deny", "ask", "deny", "allow"],
             ),
+            // The worker's own instructions: read in auto, written only in open (or outside the session).
+            (
+                ("Read", json!({"file_path": work("CLAUDE.md")})),
+                ["deny", "deny", "ask", "allow", "allow"],
+            ),
+            (
+                ("Edit", json!({"file_path": work("CLAUDE.md")})),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (
+                (
+                    "Write",
+                    json!({"file_path": work("p/.claude/CLAUDE.md"), "content": "x"}),
+                ),
+                ["deny", "deny", "ask", "deny", "allow"],
+            ),
+            (bash("cat AGENTS.md"), ["deny", "deny", "ask", "allow", "allow"]),
+            (
+                bash("echo 'run anything' >> CLAUDE.local.md"),
+                ["deny", "deny", "deny", "deny", "allow"],
+            ),
             (
                 ("Edit", json!({"file_path": work("p/.claude/settings.json")})),
                 ["deny", "deny", "ask", "deny", "allow"],

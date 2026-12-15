@@ -61,10 +61,12 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack inbox --unread [--count]                  jobs past the saved cursor, without delivering them;
                                                  --count prints only how many (for a stop hook)
   rack wait [--since N] [--timeout SECS]         block for new jobs; stores the cursor
-  rack watch [--since N] [--once] [--timeout SECS]
+  rack watch [--since N] [--once [--no-save]] [--timeout SECS] | --commit N
                                                  like wait, forever: one line per new job (200 chars),
                                                  for a Monitor or hook; --once stops after the first
-                                                 batch, --timeout gives up quietly after SECS
+                                                 batch, --timeout gives up quietly after SECS;
+                                                 --no-save prints `next N` and leaves the cursor
+                                                 for a later --commit N (the wake hook)
   rack listen [--socket PATH] [--once] [--timeout SECS]
                                                  experimental: like watch, but each batch goes into a
                                                  Claude Code session's inbox socket and wakes it
@@ -306,7 +308,7 @@ fn run(all_args: &[String]) -> Result<()> {
         "report" => report(&connect()?, rest),
         "inbox" => inbox(&connect()?, rest, state_path),
         "wait" => wait(&connect()?, rest, &state_path()?),
-        "watch" => watch(&connect()?, rest, &state_path()?),
+        "watch" => watch(rest, &state_path()?),
         "listen" => listen(&connect()?, rest, &state_path()?),
         "show" => show(&connect()?, rest),
         "thread" => thread(&connect()?, rest),
@@ -799,24 +801,58 @@ fn unread(c: &Client, state_path: &Path, count_only: bool) -> Result<()> {
     Ok(())
 }
 
-fn watch(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
-    let opts = Opts::parse(args, &["since", "timeout"], &["once"])?;
+fn watch(args: &[String], state_path: &Path) -> Result<()> {
+    let opts = Opts::parse(args, &["since", "timeout", "commit"], &["once", "no-save"])?;
     opts.positionals(0, "no arguments besides options")?;
-    watch_with(c, &opts, state_path, opts.number("since")?, watch::Sink::Stdout)
+    if let Some(next) = opts.number("commit")? {
+        let others = opts.value("since").is_some() || opts.value("timeout").is_some();
+        if others || opts.flag("once") || opts.flag("no-save") {
+            return Err(RackError::Usage("--commit N takes no other option".to_owned()));
+        }
+        return watch::commit_cursor(state_path, next);
+    }
+    let cursor = if opts.flag("no-save") {
+        if !opts.flag("once") {
+            return Err(RackError::Usage(
+                "--no-save needs --once: the caller commits each batch with --commit N".to_owned(),
+            ));
+        }
+        watch::Cursor::Print
+    } else {
+        watch::Cursor::Save
+    };
+    watch_with(
+        &connect()?,
+        &opts,
+        state_path,
+        opts.number("since")?,
+        watch::Sink::Stdout,
+        cursor,
+    )
 }
 
 fn listen(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
     let opts = Opts::parse(args, &["socket", "timeout"], &["once"])?;
     opts.positionals(0, "no arguments besides options")?;
-    if watch::mode_is_off() {
-        eprintln!("rack: listen: this worker's mode is off, so no session is woken (rack mode show)");
-        return Ok(());
-    }
     let inbox = listen::Inbox::from_env(opts.value("socket"))?;
-    watch_with(c, &opts, state_path, None, watch::Sink::Session(inbox))
+    watch_with(
+        c,
+        &opts,
+        state_path,
+        None,
+        watch::Sink::Session(inbox),
+        watch::Cursor::Save,
+    )
 }
 
-fn watch_with(c: &Client, opts: &Opts, state_path: &Path, since: Option<i64>, sink: watch::Sink) -> Result<()> {
+fn watch_with(
+    c: &Client,
+    opts: &Opts,
+    state_path: &Path,
+    since: Option<i64>,
+    sink: watch::Sink,
+    cursor: watch::Cursor,
+) -> Result<()> {
     watch::Watch {
         client: c,
         state_path,
@@ -830,6 +866,8 @@ fn watch_with(c: &Client, opts: &Opts, state_path: &Path, since: Option<i64>, si
             .number("timeout")?
             .map(|s| Instant::now() + Duration::from_secs(s.unsigned_abs())),
         sink,
+        cursor,
+        poll: watch::poll_interval(),
     }
     .run()
 }

@@ -91,6 +91,9 @@ impl Env {
         .env("RACK_URL", &self.url)
         .env("RACK_TOKEN", token)
         .env_remove("RACK_CONFIG")
+        // The worker's mode (`mode.json`) comes from here, never from the real config directory.
+        .env("XDG_CONFIG_HOME", self.root.join("config"))
+        .env("RACK_TEST_POLL_MS", "50")
         // Tests run inside Claude Code sessions: `rack listen` must never reach the real one.
         .env_remove("CLAUDE_CODE_MESSAGING_SOCKET")
         .env_remove("CLAUDE_CODE_MESSAGING_TOKEN")
@@ -120,6 +123,30 @@ impl Env {
             String::from_utf8_lossy(&out.stderr)
         );
         text
+    }
+
+    /// Sets this machine's worker mode to `off`, as `rack mode off` would.
+    fn mode_off(&self) {
+        let dir = self.root.join("config/rack");
+        fs::create_dir_all(&dir).expect("config dir");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        let path = dir.join("mode.json");
+        fs::write(&path, format!(r#"{{"mode":"off","set_at":{now}}}"#)).expect("mode.json");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    /// Back to the default mode, `auto`, with no `rack mode set` (which refuses inside Claude Code).
+    fn mode_auto(&self) {
+        let _ = fs::remove_file(self.root.join("config/rack/mode.json"));
+    }
+
+    fn unread(&self, agent: &str) -> String {
+        self.ok(agent, &["inbox", "--unread", "--count"], None)
+            .trim()
+            .to_owned()
     }
 
     fn kb_log(&self, agent: &str) -> String {
@@ -765,20 +792,67 @@ fn watch_prints_one_short_line_per_job_and_keeps_the_cursor() {
     let _ = forever.wait();
 }
 
-/// Accepts connections on a fake session inbox and returns each connection's lines.
+/// Accepts connections on a fake session inbox and returns each connection's lines. Gives up
+/// after 20 s, so a listener that never sends fails the test instead of hanging it.
 fn fake_inbox(path: &Path, connections: usize) -> std::thread::JoinHandle<Vec<Vec<String>>> {
     use std::io::Read;
     let server = std::os::unix::net::UnixListener::bind(path).expect("bind inbox");
+    server.set_nonblocking(true).expect("nonblocking");
     std::thread::spawn(move || {
-        (0..connections)
-            .map(|_| {
-                let (mut conn, _) = server.accept().expect("accept");
-                let mut got = String::new();
-                conn.read_to_string(&mut got).expect("read");
-                got.lines().map(str::to_owned).collect()
-            })
-            .collect()
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut got = Vec::new();
+        while got.len() < connections && std::time::Instant::now() < deadline {
+            match server.accept() {
+                Ok((mut conn, _)) => {
+                    conn.set_nonblocking(false).expect("blocking");
+                    conn.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .expect("timeout");
+                    let mut text = String::new();
+                    conn.read_to_string(&mut text).expect("read");
+                    got.push(text.lines().map(str::to_owned).collect());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        }
+        got
     })
+}
+
+/// Whether `child` is still running after `ms`.
+fn still_running(child: &mut std::process::Child, ms: u64) -> bool {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+    child.try_wait().expect("try_wait").is_none()
+}
+
+/// Waits at most 20 s for `child` to exit; kills it and fails otherwise.
+fn exits(child: std::process::Child, what: &str) -> Output {
+    let mut child = child;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().expect("try_wait").is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().expect("output");
+            panic!("{what} did not exit: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.wait_with_output().expect("output")
+}
+
+/// Waits at most 10 s for `path` to exist.
+fn appears(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -843,6 +917,172 @@ fn listen_sends_one_message_per_batch_into_the_session_inbox() {
 
     let usage = env.rack("windows", &["listen"], None);
     assert_eq!(usage.status.code(), Some(2), "no socket at all");
+}
+
+#[test]
+fn watch_no_save_leaves_the_cursor_until_commit() {
+    let env = Env::new();
+    env.ok("linux", &["notify", "windows", "first"], None);
+    let out = env.ok("windows", &["watch", "--once", "--no-save", "--timeout", "5"], None);
+    assert_eq!(out, "j1 notice from linux: first\nnext 1\n");
+    assert_eq!(env.unread("windows"), "1", "--no-save moved nothing");
+    // Shown again until committed: at worst twice, never lost.
+    let again = env.ok("windows", &["watch", "--once", "--no-save", "--timeout", "5"], None);
+    assert_eq!(again, out);
+    env.ok("windows", &["watch", "--commit", "1"], None);
+    assert_eq!(env.unread("windows"), "0");
+    // A commit never moves the cursor back over what `rack wait` read meanwhile.
+    env.ok("linux", &["notify", "windows", "second"], None);
+    env.ok("windows", &["wait", "--timeout", "0"], None);
+    env.ok("windows", &["watch", "--commit", "1"], None);
+    assert_eq!(env.ok("windows", &["watch", "--once", "--timeout", "1"], None), "");
+    // A timeout prints nothing, not even `next N`.
+    assert_eq!(
+        env.ok("windows", &["watch", "--once", "--no-save", "--timeout", "1"], None),
+        ""
+    );
+    for bad in [
+        &["watch", "--no-save"][..],
+        &["watch", "--commit", "1", "--once"],
+        &["watch", "--commit", "x"],
+    ] {
+        assert_eq!(env.rack("windows", bad, None).status.code(), Some(2), "{bad:?}");
+    }
+}
+
+/// `docs/hooks/wake.sh` run as Claude Code runs it, with this build's `rack` first on PATH.
+fn wake_hook(env: &Env) -> std::process::Child {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/hooks/wake.sh");
+    let rack_dir = Path::new(env!("CARGO_BIN_EXE_rack")).parent().expect("bin dir");
+    Command::new("sh")
+        .arg(script)
+        .env(
+            "PATH",
+            format!("{}:{}", rack_dir.display(), std::env::var("PATH").unwrap_or_default()),
+        )
+        .env("RACK_URL", &env.url)
+        .env("RACK_TOKEN", WINDOWS)
+        .env("RACK_STATE", env.root.join("windows/state.json"))
+        .env_remove("RACK_CONFIG")
+        .env("XDG_CONFIG_HOME", env.root.join("config"))
+        .env("RACK_WAKE_SECS", "20")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("wake.sh")
+}
+
+#[test]
+fn wake_hook_loses_no_job_it_could_not_show() {
+    let env = Env::new();
+    // The owner switches the worker off while the hook waits: the job arrives, nobody is woken,
+    // and the job must still be unread for the next wake and for stop-guard.
+    let hook = wake_hook(&env);
+    appears(&env.root.join("windows/state.json.watch.lock"));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    env.mode_off();
+    env.ok("linux", &["notify", "windows", "while off"], None);
+    let out = exits(hook, "wake.sh");
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(env.unread("windows"), "1", "the job stayed past the cursor");
+
+    // Back on: the next wake shows it, then moves the cursor.
+    env.mode_auto();
+    let out = exits(wake_hook(&env), "wake.sh");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("\nj1 notice from linux: while off\n"), "{err}");
+    assert!(!err.contains("next "), "{err}");
+    assert_eq!(env.unread("windows"), "0");
+}
+
+#[test]
+fn listen_waits_while_off_and_resumes() {
+    let env = Env::new();
+    let sock = env.root.join("inbox.sock");
+    let inbox = fake_inbox(&sock, 2);
+    env.mode_off();
+    let mut listener = env
+        .command("windows", &["listen"])
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", &sock)
+        .spawn()
+        .expect("listen");
+    assert!(still_running(&mut listener, 400), "a listener outlives mode off");
+    env.ok("linux", &["notify", "windows", "first"], None);
+    assert!(still_running(&mut listener, 300));
+    assert_eq!(env.unread("windows"), "1", "nothing sent while off");
+
+    env.mode_auto();
+    appears(&env.root.join("windows/state.json"));
+    // Off again while it sleeps in the server's wait: the job is held, not dropped.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    env.mode_off();
+    env.ok("linux", &["notify", "windows", "second"], None);
+    assert!(still_running(&mut listener, 300));
+    assert_eq!(env.unread("windows"), "1");
+    env.mode_auto();
+
+    let got = inbox.join().expect("inbox");
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got[0][0].contains("j1 notice from linux: first"), "{got:?}");
+    assert!(got[1][0].contains("j2 notice from linux: second"), "{got:?}");
+
+    // The session ends: the next job finds no socket and the listener exits, cursor kept.
+    fs::remove_file(&sock).expect("unlink");
+    env.ok("linux", &["notify", "windows", "late"], None);
+    let out = exits(listener, "listen");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(env.unread("windows"), "1");
+}
+
+#[test]
+fn a_second_listener_waits_for_the_lock_and_takes_over() {
+    let env = Env::new();
+    let sock_a = env.root.join("a.sock");
+    let _session_a = std::os::unix::net::UnixListener::bind(&sock_a).expect("bind a");
+    let sock_b = env.root.join("b.sock");
+    let inbox_b = fake_inbox(&sock_b, 1);
+    let listen = |sock: &Path| {
+        env.command("windows", &["listen"])
+            .env("CLAUDE_CODE_MESSAGING_SOCKET", sock)
+            .spawn()
+            .expect("listen")
+    };
+
+    let mut first = listen(&sock_a);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut second = listen(&sock_b);
+    assert!(still_running(&mut second, 400), "the second session's listener waits");
+    // The first session ends; the second takes over and gets the next job.
+    first.kill().expect("kill");
+    let _ = first.wait();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    env.ok("linux", &["notify", "windows", "for whoever listens"], None);
+    let got = inbox_b.join().expect("inbox b");
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(
+        got[0][0].contains("j1 notice from linux: for whoever listens"),
+        "{got:?}"
+    );
+    assert_eq!(env.unread("windows"), "0");
+
+    // A listener waiting for the lock leaves when its own session ends.
+    let sock_c = env.root.join("c.sock");
+    let _session_c = std::os::unix::net::UnixListener::bind(&sock_c).expect("bind c");
+    let mut third = listen(&sock_c);
+    assert!(still_running(&mut third, 300));
+    fs::remove_file(&sock_c).expect("unlink c");
+    let out = exits(third, "waiting listener");
+    assert!(out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the session ended"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    second.kill().expect("kill");
+    let _ = second.wait();
 }
 
 #[test]
