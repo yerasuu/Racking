@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use rack::client::{Client, Job, RackError};
 use rack::policy::journal::{self, Entry};
-use rack::policy::{self, mode};
+use rack::policy::mode;
 
 use super::{Spool, closed};
 use crate::listen::{Inbox, Sent};
@@ -188,20 +188,6 @@ impl Ctx<'_> {
         }
     }
 
-    fn files(&self) -> Option<Files> {
-        let policy = policy::policy_path().ok()?;
-        Some(Files {
-            policy,
-            dir: self.config_dir.to_path_buf(),
-        })
-    }
-
-    /// The worker's folder: the policy's `workdir` when a valid policy exists.
-    fn workdir(&self) -> Option<PathBuf> {
-        let policy = self.files()?.load_optional().ok()??;
-        Some(PathBuf::from(policy.workdir.as_str()))
-    }
-
     fn post(&self, id: &str, receipt: &Receipt) {
         let mut body = json!({"via": receipt.via, "attempt": receipt.attempt, "outcome": if receipt.ok { "ok" } else { "failed" }});
         if let Some(e) = receipt.error {
@@ -239,6 +225,8 @@ impl Ctx<'_> {
 pub struct Handoff {
     /// No message before this (unix seconds): the gap after a message, or the pause after an error.
     gap_until: u64,
+    /// The policy and state directory of the daemon's `Layout`; `None` without a config directory.
+    files: Option<Files>,
 }
 
 /// A job ready for the message, with its sidecar.
@@ -249,6 +237,16 @@ struct Ready {
 }
 
 impl Handoff {
+    pub fn new(files: Option<Files>) -> Self {
+        Self { gap_until: 0, files }
+    }
+
+    /// The worker's folder: the policy's `workdir` when a valid policy exists.
+    fn workdir(&self) -> Option<PathBuf> {
+        let policy = self.files.as_ref()?.load_optional().ok()??;
+        Some(PathBuf::from(policy.workdir.as_str()))
+    }
+
     /// Hands every due job to a session, or records why not. Returns when the next job falls due.
     pub fn pass(&mut self, ctx: &Ctx, spool: &Spool, now: u64) -> Option<u64> {
         let mut next: Option<u64> = None;
@@ -337,7 +335,7 @@ impl Handoff {
         for (name, why) in pruned {
             eprintln!("rack: daemon: dropped session entry {name}: {why}");
         }
-        let chosen = session::choose(&sessions, ctx.workdir().as_deref());
+        let chosen = session::choose(&sessions, self.workdir().as_deref());
         let lines: Vec<String> = ready.iter().map(|r| r.line.clone()).collect();
         let outcome = match chosen {
             None => Err("no_session"),
@@ -411,8 +409,8 @@ impl Handoff {
             me: ctx.me,
             paused: ctx.paused,
         };
-        let applied = match ctx.files() {
-            Some(files) => apply_job(&files, &asker, job, journal::now()),
+        let applied = match &self.files {
+            Some(files) => apply_job(files, &asker, job, journal::now()),
             None => Err(RackError::Local("no config directory".to_owned())),
         };
         match applied {

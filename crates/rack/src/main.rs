@@ -25,6 +25,7 @@ use rack::client::{self, AttachmentInfo, Client, Job, Listing, Outcome, RackErro
 use rack::config;
 use rack::guide::Topic;
 use rack::history;
+use rack::layout::Layout;
 use rack::receipts;
 use rack::text;
 use rack::upload::{self, Mode};
@@ -257,8 +258,8 @@ impl Opts {
     }
 }
 
-fn connect() -> Result<Client> {
-    let (url, token) = config::credentials()?;
+fn connect(layout: &Layout) -> Result<Client> {
+    let (url, token) = config::credentials(layout)?;
     Ok(Client::new(&url, &token)?.identified(env!("CARGO_PKG_VERSION")))
 }
 
@@ -278,16 +279,10 @@ fn run(all_args: &[String]) -> Result<()> {
             _ => args.push(a.clone()),
         }
     }
-    // Resolved only by the commands that keep state, so `update` and `--version` work without a home directory.
-    let state_path = || -> Result<PathBuf> {
-        match state_flag
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("RACK_STATE").map(PathBuf::from))
-        {
-            Some(p) => Ok(p),
-            None => Ok(config::default_dir()?.join("state.json")),
-        }
-    };
+    // Never fails: a missing config directory fails only the commands that need one, so `update`
+    // and `--version` work without a home directory.
+    let layout = Layout::user();
+    let state_path = || layout.state_file(state_flag.map(String::as_str));
     let Some((command, rest)) = args.split_first() else {
         print!("{USAGE}");
         return Ok(());
@@ -317,48 +312,48 @@ fn run(all_args: &[String]) -> Result<()> {
             update::print_version();
             Ok(())
         }
-        "whoami" => whoami(&connect()?),
-        "agents" => agents(&connect()?, rest),
-        "about" => about(&connect()?, rest),
-        "capabilities" => capabilities(&connect()?, rest),
-        "send" => send(&connect()?, rest),
-        "say" => say(&connect()?, rest),
-        "notify" => notify(&connect()?, rest),
-        "ask" => ask(&connect()?, rest, &state_path()?),
-        "report" => report(&connect()?, rest),
-        "inbox" => inbox(&connect()?, rest, state_path),
-        "wait" => wait(&connect()?, rest, &state_path()?),
-        "watch" => watch(rest, &state_path()?),
-        "listen" => listen(&connect()?, rest, &state_path()?),
-        "daemon" => daemon(rest),
+        "whoami" => whoami(&connect(&layout)?),
+        "agents" => agents(&connect(&layout)?, rest),
+        "about" => about(&connect(&layout)?, rest),
+        "capabilities" => capabilities(&connect(&layout)?, rest),
+        "send" => send(&connect(&layout)?, rest),
+        "say" => say(&connect(&layout)?, rest),
+        "notify" => notify(&connect(&layout)?, rest),
+        "ask" => ask(&connect(&layout)?, rest, &state_path()?),
+        "report" => report(&connect(&layout)?, rest),
+        "inbox" => inbox(&connect(&layout)?, rest, state_path),
+        "wait" => wait(&connect(&layout)?, rest, &state_path()?),
+        "watch" => watch(&layout, rest, &state_path()?),
+        "listen" => listen(&connect(&layout)?, &layout, rest, &state_path()?),
+        "daemon" => daemon(&layout, rest),
         // Before `connect()`: the registry is local, and a hook must not need the server.
-        "session" => session(rest),
-        "show" => show(&connect()?, rest),
-        "thread" => thread(&connect()?, rest),
-        "search" => search(&connect()?, rest),
-        "accept" => accept(&connect()?, rest),
-        "reject" => reject(&connect()?, rest),
-        "result" => result(&connect()?, rest),
-        "attach" => attach(&connect()?, rest),
-        "get-attachment" => get_attachment(&connect()?, rest),
-        "outbox" => outbox(&connect()?, rest, &state_path()?),
-        "overdue" => overdue(&connect()?, rest),
-        "close" => close(&connect()?, rest),
-        "pull" => pull(&connect()?, rest, &state_path()?),
-        "update" => self_update(rest),
-        "publish" => publish(rest),
-        "admin" => admin(&connect()?, rest),
-        "link" => link(&connect()?, rest),
+        "session" => session(&layout, rest),
+        "show" => show(&connect(&layout)?, rest),
+        "thread" => thread(&connect(&layout)?, rest),
+        "search" => search(&connect(&layout)?, rest),
+        "accept" => accept(&connect(&layout)?, rest),
+        "reject" => reject(&connect(&layout)?, rest),
+        "result" => result(&connect(&layout)?, rest),
+        "attach" => attach(&connect(&layout)?, rest),
+        "get-attachment" => get_attachment(&connect(&layout)?, rest),
+        "outbox" => outbox(&connect(&layout)?, rest, &state_path()?),
+        "overdue" => overdue(&connect(&layout)?, rest),
+        "close" => close(&connect(&layout)?, rest),
+        "pull" => pull(&connect(&layout)?, rest, &state_path()?),
+        "update" => self_update(&layout, rest),
+        "publish" => publish(&layout, rest),
+        "admin" => admin(&connect(&layout)?, rest),
+        "link" => link(&connect(&layout)?, rest),
         // Before `connect()`: a machine that joins has no credentials yet.
-        "join" => join(rest),
-        "links" => links(&connect()?, rest),
-        "unlink" => unlink(&connect()?, rest),
+        "join" => join(&layout, rest),
+        "links" => links(&connect(&layout)?, rest),
+        "unlink" => unlink(&connect(&layout)?, rest),
         // Before `connect()`: only `decide` talks to the server, and a hook must answer even offline.
-        "policy" => policy(rest),
+        "policy" => policy(&layout, rest),
         // Before `connect()`: the mode is local to this machine.
-        "mode" => mode(rest),
+        "mode" => mode(&layout, rest),
         // Before `connect()`: root actions are local to this machine.
-        "root" => root(rest),
+        "root" => root(&layout, rest),
         other => Err(RackError::Usage(format!("unknown command `{other}`"))),
     }
 }
@@ -828,7 +823,7 @@ fn unread(c: &Client, state_path: &Path, count_only: bool) -> Result<()> {
     Ok(())
 }
 
-fn watch(args: &[String], state_path: &Path) -> Result<()> {
+fn watch(layout: &Layout, args: &[String], state_path: &Path) -> Result<()> {
     let opts = Opts::parse(args, &["since", "timeout", "commit"], &["once", "no-save"])?;
     opts.positionals(0, "no arguments besides options")?;
     if let Some(next) = opts.number("commit")? {
@@ -849,7 +844,8 @@ fn watch(args: &[String], state_path: &Path) -> Result<()> {
         watch::Cursor::Save
     };
     watch_with(
-        &connect()?,
+        &connect(layout)?,
+        layout,
         &opts,
         state_path,
         opts.number("since")?,
@@ -858,12 +854,13 @@ fn watch(args: &[String], state_path: &Path) -> Result<()> {
     )
 }
 
-fn listen(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
+fn listen(c: &Client, layout: &Layout, args: &[String], state_path: &Path) -> Result<()> {
     let opts = Opts::parse(args, &["socket", "timeout"], &["once"])?;
     opts.positionals(0, "no arguments besides options")?;
     let inbox = listen::Inbox::from_env(opts.value("socket"))?;
     watch_with(
         c,
+        layout,
         &opts,
         state_path,
         None,
@@ -874,6 +871,7 @@ fn listen(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
 
 fn watch_with(
     c: &Client,
+    layout: &Layout,
     opts: &Opts,
     state_path: &Path,
     since: Option<i64>,
@@ -882,6 +880,7 @@ fn watch_with(
 ) -> Result<()> {
     watch::Watch {
         client: c,
+        layout,
         state_path,
         since,
         mode: if opts.flag("once") {
@@ -899,18 +898,21 @@ fn watch_with(
     .run()
 }
 
-fn daemon(args: &[String]) -> Result<()> {
+fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(args, &["spool", "timeout"], &["once", "notify"])?;
     opts.positionals(0, "no arguments besides options")?;
-    let config_dir = config::default_dir()?;
-    let settings = config::daemon_settings()?;
-    let spool = opts
-        .value("spool")
-        .map_or_else(|| config_dir.join("spool"), PathBuf::from);
-    let client = connect()?.labelled("daemon");
+    // Needed even with --spool: the lock and the mode live there.
+    let config_dir = layout.state_dir()?;
+    let settings = config::daemon_settings(layout)?;
+    let spool = match opts.value("spool") {
+        Some(dir) => PathBuf::from(dir),
+        None => layout.spool_dir()?,
+    };
+    let client = connect(layout)?.labelled("daemon");
     daemon::Daemon {
         client: &client,
-        config_dir: &config_dir,
+        layout,
+        config_dir,
         spool_root: &spool,
         mode: if opts.flag("once") {
             daemon::Mode::Once
@@ -926,7 +928,7 @@ fn daemon(args: &[String]) -> Result<()> {
     .run()
 }
 
-fn session(args: &[String]) -> Result<()> {
+fn session(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(args, &["pid"], &[])?;
     let pid = opts
         .value("pid")
@@ -937,10 +939,10 @@ fn session(args: &[String]) -> Result<()> {
                 .ok_or_else(|| RackError::Usage("--pid must be a process id above 1".to_owned()))
         })
         .transpose()?;
-    let config_dir = config::default_dir()?;
+    let config_dir = layout.state_dir()?;
     match opts.positional.as_slice() {
-        [what] if what == "register" => session::register(&config_dir, pid),
-        [what] if what == "unregister" => session::unregister(&config_dir, pid),
+        [what] if what == "register" => session::register(config_dir, pid),
+        [what] if what == "unregister" => session::unregister(config_dir, pid),
         _ => Err(RackError::Usage("expected register or unregister".to_owned())),
     }
 }
@@ -1287,7 +1289,7 @@ fn pull(c: &Client, args: &[String], state_path: &Path) -> Result<()> {
     .run(&mut st)
 }
 
-fn self_update(args: &[String]) -> Result<()> {
+fn self_update(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(args, &[], &["check", "pre"])?;
     opts.positionals(0, "no arguments besides --check and --pre")?;
     let channel = if opts.flag("pre") {
@@ -1295,7 +1297,7 @@ fn self_update(args: &[String]) -> Result<()> {
     } else {
         update::Channel::Stable
     };
-    let c = connect()?;
+    let c = connect(layout)?;
     if opts.flag("check") {
         update::check(&c, channel)
     } else {
@@ -1303,7 +1305,7 @@ fn self_update(args: &[String]) -> Result<()> {
     }
 }
 
-fn publish(args: &[String]) -> Result<()> {
+fn publish(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(args, &["target", "version"], &[])?;
     let [file] = opts.positionals(1, "FILE, the rack binary to publish")? else {
         return Err(RackError::Usage("expected FILE".to_owned()));
@@ -1311,7 +1313,7 @@ fn publish(args: &[String]) -> Result<()> {
     let target = opts
         .value("target")
         .ok_or_else(|| RackError::Usage("--target TRIPLE is required, e.g. x86_64-pc-windows-gnu".to_owned()))?;
-    update::publish(&connect()?, target, opts.value("version"), Path::new(file))
+    update::publish(&connect(layout)?, target, opts.value("version"), Path::new(file))
 }
 
 /// `rack admin SUBCOMMAND`: one command over the `/admin` routes, which only admin agents may use.
@@ -1473,7 +1475,7 @@ fn link(c: &Client, args: &[String]) -> Result<()> {
 }
 
 /// `rack join`: the joiner's side. It needs no credentials: it is how a machine gets them.
-fn join(args: &[String]) -> Result<()> {
+fn join(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(args, &["server", "name", "config-dir"], &["force", "resume"])?;
     if opts.flag("resume") {
         if !opts.positional.is_empty() || !opts.values.is_empty() || opts.flag("force") {
@@ -1481,8 +1483,8 @@ fn join(args: &[String]) -> Result<()> {
                 "--resume takes nothing else; with another config dir, set RACK_CONFIG=DIR/rack.conf".to_owned(),
             ));
         }
-        let conf = std::env::var_os("RACK_CONFIG").map(PathBuf::from);
-        return pairing::resume_join(&connect()?, conf.as_deref(), conf.is_none());
+        let conf = layout.rack_config_as_set();
+        return pairing::resume_join(&connect(layout)?, conf, conf.is_none());
     }
     let [code] = opts.positionals(1, "CODE (from `rack link` on the inviter's machine)")? else {
         return Err(RackError::Usage("expected CODE".to_owned()));
@@ -1491,15 +1493,15 @@ fn join(args: &[String]) -> Result<()> {
         .value("server")
         .ok_or_else(|| RackError::Usage("--server URL is required, e.g. http://192.168.1.20:7878".to_owned()))?;
     let name = opts.value("name").map(admin_name).transpose()?;
-    let (dir, default_dir) = match opts.value("config-dir") {
-        Some(d) => (PathBuf::from(d), false),
-        None => (config::default_dir()?, true),
+    let (conf, default_dir) = match opts.value("config-dir") {
+        Some(d) => (Layout::user_in(Path::new(d)).rack_conf()?, false),
+        None => (layout.rack_conf()?, true),
     };
     pairing::join(&pairing::JoinArgs {
         code,
         server,
         name,
-        dir,
+        conf,
         default_dir,
         force: opts.flag("force"),
     })
@@ -1527,7 +1529,7 @@ fn unlink(c: &Client, args: &[String]) -> Result<()> {
 }
 
 /// `rack mode SUBCOMMAND`: the worker's mode (`rack::policy::mode`, `docs/commands/mode.md`).
-fn mode(args: &[String]) -> Result<()> {
+fn mode(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(args, &["for", "limit"], &[])?;
     let words: Vec<&str> = opts.positional.iter().map(String::as_str).collect();
     let for_ = opts.value("for");
@@ -1544,15 +1546,15 @@ fn mode(args: &[String]) -> Result<()> {
         ));
     }
     match words.as_slice() {
-        ["show"] | [] => mode_cmd::show(),
-        ["list"] => mode_cmd::list(),
-        ["set", name] => mode_cmd::set(name, for_, &limits),
-        ["off"] => mode_cmd::set("off", for_, &[]),
-        ["limit", "add", specs @ ..] => mode_cmd::limit(&mode_cmd::LimitAction::Add(specs)),
-        ["limit", "remove", spec] => mode_cmd::limit(&mode_cmd::LimitAction::Remove(spec)),
-        ["limit", "apply", job] => mode_cmd::limit_apply(job, connect),
-        ["limit", "list"] => mode_cmd::limit(&mode_cmd::LimitAction::List),
-        ["limit", "clear"] => mode_cmd::limit(&mode_cmd::LimitAction::Clear),
+        ["show"] | [] => mode_cmd::show(layout),
+        ["list"] => mode_cmd::list(layout),
+        ["set", name] => mode_cmd::set(layout, name, for_, &limits),
+        ["off"] => mode_cmd::set(layout, "off", for_, &[]),
+        ["limit", "add", specs @ ..] => mode_cmd::limit(layout, &mode_cmd::LimitAction::Add(specs)),
+        ["limit", "remove", spec] => mode_cmd::limit(layout, &mode_cmd::LimitAction::Remove(spec)),
+        ["limit", "apply", job] => mode_cmd::limit_apply(layout, job, || connect(layout)),
+        ["limit", "list"] => mode_cmd::limit(layout, &mode_cmd::LimitAction::List),
+        ["limit", "clear"] => mode_cmd::limit(layout, &mode_cmd::LimitAction::Clear),
         _ => Err(RackError::Usage(
             "expected one of: show, list, set NAME [--for DURATION] [--limit KIND=VALUE]..., off, \
              limit add KIND=VALUE..., limit apply JOB, limit remove KIND[=VALUE], limit list, limit clear"
@@ -1562,7 +1564,7 @@ fn mode(args: &[String]) -> Result<()> {
 }
 
 /// `rack policy SUBCOMMAND`: the worker's local policy (`rack::policy`, `docs/commands/policy.md`).
-fn policy(args: &[String]) -> Result<()> {
+fn policy(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(args, &["workdir"], &["accept"])?;
     let words: Vec<&str> = opts.positional.iter().map(String::as_str).collect();
     if opts.value("workdir").is_some() && words.first() != Some(&"init") {
@@ -1576,13 +1578,13 @@ fn policy(args: &[String]) -> Result<()> {
         ));
     }
     match words.as_slice() {
-        ["init"] => policy_cmd::init(opts.value("workdir")),
-        ["check"] => policy_cmd::check(),
-        ["show"] => policy_cmd::show(),
-        ["decide", job] => policy_cmd::decide(job, opts.flag("accept"), connect),
-        ["release"] => policy_cmd::release(),
-        ["hook"] => policy_cmd::hook(),
-        ["settings"] => policy_cmd::settings(),
+        ["init"] => policy_cmd::init(layout, opts.value("workdir")),
+        ["check"] => policy_cmd::check(layout),
+        ["show"] => policy_cmd::show(layout),
+        ["decide", job] => policy_cmd::decide(layout, job, opts.flag("accept"), || connect(layout)),
+        ["release"] => policy_cmd::release(layout),
+        ["hook"] => policy_cmd::hook(layout),
+        ["settings"] => policy_cmd::settings(layout),
         _ => Err(RackError::Usage(
             "expected one of: init [--workdir DIR], check, show, decide JOB [--accept], release, hook, settings"
                 .to_owned(),
@@ -1591,7 +1593,7 @@ fn policy(args: &[String]) -> Result<()> {
 }
 
 /// `rack root SUBCOMMAND`: named root actions (`docs/commands/root.md`, decision #100).
-fn root(args: &[String]) -> Result<()> {
+fn root(layout: &Layout, args: &[String]) -> Result<()> {
     if cfg!(windows) {
         root_cmd::unavailable();
     }
@@ -1602,10 +1604,10 @@ fn root(args: &[String]) -> Result<()> {
         return Err(RackError::Usage("--arg goes with `rack root run NAME` only".to_owned()));
     }
     match words.as_slice() {
-        ["list"] => root_cmd::list(),
-        ["show", name] => root_cmd::show(name),
-        ["setup", names @ ..] => root_cmd::setup(&opts.positional[1..names.len() + 1]),
-        ["run", name] => root_cmd::run(name, &run_args),
+        ["list"] => root_cmd::list(layout),
+        ["show", name] => root_cmd::show(layout, name),
+        ["setup", names @ ..] => root_cmd::setup(layout, &opts.positional[1..names.len() + 1]),
+        ["run", name] => root_cmd::run(layout, name, &run_args),
         _ => Err(RackError::Usage(
             "expected one of: list, show NAME, setup [NAME...], run NAME [--arg KEY=VALUE]...".to_owned(),
         )),

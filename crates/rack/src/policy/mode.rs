@@ -145,7 +145,7 @@ impl Effective {
 }
 
 pub fn mode_path(dir: &Path) -> PathBuf {
-    dir.join("mode.json")
+    dir.join(crate::layout::MODE_FILE)
 }
 
 /// The effective mode at `now`: absent file `auto`; expired the mode it names for after (`auto`
@@ -285,7 +285,7 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The lock file cannot be opened or locked, or another writer held it for `LOCK_WAIT`: then
 /// nothing may be written.
 pub fn lock(dir: &Path) -> Result<std::fs::File, String> {
-    let path = dir.join("mode.json.lock");
+    let path = dir.join(crate::layout::MODE_LOCK);
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(false).write(true);

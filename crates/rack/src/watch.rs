@@ -13,9 +13,10 @@ use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::client::{Client, Listing, RackError, Result, local, with_suffix};
+use crate::client::{Client, Listing, RackError, Result, local};
 use crate::listen::{Inbox, Sent};
 use crate::state::State;
+use rack::layout::Layout;
 
 /// Longest line printed per job, `...` included: enough to know who wrote and about
 /// what; the agent reads the rest with `rack show`.
@@ -54,6 +55,8 @@ pub enum Sink {
 
 pub struct Watch<'a> {
     pub client: &'a Client,
+    /// Where the worker's mode is.
+    pub layout: &'a Layout,
     pub state_path: &'a Path,
     /// `--since N`: start there instead of the saved cursor.
     pub since: Option<i64>,
@@ -95,7 +98,7 @@ impl Watch<'_> {
                 }
                 // Sleeping here, not in the server's wait, so jobs that arrive while `off` are neither
                 // sent nor fetched again and again; they wait past the cursor.
-                if mode_is_off() && !self.wait_while_off(inbox) {
+                if mode_is_off(self.layout) && !self.wait_while_off(inbox) {
                     return Ok(());
                 }
             }
@@ -172,7 +175,7 @@ impl Watch<'_> {
             }
             // The owner may switch the worker off during the server's wait: then nothing wakes the
             // session, and the cursor stays, so the jobs are still there when the mode allows work again.
-            Sink::Session(_) if mode_is_off() => Ok(Delivery::Held),
+            Sink::Session(_) if mode_is_off(self.layout) => Ok(Delivery::Held),
             Sink::Session(inbox) => match inbox.send(&lines.collect::<Vec<_>>())? {
                 Sent::Delivered => Ok(Delivery::Shown),
                 Sent::SessionGone => {
@@ -190,7 +193,7 @@ impl Watch<'_> {
     /// deaf until its next `SessionStart`. `false` when the session ended or the deadline passed.
     fn wait_while_off(&self, inbox: &Inbox) -> bool {
         eprintln!("rack: listen: this worker's mode is off, so no session is woken until it changes (rack mode show)");
-        while mode_is_off() {
+        while mode_is_off(self.layout) {
             if !self.nap() {
                 return false;
             }
@@ -230,7 +233,7 @@ impl Watch<'_> {
     /// A listener does not step aside: it waits for the lock, so a second session on the same
     /// machine starts listening when the first one ends. It gives up when its own session ends.
     fn lock(&self) -> Result<Option<File>> {
-        let path = with_suffix(self.state_path, ".watch.lock");
+        let path = Layout::watch_lock(self.state_path);
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| local(&format!("create {}", dir.display()), e))?;
         }
@@ -287,10 +290,11 @@ impl Watch<'_> {
 
 /// Whether this machine's worker is in mode `off` (`rack mode`); a config directory that cannot be
 /// found counts as not off, since then no mode was ever set.
-pub fn mode_is_off() -> bool {
+pub fn mode_is_off(layout: &Layout) -> bool {
     use rack::policy::{journal, mode};
-    rack::config::default_dir()
-        .is_ok_and(|dir| mode::read(&mode::mode_path(&dir), journal::now()).mode == mode::Mode::Off)
+    layout
+        .mode_file()
+        .is_ok_and(|path| mode::read(&path, journal::now()).mode == mode::Mode::Off)
 }
 
 /// Reloads the state before writing so links that `rack pull` saved meanwhile survive.

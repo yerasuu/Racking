@@ -12,6 +12,7 @@ use rack::policy::mode::{self, Mode, Stored};
 
 use crate::pairing;
 use crate::policy_cmd::Files;
+use rack::layout::Layout;
 
 /// Prints one line with every control character escaped, so a stored value or a reason quoting
 /// a damaged file can never forge a line or a terminal escape.
@@ -34,8 +35,8 @@ fn printable(text: &str) -> String {
 /// How long `set open` waits for the owner's answer on the terminal.
 const CONFIRM_WAIT: Duration = Duration::from_secs(120);
 
-pub fn show() -> Result<()> {
-    let files = Files::locate()?;
+pub fn show(layout: &Layout) -> Result<()> {
+    let files = Files::locate(layout)?;
     let m = files.mode();
     let now = journal::now();
     println!("mode: {}", m.mode);
@@ -72,8 +73,8 @@ pub fn show() -> Result<()> {
     Ok(())
 }
 
-pub fn list() -> Result<()> {
-    let files = Files::locate()?;
+pub fn list(layout: &Layout) -> Result<()> {
+    let files = Files::locate(layout)?;
     let current = files.mode();
     for m in Mode::ALL {
         let mark = if m == current.mode && current.recipe.is_none() {
@@ -109,8 +110,8 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
-pub fn set(name: &str, for_: Option<&str>, limits: &[&str]) -> Result<()> {
-    let files = Files::locate()?;
+pub fn set(layout: &Layout, name: &str, for_: Option<&str>, limits: &[&str]) -> Result<()> {
+    let files = Files::locate(layout)?;
     set_with(
         &files,
         name,
@@ -137,9 +138,9 @@ pub enum LimitAction<'a> {
 }
 
 /// `rack mode limit apply JOB`: the limits the main agent put in a job's `limits` field.
-pub fn limit_apply(job: &str, connect: impl FnOnce() -> Result<Client>) -> Result<()> {
+pub fn limit_apply(layout: &Layout, job: &str, connect: impl FnOnce() -> Result<Client>) -> Result<()> {
     let id = job_id(job)?;
-    let files = Files::locate()?;
+    let files = Files::locate(layout)?;
     let c = connect()?;
     let me: Value = c.get("/whoami")?;
     let job: Job = c.get(&format!("/jobs/{id}"))?;
@@ -254,8 +255,8 @@ pub(crate) fn apply_job(files: &Files, asker: &Asker, job: &Job, now: u64) -> Re
     apply(files, change, None, "limit apply")
 }
 
-pub fn limit(action: &LimitAction) -> Result<()> {
-    let files = Files::locate()?;
+pub fn limit(layout: &Layout, action: &LimitAction) -> Result<()> {
+    let files = Files::locate(layout)?;
     limit_with(&files, action, journal::now(), claude_session())
 }
 

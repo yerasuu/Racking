@@ -36,7 +36,7 @@ pub struct Session {
 }
 
 pub fn dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("sessions")
+    config_dir.join(rack::layout::SESSIONS_DIR)
 }
 
 fn entry_path(config_dir: &Path, pid: u32) -> PathBuf {

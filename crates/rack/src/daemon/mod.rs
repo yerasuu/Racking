@@ -20,8 +20,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use rack::client::{Client, RackError, Result, job_id, local};
+use rack::layout::Layout;
 use rack::policy::{journal, mode};
 
+use crate::policy_cmd::Files;
 use crate::watch::{Backoff, Outage, is_retryable};
 
 mod handoff;
@@ -53,7 +55,9 @@ pub enum Mode {
 pub struct Daemon<'a> {
     /// Labelled `daemon`, so the server keeps these requests apart from the agent's.
     pub client: &'a Client,
-    /// Where the lock, and the worker's `mode.json`, live.
+    /// Where the lock, the notified jobs and the policy are.
+    pub layout: &'a Layout,
+    /// `layout.state_dir()`, resolved by the caller: the worker's `mode.json` and the sessions.
     pub config_dir: &'a Path,
     /// Each server gets `<spool_root>/<server_id>/`.
     pub spool_root: &'a Path,
@@ -118,7 +122,7 @@ impl Daemon<'_> {
     pub fn run(&self) -> Result<()> {
         refuse_root(effective_uid())?;
         // Held until the process ends; the OS releases it even on a kill.
-        let _lock = lock(self.config_dir)?;
+        let _lock = lock(self.config_dir, &self.layout.daemon_lock()?)?;
         let mut backoff = Backoff::new();
         let mut outage = Outage::default();
         // A machine often boots before its network or the server: wait for it instead of exiting.
@@ -141,10 +145,11 @@ impl Daemon<'_> {
         eprintln!("rack: daemon: receiving jobs into {}", spool.dir.display());
         let injected = fault();
         let mut pruner = Pruner::default();
-        let mut handoff = handoff::Handoff::default();
+        let mut handoff = handoff::Handoff::new(Files::locate(self.layout).ok());
+        let notified = self.layout.notified_file()?;
         let mut notify = self
             .notify
-            .then(|| notify::Notify::new(self.config_dir, me.admin || me.role.as_deref() == Some("main")));
+            .then(|| notify::Notify::new(notified, me.admin || me.role.as_deref() == Some("main")));
         let mut paused = false;
         // Jobs a previous run spooled but did not hand off go first, before the first wait.
         let mut next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
@@ -379,14 +384,13 @@ pub(crate) fn effective_uid() -> Option<u32> {
 }
 
 /// One daemon per config directory: two would confirm the same jobs into one spool.
-fn lock(config_dir: &Path) -> Result<File> {
+fn lock(config_dir: &Path, path: &Path) -> Result<File> {
     create_private_dir(config_dir)?;
-    let path = config_dir.join("daemon.lock");
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
+        .open(path)
         .map_err(|e| local(&format!("open {}", path.display()), e))?;
     match file.try_lock() {
         Ok(()) => Ok(file),

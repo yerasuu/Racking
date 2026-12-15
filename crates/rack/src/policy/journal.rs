@@ -18,11 +18,11 @@ pub const AUDIT_KEEP: u32 = 3;
 const REASON_MAX: usize = 300;
 
 pub fn active_path(dir: &Path) -> PathBuf {
-    dir.join("policy-active.json")
+    dir.join(crate::layout::ACTIVE_FILE)
 }
 
 pub fn audit_path(dir: &Path) -> PathBuf {
-    dir.join("policy-audit.log")
+    dir.join(crate::layout::AUDIT_LOG)
 }
 
 #[must_use]

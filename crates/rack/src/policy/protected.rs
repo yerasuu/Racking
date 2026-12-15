@@ -187,6 +187,8 @@ pub struct Sources {
 impl Sources {
     #[must_use]
     pub fn from_env(config_dir: &Path, policy_file: &Path, extra: Vec<PathBuf>) -> Self {
+        // NOTE(layout): still reads `RACK_CONFIG` and `APPDATA` itself, as before `Layout`: the
+        // protected set moves onto `Layout` in phase 4 of #103, and its tests build `Sources` by hand.
         // A relative value is no place anyone meant: ignored, as the XDG spec asks for its variables.
         let var = |name: &str| {
             std::env::var_os(name)

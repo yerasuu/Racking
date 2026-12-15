@@ -1,44 +1,35 @@
-//! Where `rack` and `racking-mcp` find the server URL and token, and the config
-//! directory shared with the state file. One implementation, so the two binaries
-//! cannot disagree on precedence.
+//! Where `rack` and `racking-mcp` find the server URL and token, and the `rack daemon` switches.
+//! One implementation, so the two binaries cannot disagree on precedence; the files come from
+//! the `Layout` they resolved at start.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::client::{RackError, Result, local};
-
-/// `~/.config/rack` on Unix, `%APPDATA%\rack` on Windows.
-pub fn default_dir() -> Result<PathBuf> {
-    default_dir_with(&|name| std::env::var_os(name))
-}
-
-fn default_dir_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
-    let base = if cfg!(windows) {
-        env("APPDATA").map(PathBuf::from)
-    } else {
-        // A relative value is ignored, as the XDG Base Directory spec asks.
-        env("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env("HOME").map(|h| PathBuf::from(h).join(".config")))
-    };
-    base.map(|b| b.join("rack"))
-        .ok_or_else(|| RackError::Usage("cannot find a config directory; pass --state FILE".to_owned()))
-}
+use crate::layout::Layout;
 
 /// Server URL and token. Per key, the environment wins over the file in
 /// `RACK_CONFIG`, which wins over the default `rack.conf`.
-pub fn credentials() -> Result<(String, String)> {
-    credentials_with(&|name| std::env::var_os(name))
+///
+/// # Errors
+///
+/// A file that cannot be read, or no URL or no token anywhere.
+pub fn credentials(layout: &Layout) -> Result<(String, String)> {
+    credentials_in(layout, &|name| std::env::var_os(name))
 }
 
+#[cfg(test)]
 fn credentials_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<(String, String)> {
+    credentials_in(&Layout::user_with(env), env)
+}
+
+fn credentials_in(layout: &Layout, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(String, String)> {
     let var = |name: &str| env(name).filter(|v| !v.is_empty());
     let mut url = var("RACK_URL").map(|v| v.to_string_lossy().into_owned());
     let mut token = var("RACK_TOKEN").map(|v| v.to_string_lossy().into_owned());
-    let default_file = default_dir_with(env).ok().map(|d| d.join("rack.conf"));
-    if let Some(path) = var("RACK_CONFIG").map(PathBuf::from) {
-        let text = std::fs::read_to_string(&path).map_err(|e| local(&format!("read {}", path.display()), e))?;
+    let default_file = layout.rack_conf().ok();
+    if let Some(path) = layout.rack_config() {
+        let text = std::fs::read_to_string(path).map_err(|e| local(&format!("read {}", path.display()), e))?;
         fill(&text, &mut url, &mut token);
     }
     // Skipped once both keys are set, so an unreadable default file cannot break an explicit setup.
@@ -70,15 +61,15 @@ pub struct DaemonSettings {
 }
 
 /// The daemon switches, from the file in `RACK_CONFIG` if set, else the default `rack.conf`.
-pub fn daemon_settings() -> Result<DaemonSettings> {
-    daemon_settings_with(&|name| std::env::var_os(name))
-}
-
-fn daemon_settings_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<DaemonSettings> {
-    let path = match env("RACK_CONFIG").filter(|v| !v.is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => match default_dir_with(env) {
-            Ok(dir) => dir.join("rack.conf"),
+///
+/// # Errors
+///
+/// The file exists but cannot be read, or a switch is neither true nor false.
+pub fn daemon_settings(layout: &Layout) -> Result<DaemonSettings> {
+    let path: PathBuf = match layout.rack_config() {
+        Some(p) => p.to_path_buf(),
+        None => match layout.rack_conf() {
+            Ok(path) => path,
             Err(_) => return Ok(DaemonSettings::default()),
         },
     };
@@ -88,6 +79,11 @@ fn daemon_settings_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Daemon
         Err(e) => return Err(local(&format!("read {}", path.display()), e)),
     };
     parse_daemon_settings(&text).map_err(|why| RackError::Local(format!("{}: {why}", path.display())))
+}
+
+#[cfg(test)]
+fn daemon_settings_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<DaemonSettings> {
+    daemon_settings(&Layout::user_with(env))
 }
 
 fn parse_daemon_settings(text: &str) -> std::result::Result<DaemonSettings, String> {

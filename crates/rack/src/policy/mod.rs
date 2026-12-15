@@ -22,7 +22,6 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
-use crate::client::Result;
 use paths::Resolved;
 
 /// `docs/policy-example.toml`: the file `rack policy init` writes, with its comments.
@@ -214,15 +213,6 @@ impl fmt::Display for Problems {
     }
 }
 
-/// `RACK_POLICY` when the owner set it to an absolute path, else `policy.toml` in the config
-/// directory. Never a path from a job or the current directory (a relative one would be).
-pub fn policy_path() -> Result<PathBuf> {
-    match std::env::var_os("RACK_POLICY").filter(|v| !v.is_empty() && Path::new(v).is_absolute()) {
-        Some(p) => Ok(PathBuf::from(p)),
-        None => Ok(crate::config::default_dir()?.join("policy.toml")),
-    }
-}
-
 /// Reads and validates the policy at `path`; `state_dir` is where the active profile and audit
 /// log live, which no profile may reach.
 ///
@@ -233,7 +223,9 @@ pub fn load(path: &Path, state_dir: &Path) -> std::result::Result<Policy, Proble
     let text =
         std::fs::read_to_string(path).map_err(|e| Problems(vec![format!("cannot read {}: {e}", path.display())]))?;
     let mut problems = Vec::new();
-    if let Some(p) = loose_permissions(path) {
+    // NOTE(layout): the user install's rule; once another install exists, its `Layout::owner_writes`
+    // must reach here instead (phase 2).
+    if let Some(p) = crate::layout::Trust::OwnerPrivate.check(path) {
         problems.push(p);
     }
     let raw: RawPolicy = match toml::from_str(&text) {
@@ -261,27 +253,6 @@ pub fn load_optional(path: &Path, state_dir: &Path) -> std::result::Result<Optio
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         _ => load(path, state_dir).map(Some),
-    }
-}
-
-/// On Unix the file must be readable and writable by its owner only, since whoever can write it
-/// decides what the worker runs. Windows ACLs are not checked (see SECURITY.md).
-fn loose_permissions(path: &Path) -> Option<String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
-        (mode & 0o077 != 0).then(|| {
-            format!(
-                "{} has mode {mode:o}: only its owner may read or write it (chmod 600)",
-                path.display()
-            )
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
     }
 }
 

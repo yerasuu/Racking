@@ -264,7 +264,8 @@ pub struct JoinArgs<'a> {
     pub code: &'a str,
     pub server: &'a str,
     pub name: Option<&'a str>,
-    pub dir: PathBuf,
+    /// `rack.conf` in the `Layout`'s state directory, or in `--config-dir DIR`.
+    pub conf: PathBuf,
     /// The config dir is the default one, so racking-mcp finds `rack.conf` without `RACK_CONFIG`.
     pub default_dir: bool,
     pub force: bool,
@@ -275,7 +276,7 @@ pub fn join(a: &JoinArgs<'_>) -> Result<()> {
     for warning in check_server(base)? {
         eprintln!("rack: warning: {warning}");
     }
-    let conf = a.dir.join("rack.conf");
+    let conf = &a.conf;
     if conf.exists() && !a.force {
         return Err(RackError::Usage(format!(
             "{} exists already; pass --force to replace it (the old one is kept as rack.conf.bak)",
@@ -293,7 +294,7 @@ pub fn join(a: &JoinArgs<'_>) -> Result<()> {
     }
     let joined: Value = anonymous.post("/join", Some(&body))?;
     let token = joined["token"].as_str().unwrap_or_default();
-    let backup = write_conf(&conf, base, token, a.force)?;
+    let backup = write_conf(conf, base, token, a.force)?;
     println!(
         "joined as {} ({}); credentials saved in {} (mode 600)\nfingerprint: {}\n\
          The other screen must show the same four words. Waiting for {} to confirm, until {}...",
@@ -308,12 +309,12 @@ pub fn join(a: &JoinArgs<'_>) -> Result<()> {
     let me = Client::new(base, token)?.identified(env!("CARGO_PKG_VERSION"));
     match wait_confirmed(&me) {
         Ok(status) => {
-            next_steps(&status, &conf, a.default_dir);
+            next_steps(&status, conf, a.default_dir);
             Ok(())
         }
         Err(e) => {
             // The token is dead or never will work: leave no credentials that look valid.
-            if let Err(err) = undo_conf(&conf, backup.as_deref()) {
+            if let Err(err) = undo_conf(conf, backup.as_deref()) {
                 eprintln!("rack: {err}");
             }
             Err(e)

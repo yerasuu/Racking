@@ -29,10 +29,6 @@ const COLLAPSE_ABOVE: usize = 5;
 const NOTIFIER_WAIT: Duration = Duration::from_secs(10);
 const TITLE: &str = "Racking";
 
-pub fn state_path(config_dir: &Path) -> PathBuf {
-    config_dir.join("daemon-notified.json")
-}
-
 /// The ids and stages already shown, as `j7 read`.
 #[derive(Serialize, Deserialize, Default)]
 struct Shown {
@@ -63,9 +59,10 @@ pub struct Notify {
 }
 
 impl Notify {
-    pub fn new(config_dir: &Path, all: bool) -> Self {
+    /// `state` is `Layout::notified_file`.
+    pub fn new(state: PathBuf, all: bool) -> Self {
         Self {
-            state: state_path(config_dir),
+            state,
             all,
             next_at: 0,
             warned: false,

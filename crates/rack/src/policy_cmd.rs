@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use rack::client::{Client, Job, Listing, RackError, Result, job_id, local};
-use rack::config;
+use rack::layout::Layout;
 use rack::policy::decide::{self, Deny, Grant, JobFacts, Limits};
 use rack::policy::hook::{self, Context, Layers, Verdict};
 use rack::policy::journal::{self, Active, Entry};
@@ -23,16 +23,18 @@ fn denied() -> RackError {
     RackError::Local("denied by the local policy".to_owned())
 }
 
+/// The policy file and the state directory of a `Layout`, resolved: what `rack policy`, `rack mode`,
+/// `rack root` and the daemon's hand-off read and write. Plain fields, so tests point it anywhere.
 pub(crate) struct Files {
     pub(crate) policy: PathBuf,
     pub(crate) dir: PathBuf,
 }
 
 impl Files {
-    pub(crate) fn locate() -> Result<Self> {
+    pub(crate) fn locate(layout: &Layout) -> Result<Self> {
         Ok(Self {
-            policy: policy::policy_path()?,
-            dir: config::default_dir()?,
+            policy: layout.policy_file()?,
+            dir: layout.state_dir()?.to_path_buf(),
         })
     }
 
@@ -74,8 +76,8 @@ fn require(files: &Files) -> Result<Policy> {
     })
 }
 
-pub fn init(workdir: Option<&str>) -> Result<()> {
-    let files = Files::locate()?;
+pub fn init(layout: &Layout, workdir: Option<&str>) -> Result<()> {
+    let files = Files::locate(layout)?;
     let workdir = match workdir {
         Some(w) => PathBuf::from(w),
         None => default_workdir()?,
@@ -126,8 +128,8 @@ fn default_workdir() -> Result<PathBuf> {
         .ok_or_else(|| RackError::Usage(format!("{home} is not set; pass --workdir DIR")))
 }
 
-pub fn check() -> Result<()> {
-    let files = Files::locate()?;
+pub fn check(layout: &Layout) -> Result<()> {
+    let files = Files::locate(layout)?;
     let p = require(&files)?;
     let enabled = p.profiles.values().filter(|p| p.enabled).count();
     let root_enabled = p.root_actions.values().filter(|a| a.enabled).count();
@@ -141,8 +143,8 @@ pub fn check() -> Result<()> {
     Ok(())
 }
 
-pub fn show() -> Result<()> {
-    let files = Files::locate()?;
+pub fn show(layout: &Layout) -> Result<()> {
+    let files = Files::locate(layout)?;
     let p = require(&files)?;
     println!("policy: {}", files.policy.display());
     let m = files.mode();
@@ -241,9 +243,9 @@ fn gather(c: &Client, id: &str) -> Result<Seen> {
     })
 }
 
-pub fn decide(job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>) -> Result<()> {
+pub fn decide(layout: &Layout, job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>) -> Result<()> {
     let id = job_id(job)?;
-    let files = Files::locate()?;
+    let files = Files::locate(layout)?;
     let now = journal::now();
     let effective = files.mode();
     let active_path = journal::active_path(&files.dir);
@@ -373,8 +375,8 @@ pub fn decide(job: &str, accept: bool, connect: impl FnOnce() -> Result<Client>)
     Ok(())
 }
 
-pub fn release() -> Result<()> {
-    let files = Files::locate()?;
+pub fn release(layout: &Layout) -> Result<()> {
+    let files = Files::locate(layout)?;
     let path = journal::active_path(&files.dir);
     // Expired or damaged, the file goes all the same: releasing never widens what is allowed.
     let active = journal::read_active(&path, 0).ok().flatten();
@@ -433,13 +435,14 @@ fn answer_within(deadline: Duration, judge: impl FnOnce() -> Verdict + Send + 's
     })
 }
 
-pub fn hook() -> Result<()> {
+pub fn hook(layout: &Layout) -> Result<()> {
     install_panic_hook();
-    let verdict = answer_within(HOOK_DEADLINE, || {
+    let layout = layout.clone();
+    let verdict = answer_within(HOOK_DEADLINE, move || {
         let mut stdin = String::new();
         // An unreadable stdin is judged like any unreadable input: denied.
         let _ = std::io::stdin().take(4 << 20).read_to_string(&mut stdin);
-        judge_hook(&stdin)
+        judge_hook(&layout, &stdin)
     });
     if let Some(json) = verdict.render() {
         let mut out = std::io::stdout().lock();
@@ -452,8 +455,8 @@ pub fn hook() -> Result<()> {
 }
 
 /// The hook's verdict for one input, audited: an allow that cannot be logged is a deny.
-fn judge_hook(stdin: &str) -> Verdict {
-    let located = Files::locate();
+fn judge_hook(layout: &Layout, stdin: &str) -> Verdict {
+    let located = Files::locate(layout);
     let exe = std::env::current_exe().ok();
     let exe = exe.as_deref().and_then(Path::to_str);
     let (verdict, tool, active, files, mode) = match &located {
@@ -526,8 +529,8 @@ fn judge_hook(stdin: &str) -> Verdict {
     }
 }
 
-pub fn settings() -> Result<()> {
-    let files = Files::locate()?;
+pub fn settings(layout: &Layout) -> Result<()> {
+    let files = Files::locate(layout)?;
     // No policy is fine: the hook works in auto, open and off without one. A broken one is not.
     let p = match files.load_optional() {
         Ok(p) => p,

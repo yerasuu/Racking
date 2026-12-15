@@ -13,6 +13,7 @@ use rack::policy::root::{self, ActionName, Param};
 use rack::root::{Outcome, SUDO_PATHS, Status};
 
 use crate::policy_cmd::Files;
+use rack::layout::Layout;
 
 /// What `rack root` says on Windows, where this phase does not reach.
 pub const WINDOWS: &str = "rack root is not available on Windows yet; it is planned as per-action elevated scheduled \
@@ -47,8 +48,8 @@ fn load(files: &Files) -> Result<Policy> {
     }
 }
 
-pub fn list() -> Result<()> {
-    let files = Files::locate()?;
+pub fn list(layout: &Layout) -> Result<()> {
+    let files = Files::locate(layout)?;
     let p = load(&files)?;
     let m = files.mode();
     println!("root actions of {} (mode {}):", files.policy.display(), m.mode);
@@ -62,9 +63,9 @@ pub fn list() -> Result<()> {
     Ok(())
 }
 
-pub fn show(name: &str) -> Result<()> {
+pub fn show(layout: &Layout, name: &str) -> Result<()> {
     let name: ActionName = name.parse().map_err(RackError::Usage)?;
-    let files = Files::locate()?;
+    let files = Files::locate(layout)?;
     let p = load(&files)?;
     let Some(a) = p.root_actions.get(&name) else {
         return Err(RackError::Usage(format!(
@@ -128,8 +129,8 @@ const READ_FIRST: &str = "\
 #   - A syntax error in /etc/sudoers.d can break sudo: always check with visudo -cf first.
 ";
 
-pub fn setup(names: &[String]) -> Result<()> {
-    let files = Files::locate()?;
+pub fn setup(layout: &Layout, names: &[String]) -> Result<()> {
+    let files = Files::locate(layout)?;
     let p = load(&files)?;
     let user = login_name().ok_or_else(|| {
         RackError::Local("cannot tell this user's login name (no passwd entry, USER unset)".to_owned())
@@ -229,8 +230,8 @@ fn passwd_name() -> Option<String> {
 
 /// `rack root run NAME --arg KEY=VALUE...`: prints the action's output and how it ended; exits
 /// with `ACTION_FAILED` when it ran and did not succeed.
-pub fn run(name: &str, args: &[&str]) -> Result<()> {
-    let files = Files::locate()?;
+pub fn run(layout: &Layout, name: &str, args: &[&str]) -> Result<()> {
+    let files = Files::locate(layout)?;
     let outcome = run_with(&files, name, args, rack::root::find_sudo)?;
     let mut stdout = std::io::stdout().lock();
     let printed = stdout
