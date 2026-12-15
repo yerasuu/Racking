@@ -214,6 +214,7 @@ fn passwd_home() -> Option<PathBuf> {
 }
 
 /// The home field of `uid`'s line in passwd text.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn home_of(passwd: &str, uid: u32) -> Option<PathBuf> {
     passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();

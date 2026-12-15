@@ -4,3 +4,5 @@ target/
 bin/
 config/server.toml
 config/traefik-dynamic.yml
+dist/
+.env

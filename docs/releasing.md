@@ -21,6 +21,10 @@ Stable releases only: `X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` test buil
 
 `scripts/release-gate.sh` refuses a tag that is not annotated, does not match the workspace version or the `Cargo.lock` entries of `rack`, `racking-server` and `racking-mcp`, has no `tag-changelog/vX.Y.Z.md` or no `CHANGELOG.md` section, or is not on `origin/main`. A failed gate stops the release before anything is built or published.
 
+## Local build
+
+`scripts/build.sh` builds everything a deployment needs into `dist/` (git-ignored): the Linux `rack`, `racking-mcp` and `racking-server`, the Windows `rack.exe` and `racking-mcp.exe` (cross-built with zig, see [building-windows.md](building-windows.md); `--no-windows` skips them), the tracked tree at `HEAD` as `racking-deploy-VERSION.tar.gz` (Dockerfile, `compose.yaml`, config example, `scripts/lan`; copy it to the Pi and follow [setup-lan.md](setup-lan.md)), and `SHA256SUMS`. The server image is built on the machine that runs it (`docker compose up -d --build`), so an arm64 Pi builds natively. To install the new clients on this machine: `install/install.sh --from dist/linux`.
+
 ## Not automated
 
 - The server image is not published to a registry; `docs/deploy.md` builds it on the host. The server binary reaches clients through `rack publish` (`docs/updating.md`).
