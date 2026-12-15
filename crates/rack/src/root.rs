@@ -208,8 +208,9 @@ pub(crate) mod tests {
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).expect("dir");
             let path = dir.join("sudo");
-            fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("script");
+            fs::write(&path, format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{body}\n")).expect("script");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            wait_until_executable(&path);
             Self { dir, path }
         }
 
@@ -224,6 +225,25 @@ pub(crate) mod tests {
 
         pub(crate) fn file(&self, name: &str) -> String {
             fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+        }
+    }
+
+    /// Tests run in parallel threads, and a `fork` in another test copies the write handle of the
+    /// script just written until that child execs: running the script meanwhile fails with
+    /// `ETXTBSY` ("text file busy"). The stray copies close on their own within moments, so run
+    /// the script's `--probe` exit until it no longer fails that way.
+    fn wait_until_executable(path: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Command::new(path).arg("--probe").status() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => {
+                    result.expect("probe the fake sudo");
+                    return;
+                }
+            }
         }
     }
 

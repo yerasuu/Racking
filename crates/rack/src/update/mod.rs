@@ -39,7 +39,7 @@ struct Failure {
 pub fn check(c: &Client, channel: Channel) -> Result<()> {
     let current = current()?;
     let available = origin::latest(c, TARGET, channel)?;
-    print!("{}", check_lines(&current, &available, channel));
+    rack::out!("{}", check_lines(&current, &available, channel));
     Ok(())
 }
 
@@ -110,7 +110,7 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
         )
     })?;
     if release.version <= current {
-        println!("rack {current} is up to date (available {})", release.version);
+        rack::outln!("rack {current} is up to date (available {})", release.version);
         return Ok(());
     }
     let exe = std::env::current_exe().map_err(|e| {
@@ -145,7 +145,7 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
         eprintln!("rack: could not remove {}: {e}", tmp.display());
     }
     result.map_err(|f| failed(&current, f))?;
-    println!("rack updated {current} -> {}", release.version);
+    rack::outln!("rack updated {current} -> {}", release.version);
     Ok(())
 }
 
@@ -239,7 +239,7 @@ pub fn publish(c: &Client, target: &str, version: Option<&str>, file: &Path) -> 
     }
     let v = version.to_string();
     let published: Value = c.put_file(&format!("/dist/{target}/rack"), file, &[("X-Version", &v)])?;
-    println!(
+    rack::outln!(
         "published rack {v} for {target} in the {} slot: {} bytes, sha256 {}",
         published["slot"].as_str().unwrap_or("stable"),
         published["size"],
@@ -249,7 +249,7 @@ pub fn publish(c: &Client, target: &str, version: Option<&str>, file: &Path) -> 
 }
 
 pub fn print_version() {
-    println!("{}", version_line(CURRENT));
+    rack::outln!("{}", version_line(CURRENT));
 }
 
 /// What `rack --version` prints and `reported_version` reads back: the whole

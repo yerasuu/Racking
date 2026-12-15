@@ -17,7 +17,7 @@ use rack::layout::Layout;
 /// Prints one line with every control character escaped, so a stored value or a reason quoting
 /// a damaged file can never forge a line or a terminal escape.
 fn out(line: &str) {
-    println!("{}", printable(line));
+    rack::outln!("{}", printable(line));
 }
 
 fn printable(text: &str) -> String {
@@ -39,29 +39,29 @@ pub fn show(layout: &Layout) -> Result<()> {
     let now = journal::now();
     // Not through `Files`: a broken install has no files, and still shows its mode (off) and why.
     let m = layout.mode(now)?;
-    println!("mode: {}", m.mode);
+    rack::outln!("mode: {}", m.mode);
     if let Some(r) = &m.recipe {
         out(&format!("recipe: {r}"));
     }
     match m.set_at {
-        Some(at) => println!("since: {}", mode::utc(at)),
-        None if m.fallback.is_none() => println!("since: never set (auto is the default)"),
-        None => println!("since: -"),
+        Some(at) => rack::outln!("since: {}", mode::utc(at)),
+        None if m.fallback.is_none() => rack::outln!("since: never set (auto is the default)"),
+        None => rack::outln!("since: -"),
     }
     match m.expires_at {
-        Some(at) => println!(
+        Some(at) => rack::outln!(
             "expires: {} (in {}), then {}",
             mode::utc(at),
             mode::duration(at.saturating_sub(now)),
             m.then.unwrap_or(Mode::Auto)
         ),
-        None => println!("expires: never"),
+        None => rack::outln!("expires: never"),
     }
     if let Some(why) = &m.fallback {
         out(&format!("reason: {why}"));
     }
-    println!("layers (a call goes through only if every layer lets it):");
-    println!("  mode {}: {}", m.mode, m.mode.summary());
+    rack::outln!("layers (a call goes through only if every layer lets it):");
+    rack::outln!("  mode {}: {}", m.mode, m.mode.summary());
     for l in &m.limits {
         let note = if m.mode == Mode::Off {
             " (kept; off denies more)"
@@ -86,7 +86,7 @@ pub fn list(layout: &Layout) -> Result<()> {
         } else {
             " "
         };
-        println!("{mark} {:<10} {}", m.as_str(), m.summary());
+        rack::outln!("{mark} {:<10} {}", m.as_str(), m.summary());
     }
     match files.load_optional() {
         Ok(Some(p)) => {
@@ -545,7 +545,7 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
     let (decision, raises, what) = match action {
         LimitAction::List => {
             if stored.limits.is_empty() {
-                println!("no limits");
+                rack::outln!("no limits");
             }
             for l in &stored.limits {
                 out(&format!("{l}: {}", l.describe()));
@@ -558,7 +558,7 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
             }
             stored.limits = merged(std::mem::take(&mut stored.limits), parse_limits(specs)?);
             if stored.limits.len() == before.len() {
-                println!("limits: already in force, nothing changed");
+                rack::outln!("limits: already in force, nothing changed");
                 return Ok(());
             }
             ("limit-add", false, format!("limit add {}", specs.join(" ")))
@@ -581,7 +581,7 @@ fn limit_with(files: &Files, action: &LimitAction, now: u64, under_claude: Optio
         }
         LimitAction::Clear => {
             if stored.limits.is_empty() {
-                println!("no limits");
+                rack::outln!("no limits");
                 return Ok(());
             }
             stored.limits.clear();

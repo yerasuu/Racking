@@ -37,7 +37,7 @@ fn load(files: &Files) -> Result<Policy> {
         ))),
         Err(problems) => {
             for p in &problems.0 {
-                println!("problem: {p}");
+                rack::outln!("problem: {p}");
             }
             Err(RackError::Local(format!(
                 "{} has {} problem(s); no root action runs until it validates",
@@ -52,13 +52,13 @@ pub fn list(layout: &Layout) -> Result<()> {
     let files = Files::locate(layout)?;
     let p = load(&files)?;
     let m = files.mode();
-    println!("root actions of {} (mode {}):", files.policy.display(), m.mode);
+    rack::outln!("root actions of {} (mode {}):", files.policy.display(), m.mode);
     if p.root_actions.is_empty() {
-        println!("none ([root.actions.NAME] in policy.toml; rack help root)");
+        rack::outln!("none ([root.actions.NAME] in policy.toml; rack help root)");
     }
     for (name, a) in &p.root_actions {
         let state = if a.enabled { "enabled" } else { "disabled" };
-        println!("{name} ({state}): {}", printable(&a.description));
+        rack::outln!("{name} ({state}): {}", printable(&a.description));
     }
     Ok(())
 }
@@ -72,24 +72,24 @@ pub fn show(layout: &Layout, name: &str) -> Result<()> {
             "there is no root action {name} (rack root list)"
         )));
     };
-    println!("action: {name} ({})", if a.enabled { "enabled" } else { "disabled" });
-    println!("description: {}", printable(&a.description));
-    println!("argv: {}", a.display());
+    rack::outln!("action: {name} ({})", if a.enabled { "enabled" } else { "disabled" });
+    rack::outln!("description: {}", printable(&a.description));
+    rack::outln!("argv: {}", a.display());
     for (pname, param) in &a.params {
         match param {
-            Param::Allow(list) => println!("param {pname}: one of {}", list.join(", ")),
-            Param::Token => println!("param {pname}: a token, [a-z0-9][a-z0-9._+-] up to 64 (no sudoers line)"),
+            Param::Allow(list) => rack::outln!("param {pname}: one of {}", list.join(", ")),
+            Param::Token => rack::outln!("param {pname}: a token, [a-z0-9][a-z0-9._+-] up to 64 (no sudoers line)"),
         }
     }
-    println!("timeout: {} s", a.timeout_secs);
-    println!("max output: {} bytes", a.max_output_bytes);
+    rack::outln!("timeout: {} s", a.timeout_secs);
+    rack::outln!("max output: {} bytes", a.max_output_bytes);
     let profiles: Vec<&str> = p
         .profiles
         .iter()
         .filter(|(_, prof)| prof.root_actions.iter().any(|r| r == name.as_str()))
         .map(|(n, _)| n.as_str())
         .collect();
-    println!(
+    rack::outln!(
         "profiles listing it: {}",
         if profiles.is_empty() {
             "none".to_owned()
@@ -104,11 +104,11 @@ pub fn show(layout: &Layout, name: &str) -> Result<()> {
         Err(e) => Some(e.clone()),
     };
     match now {
-        None => println!(
+        None => rack::outln!(
             "may run now: yes (mode {}), once its sudoers lines are installed",
             m.mode
         ),
-        Some(why) => println!("may run now: no: {}", printable(&why)),
+        Some(why) => rack::outln!("may run now: no: {}", printable(&why)),
     }
     Ok(())
 }
@@ -136,7 +136,7 @@ pub fn setup(layout: &Layout, names: &[String]) -> Result<()> {
         RackError::Local("cannot tell this user's login name (no passwd entry, USER unset)".to_owned())
     })?;
     let (text, complete) = setup_text(&p, names, &user)?;
-    print!("{text}");
+    rack::out!("{text}");
     if complete {
         Ok(())
     } else {

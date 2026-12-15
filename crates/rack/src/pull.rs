@@ -55,7 +55,7 @@ impl Pull<'_> {
                 let printed_only =
                     text::is_delivery(&job.kind) && !(job.kind == "report" && self.reports == Reports::Note);
                 if let Some(line) = text::incoming(job).filter(|_| printed_only) {
-                    println!("{line}");
+                    rack::outln!("{line}");
                     if !blocked {
                         state.pull_since = job.seq;
                     }
@@ -63,21 +63,21 @@ impl Pull<'_> {
                     continue;
                 }
                 match state.links.get(&job.id).cloned() {
-                    Some(link) if link.synced => println!("{} already pulled as #{}", job.id, link.id),
+                    Some(link) if link.synced => rack::outln!("{} already pulled as #{}", job.id, link.id),
                     Some(link) => match self.put_link(&job.id, &link) {
                         Ok(()) => {
-                            println!("{} linked as #{}", job.id, link.id);
+                            rack::outln!("{} linked as #{}", job.id, link.id);
                             state.links.insert(job.id.clone(), LocalLink { synced: true, ..link });
                         }
                         Err(e) => {
-                            println!("{} made #{} but not linked yet: {}", job.id, link.id, one_line(&e));
+                            rack::outln!("{} made #{} but not linked yet: {}", job.id, link.id, one_line(&e));
                             blocked = true;
                         }
                     },
                     None => match self.pull_one(job, state) {
-                        Ok(done) => println!("{}", done_line(job, &done)),
+                        Ok(done) => rack::outln!("{}", done_line(job, &done)),
                         Err(e) => {
-                            println!("{} not pulled: {}", job.id, one_line(&e));
+                            rack::outln!("{} not pulled: {}", job.id, one_line(&e));
                             blocked = true;
                         }
                     },
@@ -93,7 +93,7 @@ impl Pull<'_> {
             since = listing.next;
         }
         if seen == 0 {
-            println!("nothing new");
+            rack::outln!("nothing new");
         }
         Ok(())
     }

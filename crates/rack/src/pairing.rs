@@ -44,7 +44,7 @@ pub fn invite(
     let made: Value = c.post("/admin/invites", Some(&body))?;
     let id = made["id"].as_i64().unwrap_or_default();
     let code = made["code"].as_str().unwrap_or_default();
-    println!(
+    rack::outln!(
         "invite {id} for {} ({}), expires {}\ncode: {code}\n\nOn the other machine run:\n  rack join {code} --server {}\n\
          Give the code only to that machine's owner, by a channel you trust.",
         made["name"].as_str().unwrap_or("?"),
@@ -53,7 +53,7 @@ pub fn invite(
         c.base()
     );
     if no_wait {
-        println!("then: rack link --resume {id}");
+        rack::outln!("then: rack link --resume {id}");
         return Ok(());
     }
     wait_and_decide(c, id, yes_if)
@@ -78,14 +78,14 @@ pub fn wait_and_decide(c: &Client, id: i64, yes_if: Option<&str>) -> Result<()> 
             }
             "redeemed" => break invite,
             "confirmed" => {
-                println!("invite {id} is confirmed already");
+                rack::outln!("invite {id} is confirmed already");
                 return Ok(());
             }
             other => return Err(failed(format!("invite {id} is {other}: no link"))),
         }
     };
     let fingerprint = invite["fingerprint"].as_str().unwrap_or_default();
-    println!(
+    rack::outln!(
         "redeemed by {} ({}): os {}, rack {}, from {}\nfingerprint: {fingerprint}\nconfirm before {}",
         invite["name"].as_str().unwrap_or("?"),
         invite["role"].as_str().unwrap_or("?"),
@@ -111,11 +111,11 @@ pub fn wait_and_decide(c: &Client, id: i64, yes_if: Option<&str>) -> Result<()> 
     let name = invite["name"].as_str().unwrap_or("?");
     if yes {
         let _: Value = c.post(&format!("/admin/invites/{id}/confirm"), None)?;
-        println!("confirmed: linked with {name}");
+        rack::outln!("confirmed: linked with {name}");
         Ok(())
     } else {
         let _: Value = c.post(&format!("/admin/invites/{id}/deny"), None)?;
-        println!("denied: {name} and its token are deleted");
+        rack::outln!("denied: {name} and its token are deleted");
         Err(failed(format!("invite {id} denied")))
     }
 }
@@ -176,7 +176,7 @@ pub fn list_invites(c: &Client) -> Result<()> {
     let all: Value = c.get("/admin/invites")?;
     let invites = all["invites"].as_array().map(Vec::as_slice).unwrap_or_default();
     if invites.is_empty() {
-        println!("no pending invites");
+        rack::outln!("no pending invites");
     }
     for i in invites {
         let mut line = format!(
@@ -195,20 +195,20 @@ pub fn list_invites(c: &Client) -> Result<()> {
             )),
             _ => line.push_str(&format!(", expires {}", i["expires_at"].as_str().unwrap_or("?"))),
         }
-        println!("{line}");
+        rack::outln!("{line}");
     }
     Ok(())
 }
 
 pub fn cancel(c: &Client, id: i64) -> Result<()> {
     let _: Value = c.delete(&format!("/admin/invites/{id}"))?;
-    println!("invite {id} voided: its code no longer works");
+    rack::outln!("invite {id} voided: its code no longer works");
     Ok(())
 }
 
 pub fn pair(c: &Client, a: &str, b: &str) -> Result<()> {
     let made: Value = c.post("/admin/links", Some(&json!({"a": a, "b": b})))?;
-    println!("linked {a} and {b}");
+    rack::outln!("linked {a} and {b}");
     // A link does not grant sending between workers; the server's hint says which `[permissions]` entry
     // does. A server older than the field sends none, and then there is nothing to add.
     if made["sends"]["a_to_b"] == false || made["sends"]["b_to_a"] == false {
@@ -224,7 +224,7 @@ pub fn links(c: &Client) -> Result<()> {
     let mine: Value = c.get("/agent-links")?;
     let list = mine["links"].as_array().map(Vec::as_slice).unwrap_or_default();
     if list.is_empty() {
-        println!("not linked with any agent yet");
+        rack::outln!("not linked with any agent yet");
     }
     for l in list {
         let mut line = format!(
@@ -237,24 +237,24 @@ pub fn links(c: &Client) -> Result<()> {
         if let Some(at) = l["confirmed_at"].as_str() {
             line.push_str(&format!(" {at}"));
         }
-        println!("{line}");
+        rack::outln!("{line}");
     }
     if mine["source"] == "file" {
-        println!("(this agent is in the server's config file, so it is linked with every agent)");
+        rack::outln!("(this agent is in the server's config file, so it is linked with every agent)");
     }
     Ok(())
 }
 
 pub fn unlink(c: &Client, a: &str, b: &str) -> Result<()> {
     let gone: Value = c.delete(&format!("/admin/links/{a}/{b}"))?;
-    println!("unlinked {a} and {b}");
+    rack::outln!("unlinked {a} and {b}");
     for name in gone["revoked"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
     {
-        println!("{name} joined through that link: its token no longer works; its jobs are kept");
+        rack::outln!("{name} joined through that link: its token no longer works; its jobs are kept");
     }
     Ok(())
 }
@@ -295,7 +295,7 @@ pub fn join(a: &JoinArgs<'_>) -> Result<()> {
     let joined: Value = anonymous.post("/join", Some(&body))?;
     let token = joined["token"].as_str().unwrap_or_default();
     let backup = write_conf(conf, base, token, a.force)?;
-    println!(
+    rack::outln!(
         "joined as {} ({}); credentials saved in {} (mode 600)\nfingerprint: {}\n\
          The other screen must show the same four words. Waiting for {} to confirm, until {}...",
         joined["name"].as_str().unwrap_or("?"),
@@ -337,7 +337,7 @@ fn wait_confirmed(c: &Client) -> Result<Value> {
         match status["state"].as_str() {
             Some("pending") if Instant::now() < deadline => {}
             Some("confirmed") => {
-                println!(
+                rack::outln!(
                     "linked with {}",
                     status["inviter"].as_str().unwrap_or("the server owner")
                 );
@@ -345,7 +345,7 @@ fn wait_confirmed(c: &Client) -> Result<Value> {
             }
             Some("pending") => return Err(failed("no confirmation in time".to_owned())),
             _ => {
-                println!("denied");
+                rack::outln!("denied");
                 return Err(failed("the link was denied; the token is dead".to_owned()));
             }
         }
@@ -358,13 +358,13 @@ fn next_steps(status: &Value, conf: &Path, default_dir: bool) {
     } else {
         format!("--env RACK_CONFIG={} ", conf.display())
     };
-    println!(
+    rack::outln!(
         "\nNext steps:\n  1. Register the MCP tools; racking-mcp reads the url and token from rack.conf, so the \
          token never goes on a command line:\n       claude mcp add --scope user {env}--transport stdio racking -- \
          racking-mcp\n  2. Read how to behave: rack guide"
     );
     if status["role"] == "worker" {
-        println!(
+        rack::outln!(
             "  3. Worker: to let jobs wake a session (rack listen), put \"crossSessionInbound\": \"accept\" only \
              in that session's --settings file, never in the user settings, where it would apply to every \
              session (rack help listen)."

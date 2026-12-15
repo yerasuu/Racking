@@ -94,7 +94,7 @@ impl Files {
 fn require(files: &Files) -> Result<Policy> {
     files.load().map_err(|problems| {
         for p in &problems.0 {
-            println!("problem: {p}");
+            rack::outln!("problem: {p}");
         }
         RackError::Local(format!(
             "{} has {} problem(s); nothing is allowed until it validates",
@@ -143,7 +143,7 @@ pub fn init(layout: &Layout, workdir: Option<&str>) -> Result<()> {
     file.write_all(text.as_bytes())
         .map_err(|e| local(&format!("write {}", files.policy.display()), e))?;
     fs::create_dir_all(&workdir).map_err(|e| local(&format!("create {shown}"), e))?;
-    println!(
+    rack::outln!(
         "wrote {} (workdir {shown}); only the workdir profile is enabled. Read it, then run rack policy check",
         files.policy.display()
     );
@@ -162,7 +162,7 @@ pub fn check(layout: &Layout) -> Result<()> {
     let p = require(&files)?;
     let enabled = p.profiles.values().filter(|p| p.enabled).count();
     let root_enabled = p.root_actions.values().filter(|a| a.enabled).count();
-    println!(
+    rack::outln!(
         "ok: {} is valid, {} profile(s), {enabled} enabled, {} mode recipe(s), {} root action(s), {root_enabled} enabled",
         files.policy.display(),
         p.profiles.len(),
@@ -175,9 +175,9 @@ pub fn check(layout: &Layout) -> Result<()> {
 pub fn show(layout: &Layout) -> Result<()> {
     let files = Files::locate(layout)?;
     let p = require(&files)?;
-    println!("policy: {}", files.policy.display());
+    rack::outln!("policy: {}", files.policy.display());
     let m = files.mode();
-    println!(
+    rack::outln!(
         "mode: {}{} (rack mode show)",
         m.mode,
         if m.mode.uses_profiles() {
@@ -186,8 +186,8 @@ pub fn show(layout: &Layout) -> Result<()> {
             ": the profiles below apply only in profile and supervised"
         }
     );
-    println!("workdir: {}", p.workdir.as_str());
-    println!(
+    rack::outln!("workdir: {}", p.workdir.as_str());
+    rack::outln!(
         "worker: max_open_jobs {}, max_runtime_secs {}, max_output_bytes {}, max_hops {}, accept_from {}, no_profile {}",
         p.max_open_jobs,
         p.max_runtime_secs,
@@ -201,9 +201,9 @@ pub fn show(layout: &Layout) -> Result<()> {
     );
     for (name, prof) in &p.profiles {
         let state = if prof.enabled { "enabled" } else { "disabled" };
-        println!("\nprofile {name} ({state}): {}", prof.description);
+        rack::outln!("\nprofile {name} ({state}): {}", prof.description);
         for rule in &prof.run {
-            println!("  run: {}", rule.display());
+            rack::outln!("  run: {}", rule.display());
         }
         let list = |items: Vec<&str>| {
             if items.is_empty() {
@@ -212,41 +212,41 @@ pub fn show(layout: &Layout) -> Result<()> {
                 items.join(", ")
             }
         };
-        println!("  read: {}", list(prof.read.iter().map(|r| r.as_str()).collect()));
-        println!("  write: {}", list(prof.write.iter().map(|r| r.as_str()).collect()));
-        println!("  network: {}", list(prof.network.iter().map(String::as_str).collect()));
+        rack::outln!("  read: {}", list(prof.read.iter().map(|r| r.as_str()).collect()));
+        rack::outln!("  write: {}", list(prof.write.iter().map(|r| r.as_str()).collect()));
+        rack::outln!("  network: {}", list(prof.network.iter().map(String::as_str).collect()));
         if !prof.env_allow.is_empty() {
-            println!("  env: {}", prof.env_allow.join(", "));
+            rack::outln!("  env: {}", prof.env_allow.join(", "));
         }
         if let Some(t) = prof.timeout_secs {
-            println!("  timeout: {t} s");
+            rack::outln!("  timeout: {t} s");
         }
-        println!("  max output: {} bytes", prof.max_output_bytes);
-        println!("  returns: {}", list(prof.returns.iter().map(String::as_str).collect()));
+        rack::outln!("  max output: {} bytes", prof.max_output_bytes);
+        rack::outln!("  returns: {}", list(prof.returns.iter().map(String::as_str).collect()));
         if !prof.root_actions.is_empty() {
-            println!("  root actions: {}", prof.root_actions.join(", "));
+            rack::outln!("  root actions: {}", prof.root_actions.join(", "));
         }
     }
     for (name, a) in &p.root_actions {
         let state = if a.enabled { "enabled" } else { "disabled" };
-        println!("\nroot action {name} ({state}): {}", a.display());
+        rack::outln!("\nroot action {name} ({state}): {}", a.display());
     }
     for (name, r) in &p.recipes {
-        println!("\nmode recipe {name}: base {}", r.base);
+        rack::outln!("\nmode recipe {name}: base {}", r.base);
         for l in &r.limits {
-            println!("  {l}: {}", l.describe());
+            rack::outln!("  {l}: {}", l.describe());
         }
     }
     match journal::read_active(&journal::active_path(&files.dir), journal::now()) {
-        Ok(Some(a)) => println!(
+        Ok(Some(a)) => rack::outln!(
             "\nactive: profile {} for {} from {}, {} s left",
             a.profile,
             a.job,
             a.from,
             a.expires_at.saturating_sub(journal::now())
         ),
-        Ok(None) => println!("\nactive: none"),
-        Err(e) => println!("\nactive: {e}"),
+        Ok(None) => rack::outln!("\nactive: none"),
+        Err(e) => rack::outln!("\nactive: {e}"),
     }
     Ok(())
 }
@@ -290,7 +290,7 @@ pub fn decide(layout: &Layout, job: &str, accept: bool, connect: impl FnOnce() -
         reason: "",
     };
     let deny = |entry: &Entry, reason: &str| -> Result<()> {
-        println!("deny reason={reason}");
+        rack::outln!("deny reason={reason}");
         let entry = Entry {
             decision: "deny",
             reason,
@@ -366,7 +366,7 @@ pub fn decide(layout: &Layout, job: &str, accept: bool, connect: impl FnOnce() -
     if let Err(e) = files.audit(&entry) {
         return deny(&entry, &format!("nothing is allowed without an audit line: {e}"));
     }
-    println!("allow profile={profile} reason={reason}");
+    rack::outln!("allow profile={profile} reason={reason}");
     if !accept {
         return Ok(());
     }
@@ -391,11 +391,12 @@ pub fn decide(layout: &Layout, job: &str, accept: bool, connect: impl FnOnce() -
         ))
     })?;
     match grant {
-        Grant::Profile(name) => println!(
+        Grant::Profile(name) => rack::outln!(
             "accepted {}: profile {name} is active for {} s, until rack policy release or expiry",
-            active.job, runtime
+            active.job,
+            runtime
         ),
-        Grant::Mode(m) => println!(
+        Grant::Mode(m) => rack::outln!(
             "accepted {}: working in mode {m} for {} s, until rack policy release or expiry",
             active.job,
             expires_at - now
@@ -411,7 +412,7 @@ pub fn release(layout: &Layout) -> Result<()> {
     let active = journal::read_active(&path, 0).ok().flatten();
     journal::clear_active(&path).map_err(RackError::Local)?;
     let Some(a) = active else {
-        println!("no active profile");
+        rack::outln!("no active profile");
         return Ok(());
     };
     let entry = Entry {
@@ -428,7 +429,7 @@ pub fn release(layout: &Layout) -> Result<()> {
     if let Err(e) = files.audit(&entry) {
         eprintln!("rack: {e}");
     }
-    println!("released profile {} of {}", a.profile, a.job);
+    rack::outln!("released profile {} of {}", a.profile, a.job);
     Ok(())
 }
 
@@ -571,7 +572,7 @@ pub fn settings(layout: &Layout) -> Result<()> {
         .ok_or_else(|| RackError::Local("the path of the rack binary is not UTF-8".to_owned()))?;
     let json =
         serde_json::to_string_pretty(&hook::settings_for(p.as_ref(), exe)).map_err(|e| local("print settings", e))?;
-    println!("{json}");
+    rack::outln!("{json}");
     Ok(())
 }
 

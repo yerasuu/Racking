@@ -8,6 +8,7 @@ pub mod guide;
 pub mod history;
 pub mod layout;
 pub mod needs;
+pub mod out;
 pub mod policy;
 pub mod receipts;
 pub mod release;

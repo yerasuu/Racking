@@ -1333,3 +1333,62 @@ fn overdue_and_close_say_plainly_that_an_old_server_lacks_receipts() {
         );
     }
 }
+
+/// `rack ... | grep -q ...` under `set -o pipefail`: the reader is gone before `rack` writes. Rust ignores
+/// SIGPIPE, so a bare `println!` would panic; `rack` must end quietly with status 0 instead.
+#[test]
+fn a_closed_stdout_pipe_ends_quietly_for_every_printing_command() {
+    let env = Env::with_roles();
+    for args in [
+        &["mode", "show"][..],
+        &["help"],
+        &["guide"],
+        &["agents"],
+        &["inbox"],
+        &["outbox"],
+        &["--version"],
+    ] {
+        for attempt in 0..5 {
+            let mut child = env.command("linux", args).spawn().expect("run rack");
+            // Closing the read end now beats any write: starting the process takes far longer.
+            drop(child.stdout.take());
+            drop(child.stdin.take());
+            let out = child.wait_with_output().expect("rack output");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.contains("panicked") && !stderr.contains("failed printing"),
+                "rack {args:?} #{attempt} panicked: {stderr}"
+            );
+            assert_eq!(out.status.code(), Some(0), "rack {args:?} #{attempt}: {stderr}");
+        }
+    }
+}
+
+/// Every print in the `rack` sources goes through `out!`/`outln!` (a closed pipe ends the process
+/// quietly); the few direct writers to stdout handle the error themselves and are listed here.
+#[test]
+fn no_bare_print_macro_in_the_sources() {
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("out.rs") {
+                let text = fs::read_to_string(&path).expect("source");
+                for (n, line) in text.lines().enumerate() {
+                    let code = line.split("//").next().unwrap_or_default();
+                    let bare = |mac: &str| {
+                        code.match_indices(mac)
+                            .any(|(i, _)| !code[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_'))
+                    };
+                    if bare("println!") || bare("print!") {
+                        found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+    assert!(found.is_empty(), "use rack::out!/outln!:\n{}", found.join("\n"));
+}
