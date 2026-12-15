@@ -23,6 +23,7 @@ use crate::policy::mode_store::{ModeStore, Reading};
 use crate::policy::protected::{self, FLAVOR, Flavor, Sources, SystemPlaces};
 
 pub use facts::SystemRoot;
+pub use system::{ENVIRONMENTS_FILE, INSTALL_FILE, SystemInstall, parse_install};
 
 /// The worker's policy.
 pub const POLICY_FILE: &str = "policy.toml";
@@ -54,6 +55,9 @@ pub const WORKER_HOME: &str = "home";
 /// The system install's fixed directories the protected set of `auto` names: the owner's, and
 /// those whose `rack*` entries are the install's sudoers drop-ins and service units.
 const SYSTEM_OWNER_DIR: &str = "/etc/rack";
+/// The worker's sudoers drop-in that `rack install --system` writes. It does not start with
+/// `rack`, so the protected set names it on its own.
+pub const SYSTEM_SUDOERS: &str = "/etc/sudoers.d/50-rack-worker";
 const SYSTEM_RACK_NAMED: &[&str] = &[
     "/etc/sudoers.d",
     "/etc/systemd/system",
@@ -677,6 +681,7 @@ impl Layout {
         let state = self.state_dir()?;
         let mut places = vec![self.policy_dir()?.to_path_buf()];
         places.extend(fixed(SYSTEM_OWNER_DIR));
+        places.extend(fixed(SYSTEM_SUDOERS));
         // Only `rack` writes these; the agent's file tools and commands may not (`rm limits.json`
         // would undo main's limits, the log is the record of what it did, the spool and sessions
         // hold job bodies and inbox tokens).
@@ -703,6 +708,21 @@ impl Layout {
             names: vec![MODE_OVERLAY.to_owned()],
             sudo: self.sudo,
         }))
+    }
+
+    /// The name of the environment of `environments.toml` under `root` that declares this machine
+    /// (hostname and machine id, read under `root` too) and has not expired; for `rack install
+    /// --system --sudo full`, which writes it into `install.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Why no entry qualifies: the file is missing, not root's (`root.uid()`), damaged, names
+    /// other machines only, or the matching entry expired. Always on a system without file owners.
+    pub fn this_machine_environment(root: &SystemRoot) -> std::result::Result<String, String> {
+        if !platform::FILE_MODES {
+            return Err("this system has no file owners to check environments.toml with".to_owned());
+        }
+        system::this_machine(&facts::Machine { root }, root)
     }
 
     /// The lock of `rack watch` and `rack listen`: it follows the state file (`--state` moves

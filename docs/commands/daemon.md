@@ -62,7 +62,7 @@ When the server cannot be reached, or answers 429 or 5xx, it retries after 1, 2,
 
 ## User level only
 
-The daemon runs as the user whose agent it serves, never as root or a system service: no `sudo`, no system paths, no setuid. It refuses to start as uid 0 (exit 1). On Windows it cannot tell an elevated administrator token cheaply: do not run it elevated. The owner installs it; an agent never does.
+The daemon runs as the user whose agent it serves, never as root. The one system service is the system install's (`rack install --system`): its unit `rack-daemon.service` runs `rack daemon` as the worker user `rack-worker`, still never root. Otherwise never a system service: no `sudo`, no system paths, no setuid. It refuses to start as uid 0 (exit 1). On Windows it cannot tell an elevated administrator token cheaply: do not run it elevated. The owner installs it; an agent never does.
 
 A systemd user unit, `~/.config/systemd/user/rack-daemon.service` (adjust the path to `rack`):
 

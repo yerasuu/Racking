@@ -42,6 +42,12 @@ impl SystemRoot {
         }
     }
 
+    /// The prefix every fixed path lies under, or `None` for the real `/`.
+    #[must_use]
+    pub fn prefix(&self) -> Option<&Path> {
+        self.prefix.as_deref()
+    }
+
     /// Where the walk up a root file's directories stops (inclusive): `/`, or the test root.
     #[must_use]
     pub fn top(&self) -> &Path {
@@ -51,6 +57,16 @@ impl SystemRoot {
     #[must_use]
     pub fn uid(&self) -> u32 {
         self.uid
+    }
+
+    /// Every fixed system path under `prefix`, owned by `uid`: the staging root of `rack install
+    /// --system --root DIR`. `Layout` never builds one of these; it resolves through `from_env`.
+    #[must_use]
+    pub fn under(prefix: &Path, uid: u32) -> Self {
+        Self {
+            prefix: Some(prefix.to_path_buf()),
+            uid,
+        }
     }
 
     /// A test root at `prefix` owned by `uid`, for unit tests that cannot make root's files.

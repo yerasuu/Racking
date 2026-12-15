@@ -71,6 +71,10 @@ pub const FOLDS_CASE: bool = imp::FOLDS_CASE;
 /// `root_cmd::WINDOWS`.
 pub const ROOT_ACTIONS: bool = imp::ROOT_ACTIONS;
 
+/// `rack install --system` can set this machine up (decision #101): Linux only, since it needs
+/// `useradd`, `visudo`, systemd and file owners. macOS and Windows refuse it.
+pub const SYSTEM_INSTALL: bool = imp::SYSTEM_INSTALL;
+
 /// The system refuses to overwrite or delete a running executable (Windows), so `rack update`
 /// moves the old one aside instead of renaming over it.
 pub const RUNNING_EXE_LOCKED: bool = imp::RUNNING_EXE_LOCKED;
@@ -148,6 +152,23 @@ pub fn file_id(meta: &Metadata) -> Option<(u64, u64)> {
 /// The owner could not be changed (not root, say).
 pub fn give_to(file: &File, uid: u32) -> io::Result<()> {
     imp::give_to(file, uid)
+}
+
+/// Sets the owner and group of `path` without following a final link (`lchown`), so a link
+/// planted where the installer expects its file is never used to hand another file to someone.
+/// Fails with `Unsupported` on Windows.
+///
+/// # Errors
+///
+/// The owner could not be changed (not root, say), or the system has no file owners.
+pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    imp::set_owner(path, uid, gid)
+}
+
+/// The group id of a file; `None` where files have none (`FILE_MODES` false).
+#[must_use]
+pub fn file_gid(meta: &Metadata) -> Option<u32> {
+    imp::file_gid(meta)
 }
 
 /// Makes a rename in `dir` durable. Windows cannot open a directory as a file; NTFS journals the

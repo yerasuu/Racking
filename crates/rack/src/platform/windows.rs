@@ -26,6 +26,7 @@ pub const FOLDS_CASE: bool = true;
 /// Planned: per-action elevated scheduled tasks the owner creates (decision #100, phase 3).
 pub const ROOT_ACTIONS: bool = false;
 pub const RUNNING_EXE_LOCKED: bool = true;
+pub const SYSTEM_INSTALL: bool = false;
 pub const INBOX_NEEDS_TOKEN: bool = true;
 pub const NOTIFIER: &str = "powershell.exe";
 pub const NOTIFIER_NAME: &str = "powershell.exe on PATH";
@@ -75,6 +76,17 @@ pub fn file_id(_meta: &Metadata) -> Option<(u64, u64)> {
 
 pub fn give_to(_file: &File, _uid: u32) -> io::Result<()> {
     Ok(())
+}
+
+pub fn set_owner(_path: &Path, _uid: u32, _gid: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "files have no owner uid on Windows",
+    ))
+}
+
+pub fn file_gid(_meta: &Metadata) -> Option<u32> {
+    None
 }
 
 pub fn sync_dir(_dir: &Path) -> io::Result<()> {

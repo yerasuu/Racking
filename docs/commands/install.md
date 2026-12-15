@@ -2,21 +2,53 @@
 
 ## Purpose
 
-Sets up this machine's client for the user who runs it: copies the running `rack` and the `racking-mcp` next to it into the user's bin directory (`~/.local/bin`; `%LOCALAPPDATA%\Racking\bin` on Windows), creates the config directory, installs the wake and stop-guard hook scripts into its `hooks/` directory, and adds `SessionStart` and `Stop` hook entries to Claude Code's `~/.claude/settings.json`. It never runs `claude`: the last line it prints is the exact `claude mcp add --scope user racking -- PATH` command for the owner to run.
+Sets up this machine's client, in one of two modes (decision #101). Do it only when the owner asks: it changes the owner's programs, settings and, with `--system`, the system itself.
 
-Do it only when the owner asks: it changes the owner's programs and Claude Code settings. Every step is idempotent (a second run changes nothing), settings are only added to (other keys and hooks are kept, though the file is rewritten with its keys sorted; the file is first copied once to `settings.json.bak-racking`), and every program and file is written to a temporary file and renamed into place. A settings file that is not valid JSON is refused, never overwritten.
+**`--user`**, for the user who runs it: copies the running `rack` and the `racking-mcp` next to it into the user's bin directory (`~/.local/bin`; `%LOCALAPPDATA%\Racking\bin` on Windows), creates the config directory, installs the wake and stop-guard hook scripts into its `hooks/` directory, and adds `SessionStart` and `Stop` hook entries to Claude Code's `~/.claude/settings.json`. It never runs `claude`: the last line it prints is the exact `claude mcp add --scope user racking -- PATH` command for the owner to run. Every step is idempotent (a second run changes nothing), settings are only added to (other keys and hooks are kept, though the file is rewritten with its keys sorted; the file is first copied once to `settings.json.bak-racking`), and every program and file is written to a temporary file and renamed into place. A settings file that is not valid JSON is refused, never overwritten. It refuses to run as root.
+
+**`--system`**, as root, Linux only: a separate worker user whose mode, policy, programs, unit and sudoers it cannot write. In this order:
+
+1. the group `rack` and the system user `rack-worker` (`groupadd --system`, `useradd --system`, home `/var/lib/rack/home`, shell `nologin`, no home created by `useradd`); an existing `rack-worker` whose primary group is not `rack` gets it with `usermod`;
+2. directories: `/etc/rack` (root, 755), `/var/lib/rack` (the worker's state, `rack-worker:rack` 750) and `/var/lib/rack/home` (the worker's `HOME`, 700);
+3. the programs: `rack` and `racking-mcp` into `/usr/local/bin`, root's, 755, each through a temporary file and a rename;
+4. the owner's files, when they exist (never created or read for content here): `policy.toml` and `rack.conf` set to `root:rack` 640, `mode.json` and `environments.toml` to root 644;
+5. the worker's Claude Code settings, `/etc/rack/worker-settings.json` (what `rack policy settings` prints for this install, the hook being `/usr/local/bin/rack`), root 644;
+6. the system unit `/etc/systemd/system/rack-daemon.service` (root 644): `rack daemon` as `rack-worker:rack`, `HOME=/var/lib/rack/home`, restart on failure but not after exit 1, `UMask=0077`, and `NoNewPrivileges=yes` only with the `actions` grant (with `full` it would stop `sudo`);
+7. the sudoers drop-in `/etc/sudoers.d/50-rack-worker` (root 440), written to a temporary file that `visudo -cf` must accept before it is renamed into place; refused by `visudo`, nothing is installed and the run stops;
+8. `systemctl daemon-reload` and `systemctl enable rack-daemon.service` (not started: start it once `rack.conf` is in place);
+9. `/etc/rack/install.toml` (root 644), last: from then on `rack` run as `rack-worker` (or root) resolves the system install. It is checked to parse as `rack` will read it before it is written.
+
+The sudoers grant, `--sudo`:
+
+- `actions` (default): one exact line per allowed argument combination of every enabled root action of `/etc/rack/policy.toml`, the same lines `rack root setup` prints, for `rack-worker`; no policy or no action gives a file of comments only. After changing the actions, run `sudo rack install --system` again.
+- `full`: `rack-worker ALL=(ALL:ALL) NOPASSWD: ALL`. Only when `/etc/rack/environments.toml` (root's, not writable by group or others, in root's directories) declares this machine by hostname and machine id together and the entry has not expired; `install.toml` then names that environment. On such a machine the worker is root: the separation protects against accidents and leaves a trail, not against the worker (SECURITY.md).
+
+What it prints at the end, when it applies: to give the worker its agent (`sudo rack join CODE --server URL --config-dir /etc/rack`, then `sudo rack install --system` again to set `rack.conf`'s owner), to write a policy, and to start the daemon (`sudo systemctl start rack-daemon.service`).
+
+`--system` refuses (exit 2), before changing anything:
+
+- not run as root;
+- run inside a Claude Code session (its variables, or a Claude Code process above it): the owner runs it from a terminal of their own (`--verify` is allowed there);
+- a needed program missing from `PATH`: `groupadd`, `useradd`, `usermod`, `visudo`, `systemctl` (`--uninstall`: `systemctl`; `--purge` adds `userdel` and `groupdel`; `--verify`: `systemctl`);
+- `--sudo full` with `environments.toml` missing, not root's, writable by group or others, damaged, with no entry matching this machine's hostname and machine id together, or with that entry expired;
+- an existing `rack-worker` that does not look like the one rack makes: uid 0, a person's uid (`UID_MIN` of `/etc/login.defs`, else 1000, or above), a login shell (not `nologin` or `false`), a home other than `/var/lib/rack/home`, or membership of `sudo`, `wheel`, `admin`, `root` or `adm`; or an existing group `rack` with members and no `rack-worker`;
+- an existing `/etc/sudoers.d/50-rack-worker` that rack did not write (no rack header line), unless `--force`;
+- a user-level `rack daemon` of the owner who ran `sudo` (`SUDO_UID`) that holds its lock in `~/.config/rack` and serves the same agent (server and token) as `/etc/rack/rack.conf`;
+- on macOS and Windows.
+
+A policy with problems (exit 1): fix it with `sudo rack policy check` first.
 
 ## Options
 
-- `--user` the install for the current user. The only mode that works today.
-- `--system` reserved for the system-wide install: exits 2 with "not available yet".
-- `--dry-run` print what would change (`would:`) and what is already right (`ok:`); change nothing.
-- `--verify` read everything back and list the differences from what an install makes (`drift:` lines). Exit 0 when there are none, 1 otherwise. Cannot be combined with `--dry-run` or `--uninstall`.
-- `--uninstall` remove only what install added: the two programs, the hook scripts (only while they are unchanged), the hook entries in the settings, and the `hooks/` directory if empty. The config directory and the token it holds stay. It prints the `claude mcp remove --scope user racking` command to run.
-- `--purge` with `--uninstall`: also delete the config directory and everything in it, `rack.conf` and its token included.
-- `--root DIR` treat DIR as the home directory (config in `DIR/.config/rack`, programs in `DIR/.local/bin`, settings in `DIR/.claude`), for a trial run or tests.
-
-It refuses to run as root.
+- `--user` the install for the current user.
+- `--system` the system install with a separate worker user (above), as root, Linux only.
+- `--sudo actions|full` with `--system`: the worker's sudoers grant; `actions` by default. With `--verify`, the grant `install.toml` records unless given.
+- `--dry-run` print what would change (`would:`) and what is already right (`ok:`); change nothing and run nothing. With `--system` it also prints the sudoers file it would install, line by line.
+- `--verify` read everything back and list the differences from what an install makes (`drift:` lines). Exit 0 when there are none, 1 otherwise. Cannot be combined with `--dry-run` or `--uninstall`. With `--system` it also checks file owners and modes, the sudoers content (as the current policy would give it), the unit's content and that it is enabled (`systemctl is-enabled`), that the worker account still looks like rack's, and that every root file passes the same root-file check `rack` applies when it reads it (a regular file owned by root, not writable by group or others, in root's directories).
+- `--uninstall` remove only what install added. `--user`: the two programs, the hook scripts (only while they are unchanged), the hook entries in the settings, and the `hooks/` directory if empty; the config directory and the token stay; it prints the `claude mcp remove --scope user racking` command to run. `--system`: the sudoers file first, then the unit (`systemctl disable --now`, the file, `daemon-reload`), `install.toml`, `worker-settings.json` and the two programs; `/etc/rack` and its owner's files stay.
+- `--purge` with `--uninstall`: also delete the user's config directory and everything in it, `rack.conf` and its token included; with `--system`, `/var/lib/rack` (the worker's state and home) and the user `rack-worker` and group `rack` (`userdel`, `groupdel`).
+- `--force` with `--system`: replace a `/etc/sudoers.d/50-rack-worker` rack did not write.
+- `--root DIR` with `--user`: treat DIR as the home directory (config in `DIR/.config/rack`, programs in `DIR/.local/bin`, settings in `DIR/.claude`). With `--system`: treat DIR as `/`, for a staged image or tests: every path above is under DIR, `/etc/passwd`, `/etc/group`, `/etc/login.defs`, `/etc/machine-id` and the hostname are read there, account programs get `--prefix DIR`, `systemctl` runs offline (`--root=DIR enable`/`disable` only, no `daemon-reload` and no stop). Written files still name the real paths (`/usr/local/bin/rack`...).
 
 ## Examples
 
@@ -26,13 +58,18 @@ rack install --user
 rack install --user --verify
 rack install --user --uninstall
 rack install --user --root /tmp/trial
+sudo rack install --system --dry-run
+sudo rack install --system
+sudo rack install --system --sudo full
+sudo rack install --system --verify
+sudo rack install --system --uninstall --purge
 ```
 
 ## Exit codes
 
 - 0 success; with `--verify`, no drift
-- 1 a failure (a file could not be written, the settings file is not valid JSON, running as root), or `--verify` found drift
-- 2 usage error, including `--system`
+- 1 a failure (a file could not be written, a program failed, `visudo` refused the sudoers file, the settings file is not valid JSON, the policy has problems, `--user` as root), or `--verify` found drift
+- 2 usage error, and every refusal of `--system` listed above
 
 ## MCP
 

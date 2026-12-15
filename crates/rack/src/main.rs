@@ -111,7 +111,10 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  --pre: test builds (X.Y.Z-N) count too
   rack install --user [--dry-run] [--verify] [--uninstall [--purge]] [--root DIR]
                                                  put rack, racking-mcp and the wake hooks in the user's
-                                                 own directories; --system is not available yet
+                                                 own directories
+  rack install --system [--sudo actions|full] [--dry-run] [--verify] [--uninstall [--purge]] [--force]
+            [--root DIR]                         as root, Linux: a separate worker user rack-worker, root's
+                                                 files in /etc/rack, a system unit and a checked sudoers file
   rack publish --target TRIPLE [--version V] FILE   admin agents: publish a rack binary (X.Y.Z stable,
                                                  X.Y.Z-N test build)
   rack admin agents | add NAME ROLE | rotate NAME | remove NAME | audit [--limit N] [--before ID]

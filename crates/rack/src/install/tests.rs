@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::runner::Recording;
 use super::*;
 
 struct Tmp(PathBuf);
@@ -37,8 +38,16 @@ impl Drop for Tmp {
     }
 }
 
+fn real(step: &Step) -> Result<Outcome> {
+    Real(&Ctx::user(&Recording::default())).apply(step)
+}
+
+fn dry(step: &Step) -> Result<Outcome> {
+    DryRun(&Ctx::user(&Recording::default())).apply(step)
+}
+
 fn run(steps: &[Step]) -> Vec<Outcome> {
-    steps.iter().map(|s| Real.apply(s).expect("apply")).collect()
+    steps.iter().map(|s| real(s).expect("apply")).collect()
 }
 
 fn tree(dir: &Path) -> Vec<String> {
@@ -110,7 +119,7 @@ fn dry_run_changes_nothing() {
     let steps = plan(&t.facts(), Goal::Install);
     let before = tree(&t.0);
     for s in &steps {
-        let o = DryRun.apply(s).expect("dry");
+        let o = dry(s).expect("dry");
         assert!(matches!(o, Outcome::Would | Outcome::Note), "{s:?}");
     }
     assert_eq!(before, tree(&t.0));
@@ -144,7 +153,11 @@ fn real_run_installs_and_a_second_run_changes_nothing() {
         "{second:?}"
     );
     assert_eq!(snapshot, tree(&t.0));
-    assert!(verify(&steps).expect("verify").is_empty());
+    assert!(
+        verify(&steps, &Ctx::user(&Recording::default()))
+            .expect("verify")
+            .is_empty()
+    );
     // No temporary file is left behind.
     assert!(!tree(&t.0).iter().any(|p| p.contains("racking-tmp")));
 }
@@ -184,7 +197,7 @@ fn invalid_settings_are_never_overwritten() {
         .into_iter()
         .find(|s| matches!(s, Step::MergeHooks { .. }))
         .expect("merge");
-    assert!(Real.apply(&merge).is_err());
+    assert!(real(&merge).is_err());
     assert_eq!(fs::read_to_string(&facts.settings).expect("settings"), "{ not json");
 }
 
@@ -193,14 +206,25 @@ fn verify_detects_drift() {
     let t = Tmp::new("verify");
     let facts = t.facts();
     let steps = plan(&facts, Goal::Install);
-    assert!(!verify(&steps).expect("verify").is_empty(), "nothing installed yet");
+    assert!(
+        !verify(&steps, &Ctx::user(&Recording::default()))
+            .expect("verify")
+            .is_empty(),
+        "nothing installed yet"
+    );
     run(&steps);
-    assert!(verify(&steps).expect("verify").is_empty());
+    assert!(
+        verify(&steps, &Ctx::user(&Recording::default()))
+            .expect("verify")
+            .is_empty()
+    );
     fs::write(facts.hook_path("wake"), "changed").expect("edit hook");
     fs::remove_file(facts.exe("racking-mcp")).expect("rm");
     let settings = fs::read_to_string(&facts.settings).expect("settings");
     fs::write(&facts.settings, settings.replace("stop-guard", "other")).expect("edit settings");
-    let drift = verify(&steps).expect("verify").join("\n");
+    let drift = verify(&steps, &Ctx::user(&Recording::default()))
+        .expect("verify")
+        .join("\n");
     assert!(drift.contains("wake"), "{drift}");
     assert!(drift.contains("racking-mcp"), "{drift}");
     assert!(drift.contains("hook entries missing"), "{drift}");
@@ -250,7 +274,7 @@ fn uninstall_removes_only_what_install_added() {
 #[test]
 fn purge_refuses_a_shallow_path() {
     assert!(
-        Real.apply(&Step::RemoveTree {
+        real(&Step::RemoveTree {
             path: PathBuf::from("/tmp")
         })
         .is_err()

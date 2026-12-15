@@ -1,14 +1,20 @@
 //! `rack install --user`: puts `rack`, `racking-mcp` and the wake and stop-guard hooks where
 //! Claude Code and the shell find them, and registers the hooks in `~/.claude/settings.json`.
+//! `rack install --system` (`system.rs`): the worker user, root's files in `/etc/rack`, the
+//! programs, a system unit and a validated sudoers drop-in, `install.toml` last.
 //!
 //! `plan` is pure: facts in, steps out. An `Executor` applies the steps: `Real` changes the
 //! machine, `DryRun` says what it would change, `Recorder` keeps the steps for tests. Whether a
 //! step still has work to do is `pending`, which `Real` (to stay idempotent), `DryRun` and
-//! `--verify` all share. Nothing here reads the environment except `Facts::gather`; every path
-//! comes from the `Layout` or the `--root` prefix.
+//! `--verify` all share. Nothing here reads the environment except `Facts::gather` and
+//! `system::SystemFacts::gather`; every path comes from the `Layout` or the `--root` prefix.
+//! Other programs run only through a `runner::Runner` held by the `Ctx`.
 
+mod accounts;
 mod files;
 mod json;
+pub(crate) mod runner;
+pub(crate) mod system;
 
 use std::fs;
 use std::io;
@@ -18,7 +24,9 @@ use rack::client::{RackError, Result};
 use rack::layout::Layout;
 use rack::platform;
 
+use accounts::Accounts;
 use json::HookEntry;
+use runner::Runner;
 
 const WAKE_SH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/hooks/wake.sh"));
 const STOP_GUARD_SH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/hooks/stop-guard.sh"));
@@ -143,6 +151,150 @@ pub(crate) enum Step {
     RemoveTree {
         path: PathBuf,
     },
+    /// The system install's: run a program (through the `Ctx`'s runner) when `when` holds.
+    Run {
+        program: &'static str,
+        args: Vec<String>,
+        when: When,
+    },
+    /// A directory with exactly this owner and mode.
+    OwnedDir {
+        path: PathBuf,
+        owner: Owner,
+        mode: u32,
+    },
+    /// A file written through a temporary file and a rename, with exactly this owner and mode.
+    OwnedFile {
+        path: PathBuf,
+        content: Content,
+        owner: Owner,
+        mode: u32,
+    },
+    /// One of the owner's files (policy, `rack.conf`...): its owner and mode set when it exists, its
+    /// content never read or changed; nothing when it does not exist.
+    FixMeta {
+        path: PathBuf,
+        owner: Owner,
+        mode: u32,
+    },
+    /// A sudoers drop-in, root's and mode 440, renamed into place only after `visudo -cf` accepts
+    /// it, since a broken file there can break `sudo` for everyone.
+    Sudoers {
+        path: PathBuf,
+        content: String,
+    },
+    /// `install.toml`, the last step of an install: once it is there, `rack` resolves the system
+    /// install. It needs the worker's uid, which exists only once `useradd` has run, so it is
+    /// rendered when it is written.
+    InstallToml {
+        path: PathBuf,
+        spec: system::InstallSpec,
+    },
+    /// Something for the owner to do or know; printed, never run.
+    Note {
+        text: String,
+    },
+}
+
+/// Who owns a file of the system install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Owner {
+    /// root:root.
+    Root,
+    /// root and the worker's group: root's files the worker reads through its group.
+    RootGroup,
+    /// The worker and its group.
+    Worker,
+}
+
+impl std::fmt::Display for Owner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root => write!(f, "root:root"),
+            Self::RootGroup => write!(f, "root:{}", system::WORKER_GROUP),
+            Self::Worker => write!(f, "{}:{}", system::WORKER_USER, system::WORKER_GROUP),
+        }
+    }
+}
+
+/// What an `OwnedFile` holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Content {
+    Text(String),
+    /// The bytes of this file (a program being installed).
+    Copy(PathBuf),
+}
+
+/// When a `Run` step has work to do. `--verify` reports the account conditions as drift and skips
+/// `Always`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum When {
+    Always,
+    /// `useradd`'s `groupadd`: the group does not exist.
+    GroupMissing(&'static str),
+    UserMissing(&'static str),
+    /// The user exists with another primary group than this one.
+    UserNotIn {
+        user: &'static str,
+        group: &'static str,
+    },
+    UserPresent(&'static str),
+    GroupPresent(&'static str),
+    /// A file exists (a unit to disable).
+    Exists(PathBuf),
+}
+
+/// What the executors need beyond the steps: where the system's account files are, who root is,
+/// and the runner for other programs. The user install never consults it.
+pub(crate) struct Ctx<'a> {
+    /// The `--root` prefix of a staged system install; `None` is `/`.
+    pub(crate) prefix: Option<PathBuf>,
+    /// 0 and 0, except under a debug build's `RACK_TEST_ROOT_UID` (a test cannot make root's files).
+    pub(crate) root_uid: u32,
+    pub(crate) root_gid: u32,
+    pub(crate) runner: &'a dyn Runner,
+}
+
+impl<'a> Ctx<'a> {
+    /// For the user install, whose steps never run a program or name an owner.
+    pub(crate) fn user(runner: &'a dyn Runner) -> Self {
+        Self {
+            prefix: None,
+            root_uid: 0,
+            root_gid: 0,
+            runner,
+        }
+    }
+
+    pub(crate) fn accounts(&self) -> Accounts {
+        Accounts::read(self.prefix.as_deref())
+    }
+
+    /// The uid and gid of `owner` now.
+    ///
+    /// # Errors
+    ///
+    /// The worker user or its group does not exist (yet).
+    pub(crate) fn ids(&self, owner: Owner) -> std::result::Result<(u32, u32), String> {
+        let accounts = self.accounts();
+        let gid = || {
+            accounts
+                .group(system::WORKER_GROUP)
+                .map(|g| g.gid)
+                .ok_or_else(|| format!("the group {} does not exist", system::WORKER_GROUP))
+        };
+        match owner {
+            Owner::Root => Ok((self.root_uid, self.root_gid)),
+            Owner::RootGroup => Ok((self.root_uid, gid()?)),
+            Owner::Worker => {
+                let uid = accounts
+                    .user(system::WORKER_USER)
+                    .map(|u| u.uid)
+                    .ok_or_else(|| format!("the user {} does not exist", system::WORKER_USER))?;
+                Ok((uid, gid()?))
+            }
+        }
+    }
 }
 
 impl Step {
@@ -159,6 +311,33 @@ impl Step {
             Step::RemoveHooks { path, .. } => format!("remove the hook entries rack added to {}", path.display()),
             Step::RemoveDirIfEmpty { path } => format!("remove {} if it is empty", path.display()),
             Step::RemoveTree { path } => format!("remove {} and everything in it (--purge)", path.display()),
+            Step::Run { program, args, .. } => format!("run {program} {}", args.join(" ")),
+            Step::OwnedDir { path, owner, mode } => {
+                format!("create directory {} ({owner}, mode {mode:o})", path.display())
+            }
+            Step::OwnedFile {
+                path,
+                content: Content::Copy(from),
+                owner,
+                mode,
+            } => format!(
+                "install {} from {} ({owner}, mode {mode:o})",
+                path.display(),
+                from.display()
+            ),
+            Step::OwnedFile { path, owner, mode, .. } => format!("write {} ({owner}, mode {mode:o})", path.display()),
+            Step::FixMeta { path, owner, mode } => {
+                format!("set {} to {owner}, mode {mode:o}, if it exists", path.display())
+            }
+            Step::Sudoers { path, .. } => format!(
+                "write {} (root:root, mode 440) once visudo -cf accepts it",
+                path.display()
+            ),
+            Step::InstallToml { path, .. } => format!(
+                "write {} (root:root, mode 644) last: from now on this machine is a system install",
+                path.display()
+            ),
+            Step::Note { text } => text.clone(),
         }
     }
 }
@@ -322,8 +501,8 @@ fn settings_doc(path: &Path) -> Result<Option<serde_json::Value>> {
 }
 
 /// Why `step` still has work to do, or `None` when the machine already is as the step wants.
-/// Reads only.
-pub(crate) fn pending(step: &Step) -> Result<Option<String>> {
+/// Reads only (a `Run` step's condition may ask the runner nothing: it reads the account files).
+pub(crate) fn pending(step: &Step, ctx: &Ctx) -> Result<Option<String>> {
     let missing = |what: &str, path: &Path| Some(format!("{what}: {}", path.display()));
     Ok(match step {
         Step::CreateDir { path, .. } => (!path.is_dir()).then(|| format!("missing directory: {}", path.display())),
@@ -371,6 +550,13 @@ pub(crate) fn pending(step: &Step) -> Result<Option<String>> {
             Err(_) => None,
         },
         Step::RemoveTree { path } => path.exists().then(|| format!("still there: {}", path.display())),
+        Step::Note { .. } => None,
+        Step::Run { .. }
+        | Step::OwnedDir { .. }
+        | Step::OwnedFile { .. }
+        | Step::FixMeta { .. }
+        | Step::Sudoers { .. }
+        | Step::InstallToml { .. } => system::pending(step, ctx)?,
     })
 }
 
@@ -392,15 +578,19 @@ pub(crate) trait Executor {
     fn apply(&mut self, step: &Step) -> Result<Outcome>;
 }
 
-/// Prints the plan and changes nothing.
-pub(crate) struct DryRun;
+fn is_note(step: &Step) -> bool {
+    matches!(step, Step::RegisterMcp { .. } | Step::Note { .. })
+}
 
-impl Executor for DryRun {
+/// Prints the plan and changes nothing.
+pub(crate) struct DryRun<'a>(pub(crate) &'a Ctx<'a>);
+
+impl Executor for DryRun<'_> {
     fn apply(&mut self, step: &Step) -> Result<Outcome> {
-        if matches!(step, Step::RegisterMcp { .. }) {
+        if is_note(step) {
             return Ok(Outcome::Note);
         }
-        Ok(if pending(step)?.is_some() {
+        Ok(if pending(step, self.0)?.is_some() {
             Outcome::Would
         } else {
             Outcome::Unchanged
@@ -424,22 +614,22 @@ impl Executor for Recorder {
 }
 
 /// Changes the machine, skipping what is already done.
-pub(crate) struct Real;
+pub(crate) struct Real<'a>(pub(crate) &'a Ctx<'a>);
 
-impl Executor for Real {
+impl Executor for Real<'_> {
     fn apply(&mut self, step: &Step) -> Result<Outcome> {
-        if matches!(step, Step::RegisterMcp { .. }) {
+        if is_note(step) {
             return Ok(Outcome::Note);
         }
-        if pending(step)?.is_none() {
+        if pending(step, self.0)?.is_none() {
             return Ok(Outcome::Unchanged);
         }
-        perform(step)?;
+        perform(step, self.0)?;
         Ok(Outcome::Changed)
     }
 }
 
-fn perform(step: &Step) -> Result<()> {
+fn perform(step: &Step, ctx: &Ctx) -> Result<()> {
     match step {
         Step::CreateDir { path, private } => files::create_dir(path, *private).map_err(|e| local(path.display(), e)),
         Step::CopyBinary { from, to } => {
@@ -461,6 +651,13 @@ fn perform(step: &Step) -> Result<()> {
             }
             remove(fs::remove_dir_all(path), path)
         }
+        Step::Note { .. } => Ok(()),
+        Step::Run { .. }
+        | Step::OwnedDir { .. }
+        | Step::OwnedFile { .. }
+        | Step::FixMeta { .. }
+        | Step::Sudoers { .. }
+        | Step::InstallToml { .. } => system::perform(step, ctx),
     }
 }
 
@@ -528,15 +725,19 @@ pub(crate) fn execute(steps: &[Step], exec: &mut dyn Executor) -> Result<()> {
     Ok(())
 }
 
-/// Re-reads everything `steps` (an install plan) made and returns what differs.
+/// Re-reads everything `steps` (an install plan) made and returns what differs. Steps that run a
+/// program every time (`When::Always`) say nothing about the machine and are skipped.
 ///
 /// # Errors
 ///
 /// A file could not be read, or a settings file is not valid JSON.
-pub(crate) fn verify(steps: &[Step]) -> Result<Vec<String>> {
+pub(crate) fn verify(steps: &[Step], ctx: &Ctx) -> Result<Vec<String>> {
     let mut drift = Vec::new();
     for step in steps {
-        if let Some(why) = pending(step)? {
+        if matches!(step, Step::Run { when: When::Always, .. }) {
+            continue;
+        }
+        if let Some(why) = pending(step, ctx)? {
             drift.push(why);
         }
     }

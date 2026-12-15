@@ -1,12 +1,16 @@
-//! `rack install`: this machine's client install, user mode (`crate::install` does the work).
+//! `rack install`: this machine's client install, for the user (`--user`) or for a separate worker
+//! user set up by root (`--system`); `crate::install` does the work.
 
 use std::path::Path;
 
 use rack::client::{RackError, Result};
+use rack::layout::{Sudo, SystemRoot};
 use rack::platform;
 
 use crate::Opts;
-use crate::install::{self, DryRun, Facts, Goal, Real};
+use crate::install::runner::PathRunner;
+use crate::install::system::{self, SystemFacts, Task};
+use crate::install::{self, Ctx, DryRun, Facts, Goal, Real};
 
 /// The uid `rack install --user` refuses: root's, which is 0, or in a debug build whatever
 /// `RACK_TEST_ROOT_UID` says (as for the system install's checks, `docs/layout.md`).
@@ -22,20 +26,10 @@ fn refuses(euid: Option<u32>, env_uid: Option<&str>) -> bool {
 pub(crate) fn install(args: &[String]) -> Result<()> {
     let opts = Opts::parse(
         args,
-        &["root"],
-        &["user", "system", "dry-run", "verify", "uninstall", "purge"],
+        &["root", "sudo"],
+        &["user", "system", "dry-run", "verify", "uninstall", "purge", "force"],
     )?;
     opts.positionals(0, "no arguments, only options (see `rack help install`)")?;
-    if opts.flag("system") {
-        return Err(RackError::Usage(
-            "rack install --system is not available yet; use --user".to_owned(),
-        ));
-    }
-    if !opts.flag("user") {
-        return Err(RackError::Usage(
-            "choose the install: --user (--system is not available yet)".to_owned(),
-        ));
-    }
     let (verify, uninstall, dry) = (opts.flag("verify"), opts.flag("uninstall"), opts.flag("dry-run"));
     if opts.flag("purge") && !uninstall {
         return Err(RackError::Usage("--purge goes with --uninstall".to_owned()));
@@ -45,6 +39,18 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
             "--verify cannot be combined with --uninstall or --dry-run".to_owned(),
         ));
     }
+    match (opts.flag("user"), opts.flag("system")) {
+        (true, false) => {}
+        (false, true) => return system(&opts),
+        _ => {
+            return Err(RackError::Usage(
+                "choose one install: --user (for you) or --system (a separate worker user, as root)".to_owned(),
+            ));
+        }
+    }
+    if opts.value("sudo").is_some() || opts.flag("force") {
+        return Err(RackError::Usage("--sudo and --force go with --system".to_owned()));
+    }
     let env_uid = std::env::var("RACK_TEST_ROOT_UID").ok();
     if refuses(platform::effective_uid(), env_uid.as_deref()) {
         return Err(RackError::Local(
@@ -52,19 +58,11 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
         ));
     }
     let facts = Facts::gather(opts.value("root").map(Path::new))?;
+    let runner = PathRunner::from_env();
+    let ctx = Ctx::user(&runner);
     if verify {
-        let drift = install::verify(&install::plan(&facts, Goal::Install))?;
-        if drift.is_empty() {
-            rack::outln!("ok: the user install is as `rack install --user` makes it");
-            return Ok(());
-        }
-        for line in &drift {
-            rack::outln!("drift: {line}");
-        }
-        return Err(RackError::Local(format!(
-            "{} difference(s) from the user install; run `rack install --user` to repair it",
-            drift.len()
-        )));
+        let drift = install::verify(&install::plan(&facts, Goal::Install), &ctx)?;
+        return report_drift(&drift, "user", "rack install --user");
     }
     let goal = if uninstall {
         Goal::Uninstall {
@@ -78,10 +76,119 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
         rack::outln!("note: no racking-mcp next to this rack, so the MCP server is not installed");
     }
     if dry {
-        install::execute(&steps, &mut DryRun)
+        install::execute(&steps, &mut DryRun(&ctx))
     } else {
-        install::execute(&steps, &mut Real)
+        install::execute(&steps, &mut Real(&ctx))
     }
+}
+
+fn report_drift(drift: &[String], which: &str, repair: &str) -> Result<()> {
+    if drift.is_empty() {
+        rack::outln!("ok: the {which} install is as `{repair}` makes it");
+        return Ok(());
+    }
+    for line in drift {
+        rack::outln!("drift: {line}");
+    }
+    Err(RackError::Local(format!(
+        "{} difference(s) from the {which} install; run `{repair}` to repair it",
+        drift.len()
+    )))
+}
+
+/// `--sudo actions|full`; absent, `default`.
+fn grant(value: Option<&str>, default: Sudo) -> Result<Sudo> {
+    match value {
+        None => Ok(default),
+        Some("actions") => Ok(Sudo::Actions),
+        Some("full") => Ok(Sudo::Full),
+        Some(other) => Err(RackError::Usage(format!(
+            "--sudo takes actions or full, not `{}`",
+            other.escape_debug()
+        ))),
+    }
+}
+
+/// `rack install --system`: decision #101's separate worker (`install::system`).
+fn system(opts: &Opts) -> Result<()> {
+    let (verify, uninstall, dry) = (opts.flag("verify"), opts.flag("uninstall"), opts.flag("dry-run"));
+    if uninstall && opts.value("sudo").is_some() {
+        return Err(RackError::Usage(
+            "--sudo goes with an install, not --uninstall".to_owned(),
+        ));
+    }
+    let env_uid = std::env::var("RACK_TEST_ROOT_UID").ok();
+    let root = match opts.value("root") {
+        Some(dir) if Path::new(dir).is_absolute() => {
+            SystemRoot::under(Path::new(dir), system::root_uid(env_uid.as_deref()))
+        }
+        Some(_) => return Err(RackError::Usage("--root takes an absolute directory".to_owned())),
+        None => SystemRoot::from_env(&|name| std::env::var_os(name)),
+    };
+    let task = match (verify, uninstall) {
+        (true, _) => Task::Verify,
+        (_, true) => Task::Uninstall {
+            purge: opts.flag("purge"),
+        },
+        _ => Task::Install,
+    };
+    // --verify checks the grant the install made, unless told which.
+    let installed = std::fs::read_to_string(root.path(Path::new(rack::layout::INSTALL_FILE)))
+        .ok()
+        .and_then(|t| rack::layout::parse_install(&t).ok())
+        .map(|i| i.sudo);
+    let default = if verify {
+        installed.unwrap_or(Sudo::Actions)
+    } else {
+        Sudo::Actions
+    };
+    let sudo = grant(opts.value("sudo"), default)?;
+    let runner = PathRunner::from_env();
+    let facts = SystemFacts::gather(&root, task, sudo, &runner)?;
+    if let Some(refused) = system::refusal(&facts, task, opts.flag("force")) {
+        return Err(refused);
+    }
+    let ctx = Ctx {
+        prefix: root.prefix().map(Path::to_path_buf),
+        root_uid: root.uid(),
+        root_gid: root_gid(&root),
+        runner: &runner,
+    };
+    if verify {
+        let mut drift = install::verify(&system::plan(&facts, Goal::Install), &ctx)?;
+        drift.extend(system::verify_extra(&facts, &root, &runner)?);
+        return report_drift(&drift, "system", "sudo rack install --system");
+    }
+    let goal = match task {
+        Task::Uninstall { purge } => Goal::Uninstall { purge },
+        Task::Install | Task::Verify => Goal::Install,
+    };
+    let steps = system::plan(&facts, goal);
+    if dry {
+        install::execute(&steps, &mut DryRun(&ctx))?;
+        if goal == Goal::Install {
+            rack::outln!("the sudoers file it would install:");
+            for line in facts.sudoers_text().lines() {
+                rack::outln!("  | {line}");
+            }
+        }
+        Ok(())
+    } else {
+        install::execute(&steps, &mut Real(&ctx))
+    }
+}
+
+/// root's group: 0, or on a staged root the `root` group of its `/etc/group` (a test's own gid).
+fn root_gid(root: &SystemRoot) -> u32 {
+    root.prefix()
+        .and_then(|p| std::fs::read_to_string(p.join("etc/group")).ok())
+        .and_then(|text| {
+            text.lines().find_map(|l| {
+                let f: Vec<&str> = l.split(':').collect();
+                (f.len() >= 3 && f[0] == "root").then(|| f[2].parse().ok())?
+            })
+        })
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -24,6 +24,14 @@ fn tmp_name(path: &Path) -> io::Result<PathBuf> {
 
 /// Writes `bytes` to `path` through a temporary file, with permission bits `mode`.
 pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let tmp = stage(path, bytes, mode, None)?;
+    commit(&tmp, path)
+}
+
+/// Writes `bytes` to a new temporary file next to `path` (its name starts with `.` and holds a
+/// `.`, so neither `sudo` nor systemd reads it as a drop-in), with mode `mode` and, when given, the
+/// owner and group `owner`, and returns it. Nothing is left behind on failure.
+pub(super) fn stage(path: &Path, bytes: &[u8], mode: u32, owner: Option<(u32, u32)>) -> io::Result<PathBuf> {
     let tmp = tmp_name(path)?;
     let _ = fs::remove_file(&tmp);
     let result = (|| {
@@ -34,15 +42,32 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        platform::set_mode(&tmp, mode)?;
-        fs::rename(&tmp, path)
+        // The owner first: a chown may clear mode bits, never the reverse.
+        if let Some((uid, gid)) = owner {
+            platform::set_owner(&tmp, uid, gid)?;
+        }
+        platform::set_mode(&tmp, mode)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    } else if let Some(dir) = path.parent() {
+    match result {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+/// Renames a staged file over `path` and makes the rename durable; the staged file is removed
+/// when the rename fails.
+pub(super) fn commit(tmp: &Path, path: &Path) -> io::Result<()> {
+    if let Err(e) = fs::rename(tmp, path) {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    if let Some(dir) = path.parent() {
         let _ = platform::sync_dir(dir);
     }
-    result
+    Ok(())
 }
 
 /// Creates `path` and the missing directories above it; `path` itself is private to its owner

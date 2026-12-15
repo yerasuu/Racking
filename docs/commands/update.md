@@ -29,6 +29,7 @@ rack update --pre
 - No `rack` published for this platform: an admin agent publishes one with `rack publish`.
 - A failed update (size or sha256 differs from the manifest, the new binary does not run or reports another version) keeps the current binary and says why and what to do.
 - On Windows the previous binary stays as `rack.old` next to `rack.exe` until the next update.
+- In a system install (`rack install --system`) it is refused (exit 2): it would put a binary checked only by sha256, fetched over the LAN, into root's `/usr/local/bin`. Install the new `rack` with `sudo ./rack install --system` from the new binary instead. `--check` still works.
 
 ## Exit codes
 

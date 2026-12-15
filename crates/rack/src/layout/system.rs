@@ -3,7 +3,8 @@
 //! reads it and `/etc/rack/environments.toml` (the machines where the worker may get full sudo),
 //! strictly: an unknown key, a relative path or a loose owner is refused, never guessed around.
 //! Both paths are fixed (moved only by a debug build's `RACK_TEST_ROOT`), never taken from the
-//! environment or a job. Nothing here writes; the installer comes in a later phase.
+//! environment or a job. Nothing here writes; `rack install --system` writes `install.toml` and
+//! checks it with `parse_install` and `this_machine` before it does.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -13,8 +14,8 @@ use toml::value::Datetime;
 use super::Sudo;
 use super::facts::{Facts, Kind, SystemRoot};
 
-pub(crate) const INSTALL_FILE: &str = "/etc/rack/install.toml";
-pub(crate) const ENVIRONMENTS_FILE: &str = "/etc/rack/environments.toml";
+pub const INSTALL_FILE: &str = "/etc/rack/install.toml";
+pub const ENVIRONMENTS_FILE: &str = "/etc/rack/environments.toml";
 const DEFAULT_POLICY_DIR: &str = "/etc/rack";
 const DEFAULT_STATE_DIR: &str = "/var/lib/rack";
 const DEFAULT_BIN_DIR: &str = "/usr/local/bin";
@@ -22,17 +23,17 @@ const DEFAULT_BIN_DIR: &str = "/usr/local/bin";
 /// `install.toml`, checked. Paths are as written (absolute, no `..`); `Layout` puts them under the
 /// test root when there is one.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SystemInstall {
-    pub(crate) worker_user: String,
+pub struct SystemInstall {
+    pub worker_user: String,
     /// Never 0: the worker is never root.
-    pub(crate) worker_uid: u32,
+    pub worker_uid: u32,
     /// What the file asks; `grant` decides what this machine gets.
-    pub(crate) sudo: Sudo,
+    pub sudo: Sudo,
     /// Always set when `sudo` is `Full`.
-    pub(crate) environment: Option<String>,
-    pub(crate) policy_dir: PathBuf,
-    pub(crate) state_dir: PathBuf,
-    pub(crate) bin_dir: PathBuf,
+    pub environment: Option<String>,
+    pub policy_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub bin_dir: PathBuf,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -205,15 +206,7 @@ pub(crate) fn grant(facts: &dyn Facts, root: &SystemRoot, install: &SystemInstal
 }
 
 fn declared(facts: &dyn Facts, root: &SystemRoot, name: &str) -> Result<(), String> {
-    let path = root.path(Path::new(ENVIRONMENTS_FILE));
-    if let Err(e) = facts.lstat(&path) {
-        return Err(format!("cannot inspect {}: {e}", path.display()));
-    }
-    root_owned(facts, root, &path)?;
-    let text = facts
-        .read(&path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let envs = parse_environments(&text).map_err(|why| format!("{}: {why}", path.display()))?;
+    let (path, envs) = environments(facts, root)?;
     let env = envs
         .iter()
         .find(|e| e.name == name)
@@ -235,18 +228,63 @@ fn declared(facts: &dyn Facts, root: &SystemRoot, name: &str) -> Result<(), Stri
             "environment `{name}` has another machine id than this machine (hostname matches, machine-id does not)"
         ));
     }
-    if let (Some(at), Some(day)) = (env.expires_at, env.expires.as_deref())
-        && facts.now() >= at
-    {
-        return Err(format!("environment `{name}` expired after {day}"));
+    unexpired(facts, env)
+}
+
+/// `environments.toml` under `root`, after the root-file checks, and its entries.
+fn environments(facts: &dyn Facts, root: &SystemRoot) -> Result<(PathBuf, Vec<Environment>), String> {
+    let path = root.path(Path::new(ENVIRONMENTS_FILE));
+    if let Err(e) = facts.lstat(&path) {
+        return Err(format!("cannot inspect {}: {e}", path.display()));
     }
-    Ok(())
+    root_owned(facts, root, &path)?;
+    let text = facts
+        .read(&path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let envs = parse_environments(&text).map_err(|why| format!("{}: {why}", path.display()))?;
+    Ok((path, envs))
+}
+
+fn unexpired(facts: &dyn Facts, env: &Environment) -> Result<(), String> {
+    match (env.expires_at, env.expires.as_deref()) {
+        (Some(at), Some(day)) if facts.now() >= at => Err(format!("environment `{}` expired after {day}", env.name)),
+        _ => Ok(()),
+    }
+}
+
+/// The name of the entry of `environments.toml` (root's, as `grant` wants it) that declares this
+/// machine by hostname and machine id and has not expired: what `rack install --system --sudo
+/// full` writes as `environment`, so `grant` honours it at once.
+///
+/// # Errors
+///
+/// The file is missing, not root's, does not parse, no entry has both this hostname and this
+/// machine id, or the one that does has expired.
+pub(crate) fn this_machine(facts: &dyn Facts, root: &SystemRoot) -> Result<String, String> {
+    let (path, envs) = environments(facts, root)?;
+    let host = facts
+        .hostname()
+        .ok_or_else(|| "cannot read this machine's hostname".to_owned())?;
+    let id = facts
+        .machine_id()
+        .ok_or_else(|| "cannot read this machine's /etc/machine-id".to_owned())?;
+    let env = envs
+        .iter()
+        .find(|e| e.hostname == host && e.machine_id == id)
+        .ok_or_else(|| {
+            format!(
+                "{} declares no environment with this machine's hostname `{host}` and machine id together",
+                path.display()
+            )
+        })?;
+    unexpired(facts, env)?;
+    Ok(env.name.clone())
 }
 
 /// # Errors
 ///
 /// The first problem: TOML, an unknown or missing key, or a bad value.
-pub(crate) fn parse_install(text: &str) -> Result<SystemInstall, String> {
+pub fn parse_install(text: &str) -> Result<SystemInstall, String> {
     let raw: RawInstall = toml::from_str(text).map_err(|e| e.message().to_owned())?;
     if raw.version != 1 {
         return Err(format!("version {} is not supported (only 1)", raw.version));
@@ -600,6 +638,41 @@ pub(crate) mod tests {
             let err = parse_environments(&bad).expect_err(why);
             assert!(err.contains(why), "{why}: {err}");
         }
+    }
+
+    #[test]
+    fn this_machine_needs_hostname_and_machine_id_together_and_unexpired() {
+        let root = SystemRoot::real();
+        let mut f = Fake::with_install("x");
+        let err = this_machine(&f, &root).expect_err("missing");
+        assert!(err.contains("cannot inspect"), "{err}");
+        f.file(ENVIRONMENTS_FILE, 0, 0o644, &environments("expires = 2027-06-30\n"));
+        assert_eq!(this_machine(&f, &root).as_deref(), Ok("rtx"));
+        f.file(ENVIRONMENTS_FILE, 1000, 0o644, &environments(""));
+        assert!(
+            this_machine(&f, &root)
+                .expect_err("owner")
+                .contains("owned by uid 1000")
+        );
+        f.file(ENVIRONMENTS_FILE, 0, 0o666, &environments(""));
+        assert!(this_machine(&f, &root).expect_err("mode").contains("mode 666"));
+        f.file(ENVIRONMENTS_FILE, 0, 0o644, &environments(""));
+        f.machine_id = Some("f".repeat(32));
+        assert!(
+            this_machine(&f, &root)
+                .expect_err("id")
+                .contains("declares no environment")
+        );
+        f.machine_id = Some(MACHINE_ID.to_owned());
+        f.hostname = Some("other".to_owned());
+        assert!(this_machine(&f, &root).expect_err("host").contains("`other`"));
+        f.hostname = Some("rtx".to_owned());
+        f.file(ENVIRONMENTS_FILE, 0, 0o644, &environments("expires = 2026-12-14\n"));
+        assert!(
+            this_machine(&f, &root)
+                .expect_err("expired")
+                .contains("expired after 2026-12-14")
+        );
     }
 
     #[test]

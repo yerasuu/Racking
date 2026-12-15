@@ -141,7 +141,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     command!(
         "install",
-        "install rack, racking-mcp and the wake hooks for this user; --dry-run, --verify, --uninstall",
+        "install rack for this user, or as root a separate worker user (--system); --dry-run, --verify, --uninstall",
         None
     ),
     command!(

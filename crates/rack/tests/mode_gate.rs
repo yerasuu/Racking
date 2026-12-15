@@ -25,11 +25,19 @@ const GATED: &[&str] = &[
 ];
 
 /// (file under `crates/`, gated string, why it may stay there). Keep it short.
-const ALLOWED: &[(&str, &str, &str)] = &[(
-    "rack/src/policy/protected/command.rs",
-    "\"mode.json\"",
-    "a file name the protected set refuses in a command line, not a path that is opened",
-)];
+const ALLOWED: &[(&str, &str, &str)] = &[
+    (
+        "rack/src/policy/protected/command.rs",
+        "\"mode.json\"",
+        "a file name the protected set refuses in a command line, not a path that is opened",
+    ),
+    (
+        "rack/src/install/system.rs",
+        "MODE_FILE",
+        "rack install --system sets the owner and mode of root's mode.json (and checks them in --verify); it \
+         never reads or writes the mode",
+    ),
+];
 
 /// `layout.rs` names the files, `mode.rs` reads and writes one file it is given, `mode_store.rs`
 /// decides which files and who.

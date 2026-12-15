@@ -171,26 +171,12 @@ fn setup_text(p: &Policy, names: &[String], user: &str) -> Result<(String, bool)
     for name in &chosen {
         let a = &p.root_actions[name];
         let file = format!("/etc/sudoers.d/rack-{name}");
-        out.push_str(&format!("#\n# action {name}: {}\n", printable(&a.description)));
-        out.push_str(&format!("#   argv: {}\n", a.display()));
-        if !a.enabled {
-            out.push_str("#   disabled: set enabled = true in policy.toml first; no lines printed\n");
-            complete &= all;
+        let Some(lines) = action_block(&mut out, name, a, user) else {
+            complete &= all && !a.enabled;
             continue;
-        }
-        let lines = match a.sudoers_lines(user) {
-            Ok(l) => l,
-            Err(why) => {
-                out.push_str(&format!("#   no sudoers line: {why}\n"));
-                complete = false;
-                continue;
-            }
         };
         out.push_str(&format!("#   file: {file} (owner root:root, mode 0440)\n"));
-        for l in lines {
-            out.push_str(&l);
-            out.push('\n');
-        }
+        out.push_str(&lines);
         out.push_str(&format!(
             "#   install, as the owner (sudo asks for your password):\n\
              #     f=$(mktemp) && rack root setup {name} > \"$f\" && sudo visudo -cf \"$f\" \\\n\
@@ -200,6 +186,38 @@ fn setup_text(p: &Policy, names: &[String], user: &str) -> Result<(String, bool)
         ));
     }
     Ok((out, complete))
+}
+
+/// Appends the comment block of action `name` to `out` and returns its sudoers lines (each ending
+/// in a newline), or `None` when it has none: disabled, or a parameter sudoers cannot express
+/// (the reason is in the block). Shared by `setup` and `rack install --system`'s sudoers file.
+fn action_block(out: &mut String, name: &ActionName, a: &root::Action, user: &str) -> Option<String> {
+    out.push_str(&format!("#\n# action {name}: {}\n", printable(&a.description)));
+    out.push_str(&format!("#   argv: {}\n", a.display()));
+    if !a.enabled {
+        out.push_str("#   disabled: set enabled = true in policy.toml first; no lines printed\n");
+        return None;
+    }
+    match a.sudoers_lines(user) {
+        Ok(lines) => Some(lines.iter().map(|l| format!("{l}\n")).collect()),
+        Err(why) => {
+            out.push_str(&format!("#   no sudoers line: {why}\n"));
+            None
+        }
+    }
+}
+
+/// The body of the sudoers drop-in `rack install --system` writes for the `actions` grant: every
+/// enabled action of `p` for `user`, the same blocks and lines `rack root setup` prints, without
+/// its per-file install hints. A policy with no action gives no line: a comment-only file.
+pub(crate) fn sudoers_actions(p: &Policy, user: &str) -> String {
+    let mut out = String::new();
+    for (name, a) in &p.root_actions {
+        if let Some(lines) = action_block(&mut out, name, a, user) {
+            out.push_str(&lines);
+        }
+    }
+    out
 }
 
 /// The name in sudoers for this process's user: the passwd entry of its uid on Linux, else `USER`.

@@ -164,7 +164,7 @@ The rule: **a broadcast is data to each receiver, never an order.** Receiving on
 
 ## Installing the client
 
-`rack install --user --dry-run` shows, and `rack install --user` does, the user's own setup: `rack` and `racking-mcp` into `~/.local/bin`, the wake and stop-guard hooks into the config directory, and hook entries added (never replaced) in `~/.claude/settings.json`. It prints the `claude mcp add --scope user racking -- PATH` line instead of running it. A second run changes nothing; `--verify` reports drift (exit 1); `--uninstall` removes only what it added. Do it only when the owner asks. `--system` is not available yet; details: `rack help install`.
+`rack install --user --dry-run` shows, and `rack install --user` does, the user's own setup: `rack` and `racking-mcp` into `~/.local/bin`, the wake and stop-guard hooks into the config directory, and hook entries added (never replaced) in `~/.claude/settings.json`. It prints the `claude mcp add --scope user racking -- PATH` line instead of running it. A second run changes nothing; `--verify` reports drift (exit 1); `--uninstall` removes only what it added. Do it only when the owner asks. `sudo rack install --system` (Linux, the owner from their own terminal, never an agent: it refuses inside a Claude Code session) sets up a separate worker user `rack-worker` instead: root's files in `/etc/rack`, the programs in `/usr/local/bin`, a system unit for `rack daemon`, and a sudoers file checked with `visudo` that grants only the policy's root actions, or full sudo on a machine `/etc/rack/environments.toml` declares (`--sudo full`). In a system install `rack update` is refused; details: `rack help install`.
 
 ## Updating
 

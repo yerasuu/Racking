@@ -290,7 +290,7 @@ pub fn limit(layout: &Layout, action: &LimitAction) -> Result<()> {
 /// for its tools, or (Linux) a `claude` process among its ancestors. Best effort: a process the
 /// agent detaches with a clean environment passes, which is why SECURITY.md asks for the mode to
 /// live where the worker's user cannot write for a real guarantee.
-fn claude_session() -> Option<String> {
+pub(crate) fn claude_session() -> Option<String> {
     for var in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {
         if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
             return Some(format!("{var} is set"));

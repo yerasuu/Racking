@@ -28,6 +28,7 @@ pub const WINDOWS_PATHS: bool = false;
 pub const FOLDS_CASE: bool = cfg!(target_os = "macos");
 pub const ROOT_ACTIONS: bool = true;
 pub const RUNNING_EXE_LOCKED: bool = false;
+pub const SYSTEM_INSTALL: bool = cfg!(target_os = "linux");
 pub const INBOX_NEEDS_TOKEN: bool = false;
 
 #[cfg(not(target_os = "macos"))]
@@ -79,6 +80,14 @@ pub fn file_id(meta: &Metadata) -> Option<(u64, u64)> {
 
 pub fn give_to(file: &File, uid: u32) -> io::Result<()> {
     std::os::unix::fs::fchown(file, Some(uid), None)
+}
+
+pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    std::os::unix::fs::lchown(path, Some(uid), Some(gid))
+}
+
+pub fn file_gid(meta: &Metadata) -> Option<u32> {
+    Some(meta.gid())
 }
 
 pub fn sync_dir(dir: &Path) -> io::Result<()> {

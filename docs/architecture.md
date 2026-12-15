@@ -51,11 +51,13 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `commands/delivery.rs` | `watch`, `listen`, `daemon`, `session`. |
 | `commands/links.rs` | `link`, `join`, `links`, `unlink`. |
 | `commands/local.rs` | `mode`, `policy`, `root`: this machine's controls, no server needed. |
-| `commands/binary.rs` | `update`, `publish`. |
+| `commands/binary.rs` | `update` (refused in a system install), `publish`. |
+| `commands/install.rs` | `install`: `--user` and `--system`, their options and refusals. |
 | `mode_cmd/`, `policy_cmd.rs`, `root_cmd.rs` | The work behind `rack mode` (`narrow.rs`: `rack mode narrow` and the worker's overlay), `rack policy` (`Files`) and `rack root`. |
 | `pairing.rs` | Pairing codes, fingerprints, the terminal confirmation, writing `rack.conf`. |
 | `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications. |
 | `session.rs`, `listen.rs`, `watch.rs` | The session registry, a session's inbox, the watch loop. |
+| `install/` | `rack install`: the pure plan, the executors (`Real`, `DryRun`, `Recorder`) and the file writes (`mod.rs`, `files.rs`, `json.rs`); the system install (`system.rs`, `accounts.rs`) and the `Runner` every other program goes through (`runner.rs`). |
 | `pull.rs`, `state.rs`, `update/` | Jobs to `kb` entries, local cursors, `rack update`. |
 
 A new command needs its dispatch arm and `USAGE` line in `main.rs`, its function in a `commands/` module (a `pub(crate) fn` named after the command; `update` is `self_update`), its `COMMANDS` entry and `docs/commands/<name>.md`; `guide.rs`'s tests read `main.rs` and every file of `commands/` to check all of it.

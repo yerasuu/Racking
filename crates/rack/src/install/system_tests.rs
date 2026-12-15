@@ -1,0 +1,515 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::super::runner::{Ran, Recording};
+use super::super::{DryRun, Executor, Outcome, Real, execute, verify};
+use super::*;
+
+/// A staged root in a temporary directory, with account files that make the test's own user
+/// root and the worker (a test cannot chown to anyone else).
+struct Stage {
+    dir: PathBuf,
+    uid: u32,
+    gid: u32,
+}
+
+impl Stage {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("rack-sysinst-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc")).expect("etc");
+        let dir = fs::canonicalize(&dir).expect("canonical");
+        let meta = fs::metadata(&dir).expect("meta");
+        let uid = platform::file_uid(&meta).unwrap_or(1000);
+        let gid = platform::file_gid(&meta).unwrap_or(1000);
+        fs::create_dir_all(dir.join("src")).expect("src");
+        fs::write(dir.join("src/rack"), b"rack-bytes").expect("rack");
+        fs::write(dir.join("src/racking-mcp"), b"mcp-bytes").expect("mcp");
+        Self { dir, uid, gid }
+    }
+
+    /// `root` and, when `worker`, `rack-worker` and `rack` in the account files.
+    fn accounts(&self, worker: bool) {
+        let (u, g) = (self.uid, self.gid);
+        let mut passwd = format!(
+            "root:x:{u}:{g}:root:/root:/bin/bash\nana:x:{}:{g}::/home/ana:/bin/bash\n",
+            u + 7
+        );
+        let mut group = format!("root:x:{g}:\n");
+        if worker {
+            passwd.push_str(&format!(
+                "rack-worker:x:{u}:{g}:Racking worker:/var/lib/rack/home:/usr/sbin/nologin\n"
+            ));
+            group.push_str(&format!("rack:x:{g}:\n"));
+        }
+        fs::write(self.dir.join("etc/passwd"), passwd).expect("passwd");
+        fs::write(self.dir.join("etc/group"), group).expect("group");
+        // The test's own uid plays the worker: a system account on this stage.
+        fs::write(self.dir.join("etc/login.defs"), format!("UID_MIN {}\n", u + 1)).expect("login.defs");
+    }
+
+    fn root(&self) -> SystemRoot {
+        SystemRoot::under(&self.dir, self.uid)
+    }
+
+    fn facts(&self, sudo: Sudo) -> SystemFacts {
+        let accounts = Accounts::read(Some(&self.dir));
+        SystemFacts {
+            places: Places {
+                prefix: Some(self.dir.clone()),
+            },
+            supported: true,
+            euid: Some(self.uid),
+            root_uid: self.uid,
+            claude: None,
+            missing: Vec::new(),
+            accounts,
+            sudo,
+            environment: (sudo == Sudo::Full).then(|| Ok("rtx".to_owned())),
+            actions: Ok(String::new()),
+            settings: Ok("{}\n".to_owned()),
+            existing_sudoers: None,
+            user_daemon: None,
+            rack_src: self.dir.join("src/rack"),
+            mcp_src: Some(self.dir.join("src/racking-mcp")),
+            has_rack_conf: false,
+            has_policy: false,
+            shell: "/usr/sbin/nologin".to_owned(),
+            installed_at: "2026-12-15T18:00:00Z".to_owned(),
+            installer_version: "0.0.0-test".to_owned(),
+        }
+    }
+
+    fn ctx<'a>(&self, runner: &'a dyn Runner) -> Ctx<'a> {
+        Ctx {
+            prefix: Some(self.dir.clone()),
+            root_uid: self.uid,
+            root_gid: self.gid,
+            runner,
+        }
+    }
+
+    fn at(&self, p: &str) -> PathBuf {
+        self.dir.join(p.trim_start_matches('/'))
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn enabled() -> Recording {
+    Recording {
+        answers: vec![(
+            "systemctl --root=",
+            Ran {
+                code: Some(0),
+                stdout: "enabled\n".to_owned(),
+                stderr: String::new(),
+            },
+        )],
+        ..Recording::default()
+    }
+}
+
+fn mode_of(p: &Path) -> u32 {
+    platform::file_mode(&fs::symlink_metadata(p).expect("meta")).expect("mode") & 0o7777
+}
+
+fn position(steps: &[Step], pred: impl Fn(&Step) -> bool) -> usize {
+    steps.iter().position(pred).expect("step")
+}
+
+#[test]
+fn the_plan_is_pure_ordered_and_ends_with_install_toml() {
+    let s = Stage::new("plan");
+    s.accounts(false);
+    let mut f = s.facts(Sudo::Actions);
+    let before = fs::read_dir(&s.dir).expect("dir").count();
+    let steps = plan(&f, Goal::Install);
+    assert_eq!(steps, plan(&f, Goal::Install));
+    assert_eq!(before, fs::read_dir(&s.dir).expect("dir").count(), "planning wrote");
+    fn run(name: &'static str) -> impl Fn(&Step) -> bool {
+        move |st| matches!(st, Step::Run { program, .. } if *program == name)
+    }
+    let group = position(&steps, run("groupadd"));
+    let user = position(&steps, run("useradd"));
+    let dirs = position(&steps, |st| matches!(st, Step::OwnedDir { .. }));
+    let bins = position(&steps, |st| {
+        matches!(
+            st,
+            Step::OwnedFile {
+                content: Content::Copy(_),
+                ..
+            }
+        )
+    });
+    let settings = position(
+        &steps,
+        |st| matches!(st, Step::OwnedFile { path, .. } if path.ends_with(WORKER_SETTINGS)),
+    );
+    let unit = position(
+        &steps,
+        |st| matches!(st, Step::OwnedFile { path, .. } if path.ends_with(UNIT_NAME)),
+    );
+    let sudoers = position(&steps, |st| matches!(st, Step::Sudoers { .. }));
+    let enable = position(&steps, run("systemctl"));
+    let toml = position(&steps, |st| matches!(st, Step::InstallToml { .. }));
+    let order = [group, user, dirs, bins, settings, unit, sudoers, enable, toml];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    assert!(
+        steps[toml + 1..].iter().all(|st| matches!(st, Step::Note { .. })),
+        "only notes after install.toml"
+    );
+    // Staged: useradd works on the stage's files, systemctl offline, no daemon-reload.
+    let Step::Run { args, .. } = &steps[user] else { panic!() };
+    assert_eq!(args[..2], ["--prefix".to_owned(), s.dir.display().to_string()]);
+    let Step::Run { args, .. } = &steps[enable] else {
+        panic!()
+    };
+    assert_eq!(args[0], format!("--root={}", s.dir.display()));
+    assert!(
+        !steps
+            .iter()
+            .any(|st| matches!(st, Step::Run { args, .. } if args.contains(&"daemon-reload".to_owned())))
+    );
+    // On the real root: daemon-reload before install.toml, no prefixes, real paths.
+    f.places.prefix = None;
+    let real = plan(&f, Goal::Install);
+    let reload = position(
+        &real,
+        |st| matches!(st, Step::Run { args, .. } if args == &["daemon-reload"]),
+    );
+    assert!(reload < position(&real, |st| matches!(st, Step::InstallToml { .. })));
+    assert!(
+        real.iter()
+            .any(|st| matches!(st, Step::Sudoers { path, .. } if path == Path::new(SYSTEM_SUDOERS)))
+    );
+    assert!(
+        real.iter()
+            .any(|st| matches!(st, Step::InstallToml { path, .. } if path == Path::new(INSTALL_FILE)))
+    );
+}
+
+#[test]
+fn sudoers_and_unit_follow_the_grant() {
+    let s = Stage::new("texts");
+    s.accounts(false);
+    let mut f = s.facts(Sudo::Actions);
+    f.actions = Ok("# action apt: x\nrack-worker ALL=(root) NOPASSWD: /usr/bin/apt-get update\n".to_owned());
+    let actions = f.sudoers_text();
+    assert!(actions.starts_with(SUDOERS_MARKER), "{actions}");
+    assert!(actions.contains("NOPASSWD: /usr/bin/apt-get update"));
+    assert!(!actions.contains("NOPASSWD: ALL"));
+    assert!(f.unit_text().contains("\nNoNewPrivileges=yes\n"));
+    assert!(f.unit_text().contains("\nUser=rack-worker\n"));
+    assert!(f.unit_text().contains("\nExecStart=/usr/local/bin/rack daemon\n"));
+    let full = s.facts(Sudo::Full);
+    assert!(
+        full.sudoers_text()
+            .contains("\nrack-worker ALL=(ALL:ALL) NOPASSWD: ALL\n")
+    );
+    assert!(full.sudoers_text().contains("environment rtx"));
+    assert!(!full.unit_text().contains("NoNewPrivileges=yes"));
+    // full never without a declared machine: refused, and the text falls back to actions.
+    let mut undeclared = s.facts(Sudo::Full);
+    undeclared.environment = Some(Err("no".to_owned()));
+    assert!(!undeclared.sudoers_text().contains("NOPASSWD: ALL"));
+}
+
+#[test]
+fn install_toml_renders_what_layout_accepts() {
+    let spec = InstallSpec {
+        sudo: Sudo::Full,
+        environment: Some("rtx".to_owned()),
+        installed_at: rfc3339(1_797_336_000),
+        installer_version: "1.2.3".to_owned(),
+    };
+    assert_eq!(spec.installed_at, "2026-12-15T12:00:00Z");
+    let i = parse_install(&spec.render(990)).expect("parses");
+    assert_eq!(
+        (i.worker_user.as_str(), i.worker_uid, i.sudo),
+        (WORKER_USER, 990, Sudo::Full)
+    );
+    assert_eq!(i.environment.as_deref(), Some("rtx"));
+}
+
+#[test]
+fn every_refusal_has_its_reason() {
+    let s = Stage::new("refuse");
+    s.accounts(false);
+    let ok = s.facts(Sudo::Actions);
+    assert!(refusal(&ok, Task::Install, false).is_none());
+    type Spoil = fn(&mut SystemFacts);
+    let cases: [(&str, Task, Spoil); 9] = [
+        ("Linux only", Task::Install, |f| f.supported = false),
+        ("must run as root", Task::Verify, |f| f.euid = Some(f.root_uid + 1)),
+        ("Claude Code session", Task::Uninstall { purge: false }, |f| {
+            f.claude = Some("CLAUDECODE is set".to_owned());
+        }),
+        ("needs visudo, systemctl", Task::Install, |f| {
+            f.missing = vec!["visudo", "systemctl"]
+        }),
+        ("needs this machine declared", Task::Install, |f| {
+            f.sudo = Sudo::Full;
+            f.environment = Some(Err("no entry".to_owned()));
+        }),
+        ("login shell /bin/bash", Task::Install, |f| {
+            f.accounts = Accounts::parse("rack-worker:x:990:990::/var/lib/rack/home:/bin/bash\n", "rack:x:990:\n");
+        }),
+        ("rack did not write it", Task::Install, |f| {
+            f.existing_sudoers = Some("ana ALL=(ALL) ALL\n".to_owned());
+        }),
+        ("own rack daemon runs", Task::Install, |f| {
+            f.user_daemon = Some("ana's own rack daemon runs".to_owned());
+        }),
+        ("fix the policy", Task::Install, |f| {
+            f.actions = Err("policy.toml has problems".to_owned())
+        }),
+    ];
+    for (want, task, spoil) in cases {
+        let mut f = s.facts(Sudo::Actions);
+        spoil(&mut f);
+        let err = refusal(&f, task, false).expect(want);
+        assert!(err.to_string().contains(want), "{want}: {err}");
+        let exit2 = matches!(err, RackError::Usage(_));
+        assert_eq!(exit2, want != "fix the policy", "{want}");
+    }
+    // A Claude Code session may still --verify (it reads only).
+    let mut f = s.facts(Sudo::Actions);
+    f.claude = Some("CLAUDECODE is set".to_owned());
+    assert!(refusal(&f, Task::Verify, false).is_none());
+    // A foreign sudoers file goes with --force; rack's own is replaced without it.
+    let mut f = s.facts(Sudo::Actions);
+    f.existing_sudoers = Some("ana ALL=(ALL) ALL\n".to_owned());
+    assert!(refusal(&f, Task::Install, true).is_none());
+    f.existing_sudoers = Some(format!("{SUDOERS_MARKER} old\n"));
+    assert!(refusal(&f, Task::Install, false).is_none());
+    // A worker rack made before is fine.
+    s.accounts(true);
+    let f = s.facts(Sudo::Actions);
+    assert!(refusal(&f, Task::Install, false).is_none());
+}
+
+#[test]
+fn a_real_run_installs_with_owners_and_modes_and_a_second_changes_nothing() {
+    let s = Stage::new("real");
+    // The accounts exist already, as if useradd had run: the test cannot run the real one.
+    s.accounts(true);
+    let f = s.facts(Sudo::Actions);
+    fs::create_dir_all(s.at("/etc/rack")).expect("etc/rack");
+    fs::write(s.at("/etc/rack/rack.conf"), "url = \"http://x\"\ntoken = \"t\"\n").expect("conf");
+    platform::set_mode(&s.at("/etc/rack/rack.conf"), 0o600).expect("mode");
+    let runner = enabled();
+    let ctx = s.ctx(&runner);
+    let steps = plan(&f, Goal::Install);
+    execute(&steps, &mut Real(&ctx)).expect("install");
+    let calls = runner.calls.borrow().clone();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("useradd") || c.starts_with("groupadd")),
+        "{calls:?}"
+    );
+    let visudo = calls
+        .iter()
+        .position(|c| c.starts_with("visudo -cf "))
+        .expect("visudo ran");
+    assert!(
+        calls[visudo].contains(".50-rack-worker.racking-tmp-"),
+        "checked the staged file"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == &format!("systemctl --root={} enable {UNIT_NAME}", s.dir.display()))
+    );
+    assert_eq!(fs::read(s.at("/usr/local/bin/rack")).expect("rack"), b"rack-bytes");
+    for (path, mode) in [
+        ("/etc/rack", 0o755),
+        ("/var/lib/rack", 0o750),
+        ("/var/lib/rack/home", 0o700),
+        ("/usr/local/bin/rack", 0o755),
+        ("/etc/rack/rack.conf", 0o640),
+        ("/etc/rack/worker-settings.json", 0o644),
+        ("/etc/systemd/system/rack-daemon.service", 0o644),
+        ("/etc/sudoers.d/50-rack-worker", 0o440),
+        ("/etc/rack/install.toml", 0o644),
+    ] {
+        assert_eq!(mode_of(&s.at(path)), mode, "{path}");
+    }
+    let toml = fs::read_to_string(s.at("/etc/rack/install.toml")).expect("toml");
+    assert_eq!(parse_install(&toml).expect("parses").worker_uid, s.uid);
+    // What rack itself resolves from it: the root-file checks pass on the stage.
+    assert_eq!(Trust::Root(s.root()).check(&s.at("/etc/rack/install.toml")), None);
+    assert!(verify(&steps, &ctx).expect("verify").is_empty());
+    let extra = verify_extra(&f, &s.root(), &runner).expect("extra");
+    assert!(extra.is_empty(), "{extra:?}");
+    // A second run changes nothing but the systemctl call it always makes.
+    for st in &steps {
+        let o = Real(&ctx).apply(st).expect("again");
+        let always = matches!(st, Step::Run { when: When::Always, .. });
+        assert!(
+            always || matches!(o, Outcome::Unchanged | Outcome::Note),
+            "{st:?}: {o:?}"
+        );
+    }
+    let names: Vec<String> = fs::read_dir(s.at("/etc/sudoers.d"))
+        .expect("dir")
+        .map(|e| e.expect("e").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["50-rack-worker"], "no temporary file left");
+    // Drift: a loosened mode, a changed sudoers, the unit disabled.
+    platform::set_mode(&s.at("/etc/rack/install.toml"), 0o666).expect("chmod");
+    fs::remove_file(s.at("/etc/sudoers.d/50-rack-worker")).expect("rm sudoers");
+    fs::write(
+        s.at("/etc/sudoers.d/50-rack-worker"),
+        "rack-worker ALL=(ALL) NOPASSWD: ALL\n",
+    )
+    .expect("sudoers");
+    let drift = verify(&steps, &ctx).expect("verify").join("\n");
+    assert!(drift.contains("install.toml has mode 666"), "{drift}");
+    assert!(
+        drift.contains("different content") && drift.contains("50-rack-worker"),
+        "{drift}"
+    );
+    let off = Recording::default();
+    let extra = verify_extra(&f, &s.root(), &off).expect("extra").join("\n");
+    assert!(extra.contains("not enabled"), "{extra}");
+    assert!(extra.contains("group and others may not write"), "{extra}");
+}
+
+#[test]
+fn a_sudoers_file_visudo_refuses_is_never_installed() {
+    let s = Stage::new("visudo");
+    s.accounts(true);
+    let f = s.facts(Sudo::Actions);
+    let runner = Recording {
+        answers: vec![(
+            "visudo",
+            Ran {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "syntax error near line 3".to_owned(),
+            },
+        )],
+        ..Recording::default()
+    };
+    let ctx = s.ctx(&runner);
+    let steps = plan(&f, Goal::Install);
+    let err = execute(&steps, &mut Real(&ctx)).expect_err("refused");
+    assert!(err.to_string().contains("syntax error near line 3"), "{err}");
+    let dir = s.at("/etc/sudoers.d");
+    assert_eq!(fs::read_dir(&dir).expect("dir").count(), 0, "nothing in sudoers.d");
+    assert!(
+        !s.at("/etc/rack/install.toml").exists(),
+        "install.toml comes after, so not written"
+    );
+}
+
+#[test]
+fn a_dry_run_changes_nothing() {
+    let s = Stage::new("dry");
+    s.accounts(false);
+    let f = s.facts(Sudo::Actions);
+    let runner = Recording::default();
+    let ctx = s.ctx(&runner);
+    execute(&plan(&f, Goal::Install), &mut DryRun(&ctx)).expect("dry");
+    assert!(runner.calls.borrow().is_empty(), "a dry run runs nothing");
+    assert!(!s.at("/etc/rack").exists() && !s.at("/usr/local").exists());
+}
+
+#[test]
+fn uninstall_takes_sudoers_first_and_purge_the_worker() {
+    let s = Stage::new("uninstall");
+    s.accounts(true);
+    let f = s.facts(Sudo::Actions);
+    let runner = enabled();
+    let ctx = s.ctx(&runner);
+    execute(&plan(&f, Goal::Install), &mut Real(&ctx)).expect("install");
+    fs::write(s.at("/var/lib/rack/policy-audit.log"), "x").expect("log");
+    let steps = plan(&f, Goal::Uninstall { purge: false });
+    assert!(matches!(&steps[0], Step::RemoveFile { path, .. } if path.ends_with("50-rack-worker")));
+    let disable = position(
+        &steps,
+        |st| matches!(st, Step::Run { args, .. } if args.contains(&"disable".to_owned())),
+    );
+    let toml = position(
+        &steps,
+        |st| matches!(st, Step::RemoveFile { path, .. } if path.ends_with("install.toml")),
+    );
+    let bin = position(
+        &steps,
+        |st| matches!(st, Step::RemoveFile { path, .. } if path.ends_with("bin/rack")),
+    );
+    assert!(0 < disable && disable < toml && toml < bin);
+    runner.calls.borrow_mut().clear();
+    execute(&steps, &mut Real(&ctx)).expect("uninstall");
+    assert!(!s.at("/etc/sudoers.d/50-rack-worker").exists());
+    assert!(!s.at("/etc/rack/install.toml").exists() && !s.at("/usr/local/bin/rack").exists());
+    assert!(
+        s.at("/var/lib/rack/policy-audit.log").exists(),
+        "state stays without --purge"
+    );
+    assert!(s.at("/etc/rack").is_dir(), "the owner's directory stays");
+    assert_eq!(
+        runner.calls.borrow().clone(),
+        [format!("systemctl --root={} disable {UNIT_NAME}", s.dir.display())]
+    );
+    runner.calls.borrow_mut().clear();
+    execute(&plan(&f, Goal::Uninstall { purge: true }), &mut Real(&ctx)).expect("purge");
+    assert!(!s.at("/var/lib/rack").exists());
+    let prefix = s.dir.display().to_string();
+    assert_eq!(
+        runner.calls.borrow().clone(),
+        [
+            format!("userdel --prefix {prefix} rack-worker"),
+            format!("groupdel --prefix {prefix} rack")
+        ],
+        "the unit is gone already, so no disable"
+    );
+}
+
+#[test]
+fn a_held_daemon_lock_is_seen() {
+    let s = Stage::new("lock");
+    let path = s.dir.join("daemon.lock");
+    assert!(!lock_held(&path), "missing");
+    let file = File::create(&path).expect("lock file");
+    assert!(!lock_held(&path), "nobody holds it");
+    file.try_lock().expect("lock");
+    assert!(lock_held(&path), "held");
+    drop(file);
+    assert!(!lock_held(&path), "released");
+}
+
+#[test]
+fn a_user_daemon_blocks_only_for_the_same_agent() {
+    let s = Stage::new("daemon");
+    s.accounts(false);
+    let ana = s.uid + 7;
+    let user_dir = s.at("/home/ana/.config/rack");
+    fs::create_dir_all(&user_dir).expect("user dir");
+    fs::create_dir_all(s.at("/etc/rack")).expect("etc/rack");
+    let conf = "url = \"http://srv\"\ntoken = \"t1\"\n";
+    fs::write(user_dir.join("rack.conf"), conf).expect("user conf");
+    fs::write(s.at("/etc/rack/rack.conf"), conf).expect("system conf");
+    let places = Places {
+        prefix: Some(s.dir.clone()),
+    };
+    let accounts = Accounts::read(Some(&s.dir));
+    assert_eq!(user_daemon(&places, &accounts, Some(ana)), None, "no daemon runs");
+    let lock = File::create(user_dir.join("daemon.lock")).expect("lock");
+    lock.try_lock().expect("hold");
+    let why = user_daemon(&places, &accounts, Some(ana)).expect("same agent");
+    assert!(why.contains("ana's own rack daemon runs"), "{why}");
+    assert_eq!(
+        user_daemon(&places, &accounts, None),
+        None,
+        "no SUDO_UID: no owner to ask about"
+    );
+    fs::write(s.at("/etc/rack/rack.conf"), "url = \"http://srv\"\ntoken = \"t2\"\n").expect("other agent");
+    assert_eq!(user_daemon(&places, &accounts, Some(ana)), None, "another agent");
+}
