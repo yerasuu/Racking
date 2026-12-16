@@ -240,6 +240,7 @@ mod tests {
     use super::super::tests::{TempDir, agent, delivery, store, task};
     use super::super::{Move, NewJob, Outcome};
     use super::*;
+    use crate::policy::Role;
     use crate::types::Seq;
 
     fn thread_query(view: View, limit: u32) -> ThreadQuery {
@@ -390,8 +391,10 @@ mod tests {
             } else {
                 (&linux, "windows")
             };
+            // One side is main: two workers trading replies would stop at the hop limit before the fourth.
             let big = NewJob {
                 title: format!("part {n}"),
+                from_role: if to == "windows" { Role::Main } else { Role::Worker },
                 ..reply(Kind::Report, to, last, &"r".repeat(limits::REPORT_BYTES / 2))
             };
             last = s.create_job(me, big).expect("report").id;

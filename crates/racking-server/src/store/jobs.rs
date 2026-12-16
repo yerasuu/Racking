@@ -14,8 +14,9 @@ impl Store {
         let mut chained = parent_hops(&tx, me, new.parent)?;
         if let Some(reply_id) = new.reply_to {
             let original = load_job(&tx, reply_id, View::Summary)?;
-            // Only a task starts new work; a message, comment or result answers within its chain's depth.
-            let step = u8::from(new.kind == Kind::Task);
+            // A task starts new work; a comment or result answers within its chain's depth. Two workers
+            // talking back and forth would otherwise never get deeper, so their exchanges count too.
+            let step = u8::from(new.kind == Kind::Task || worker_exchange(&new, &original));
             chained = chained.max(Some(original.hops.saturating_add(step)));
             if !original.is_party(me) {
                 return Err(not_yours(&original));
@@ -76,7 +77,11 @@ impl Store {
                 apply_move(&tx, &original, Move::Finish(outcome), None, now)?;
             }
         }
-        let hops = checked_depth(chained.unwrap_or(new.hops))?;
+        let hops = checked_depth(self.fresh_depth(&tx, me, &new, chained.unwrap_or(new.hops))?)?;
+        // A result finishes a task the sender was given, so the cap never keeps a worker from reporting.
+        if new.kind != Kind::Result {
+            self.check_open_jobs(&tx, me, 1)?;
+        }
         if new.kind == Kind::Task {
             let open: u32 = tx.query_row(
                 "SELECT count(*) FROM jobs WHERE from_agent = ?1 AND to_agent = ?2 AND kind = 'task' \
@@ -115,7 +120,9 @@ impl Store {
             wall: clock::now(),
             tracked: self.clock.now(),
         };
-        let hops = checked_depth(parent_hops(&tx, me, new.parent)?.unwrap_or(new.hops))?;
+        let declared = parent_hops(&tx, me, new.parent)?.unwrap_or(new.hops);
+        let hops = checked_depth(self.fresh_depth(&tx, me, new, declared)?)?;
+        self.check_open_jobs(&tx, me, recipients.len())?;
         let group = bump_counter(&tx, "group")?;
         let mut jobs = Vec::with_capacity(recipients.len());
         for to in recipients {
@@ -126,6 +133,48 @@ impl Store {
         drop(conn);
         self.changes.bump();
         Ok(jobs)
+    }
+
+    /// The depth of a job that is not a reply: what it declares (or its parent gives), but never
+    /// less than one below the task its worker sender is working on, so a worker cannot restart the
+    /// count by leaving out `parent`. A reply already takes its depth from the job it answers, and
+    /// the main agent's jobs keep the declared depth, since the owner is who drives it.
+    fn fresh_depth(&self, tx: &Transaction<'_>, me: &AgentName, new: &NewJob, declared: u8) -> ApiResult<u8> {
+        if new.reply_to.is_some() || new.from_role != Role::Worker {
+            return Ok(declared);
+        }
+        let working: Option<u8> = tx
+            .query_row(
+                "SELECT hops FROM jobs WHERE to_agent = ?1 AND kind = 'task' AND state = 'accepted' \
+                 AND dead_at IS NULL ORDER BY updated_seq DESC, id DESC LIMIT 1",
+                [me.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(working.map_or(declared, |h| declared.max(h.saturating_add(1))))
+    }
+
+    /// `[limits] open_jobs_per_sender`: refuses `adding` more jobs while the sender's open ones (see
+    /// `OPEN_JOBS`) would pass the limit. 0 turns it off.
+    fn check_open_jobs(&self, tx: &Transaction<'_>, me: &AgentName, adding: usize) -> ApiResult<()> {
+        if self.open_job_limit == 0 {
+            return Ok(());
+        }
+        let open: u32 = tx.query_row(OPEN_JOBS, [me.as_str()], |row| row.get(0))?;
+        let adding = u32::try_from(adding).unwrap_or(u32::MAX);
+        if open.saturating_add(adding) <= self.open_job_limit {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            Code::RateLimited,
+            format!("{open} jobs from {me} are still open"),
+            format!(
+                "At most {} open jobs per sender, of every kind: wait until recipients read, answer or finish \
+                 them, or cancel ones still sent.",
+                self.open_job_limit
+            ),
+        )
+        .with_retry_after(60))
     }
 
     /// Reading a job as its recipient marks it `received`, as the protocol's
@@ -456,6 +505,20 @@ pub(super) fn insert_job(
             ],
         )?;
     Ok(JobId::new(tx.last_insert_rowid()))
+}
+
+/// The sender's jobs still waiting on their recipient: anything not yet read, a task not finished, and
+/// a message or report that expects a reply and has none. Closed jobs (`dead_at`) never count.
+const OPEN_JOBS: &str = "SELECT count(*) FROM jobs WHERE from_agent = ?1 AND dead_at IS NULL AND (state = 'sent' \
+     OR (state IN ('received', 'accepted') AND (kind = 'task' OR (kind IN ('message', 'report') AND expects_reply = 1))))";
+
+/// Whether a reply is one more turn of two workers talking: a message, report or comment from a
+/// worker answering a worker's message, report or comment. The first answer to a task keeps its depth.
+fn worker_exchange(new: &NewJob, original: &Job) -> bool {
+    new.from_role == Role::Worker
+        && original.from_role.as_deref() == Some(Role::Worker.as_str())
+        && matches!(new.kind, Kind::Message | Kind::Report | Kind::Comment)
+        && matches!(original.kind, Kind::Message | Kind::Report | Kind::Comment)
 }
 
 /// The depth a job with `parent` gets: one below it. The sender must be a party of the parent.

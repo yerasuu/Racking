@@ -168,6 +168,54 @@ fn jobs_per_minute_follow_the_clock() {
 }
 
 #[test]
+fn open_jobs_per_sender_answer_like_open_tasks_per_pair() {
+    let s = Server::start(&format!("{ROLES}[limits]\nopen_jobs_per_sender = 2\n"));
+    let note = || json!({"to": "boss", "kind": "notice", "body": "tick"});
+    assert_eq!(s.send(W1, note()).0, 201);
+    assert_eq!(s.send(W1, note()).0, 201);
+    assert_eq!(retry_after(&s, W1, note()), (429, Some("60".to_owned())));
+    let (_, err) = s.send(W1, note());
+    assert_eq!(code(&err), "rate_limited");
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("At most 2 open jobs per sender"),
+        "{err}"
+    );
+    assert_eq!(s.send(W2, note()).0, 201, "the limit is per sender");
+    let (_, me) = s.call("GET", "/whoami", W1, None);
+    assert_eq!(me["limits"]["open_jobs_per_sender"], 2);
+    s.call("GET", "/inbox", BOSS, None);
+    assert_eq!(s.send(W1, note()).0, 201, "read notices are no longer open");
+}
+
+#[test]
+fn two_workers_cannot_ping_pong_tasks_past_three_hops() {
+    let s = Server::start(&format!(
+        "{ROLES}[permissions]\nsend = {{ w1 = [\"w2\"], w2 = [\"w1\"] }}\n"
+    ));
+    let (status, mut last) = s.send(W1, json!({"to": "w2", "title": "t0"}));
+    assert_eq!(status, 201, "{last}");
+    let mut hops = Vec::new();
+    for n in 0..10 {
+        let (me, to) = if n % 2 == 0 { (W2, "w1") } else { (W1, "w2") };
+        let id = last["id"].as_str().expect("id").to_owned();
+        s.call("POST", &format!("/jobs/{id}/receive"), me, None);
+        let (status, _) = s.call("POST", &format!("/jobs/{id}/accept"), me, None);
+        assert_eq!(status, 200);
+        let (status, job) = s.send(me, json!({"to": to, "title": "fresh", "hops": 0}));
+        if status != 201 {
+            assert_eq!((status, code(&job)), (409, "too_deep"), "{job}");
+            break;
+        }
+        hops.push(job["hops"].as_u64().unwrap_or_default());
+        last = job;
+    }
+    assert_eq!(hops, [1, 2, 3], "a fresh task while working inherits the depth");
+}
+
+#[test]
 fn chains_of_tasks_stop_at_three_hops() {
     let s = Server::start(ROLES);
     let (_, mut last) = s.send(BOSS, json!({"to": "w1", "title": "t0", "body": "x"}));

@@ -165,6 +165,7 @@ pub fn start(config: &Config) -> Result<Running, String> {
 pub fn start_with_clock(config: &Config, clock: Clock) -> Result<Running, String> {
     let store = store::Store::open(&config.data_dir)?
         .with_open_task_limit(config.limits.open_tasks_per_pair)
+        .with_open_job_limit(config.limits.open_jobs_per_sender)
         .with_upload_rules(store::UploadRules::new(&config.limits, &config.quota))
         .with_receipts(clock.clone(), config.delivery.into());
     let dist = dist::Dist::open(&config.data_dir)?;

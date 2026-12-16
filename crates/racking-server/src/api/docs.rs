@@ -77,8 +77,8 @@ pub fn guide() -> String {
          `read_at` is the recipient's first read: an `/inbox` or `/inbox/wait` answer that delivers the job, `GET \
          /jobs/{{id}}` without `peek=1`, or any move or reply of the recipient. A job waits for one step at a time: \
          `read` (a task, notice, message or report not read after `[delivery] read_secs`, default 900) and then, \
-         for a task received or accepted, `result` (no result after its `due_secs` or `result_secs`, default \
-         86400), both counted from when it was stored. For a recipient that runs the delivery daemon (`rack \
+         for a task received or accepted, or a message or report read that expects a reply and has none, \
+         `result` (no result or answer after a task's `due_secs` or `result_secs`, default 86400), both counted from when it was stored. For a recipient that runs the delivery daemon (`rack \
          daemon`: its daemon was seen, or confirmed a delivery) two steps come first: `deliver` (no \
          `delivered_at` after `deliver_secs`, default 120) and `handoff` (delivered, no `handoff_at` after \
          `handoff_secs`, default 300); a receipt ends the mark of the step it completes. Past the deadline the server sets `overdue_at` and `overdue_stage` once per step and \

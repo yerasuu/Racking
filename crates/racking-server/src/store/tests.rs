@@ -951,3 +951,206 @@ fn presence_rows_round_trip() {
     let row = rows.iter().find(|r| r.name == "windows").expect("row");
     assert!(row.info.capabilities.is_empty());
 }
+
+/// Receives and accepts `id` as `me`, so `me` is working on it.
+fn accept(s: &Store, me: &AgentName, id: JobId) {
+    s.get_job(me, id).expect("read");
+    s.move_job(me, id, Move::Accept, None).expect("accept");
+}
+
+#[test]
+fn workers_cannot_restart_the_hop_count_while_working_on_a_task() {
+    let (_dir, s) = store();
+    let (linux, windows) = (agent("linux"), agent("windows"));
+    // Two workers' children hand each other fresh tasks, each declaring hops 0 and no parent.
+    let mut last = s.create_job(&linux, task("windows")).expect("root");
+    assert_eq!(last.hops, 0);
+    let mut turn = [(&windows, "linux"), (&linux, "windows")].into_iter().cycle();
+    let mut sent = 1;
+    let err = loop {
+        let (me, to) = turn.next().expect("cycle");
+        accept(&s, me, last.id);
+        match s.create_job(me, task(to)) {
+            Ok(job) => {
+                sent += 1;
+                assert_eq!(
+                    usize::from(job.hops),
+                    sent - 1,
+                    "one below the task its sender works on"
+                );
+                last = job;
+            }
+            Err(e) => break e,
+        }
+        assert!(sent <= 10, "the loop must stop");
+    };
+    assert_eq!((err.code, sent), (Code::TooDeep, 4), "stopped at the hop limit");
+
+    // The worker on the deepest task can still report it.
+    let deepest = last.id;
+    let result = NewJob {
+        reply_to: Some(deepest),
+        ..delivery(Kind::Result, "windows", "done")
+    };
+    let result = s
+        .create_job(&linux, result)
+        .expect("a result answers at its task's depth");
+    assert_eq!(result.hops, 3);
+    let note = s
+        .create_job(&agent("mac"), delivery(Kind::Notice, "linux", "free"))
+        .expect("a worker with no accepted task");
+    assert_eq!(note.hops, 0, "a worker working on nothing keeps the declared depth");
+}
+
+#[test]
+fn the_main_agent_and_declared_deeper_jobs_keep_their_depth() {
+    let (_dir, s) = store();
+    let (linux, windows) = (agent("linux"), agent("windows"));
+    let deep = NewJob {
+        hops: 2,
+        ..task("windows")
+    };
+    let t = s.create_job(&linux, deep).expect("task");
+    accept(&s, &windows, t.id);
+    let main = NewJob {
+        from_role: Role::Main,
+        ..task("linux")
+    };
+    assert_eq!(
+        s.create_job(&windows, main).expect("main").hops,
+        0,
+        "main is driven by the owner"
+    );
+    let declared = NewJob {
+        hops: 3,
+        ..delivery(Kind::Message, "linux", "deep")
+    };
+    assert_eq!(s.create_job(&windows, declared).expect("declared").hops, 3);
+    let fresh = s
+        .create_job(&windows, delivery(Kind::Message, "linux", "hi"))
+        .expect("message");
+    assert_eq!(fresh.hops, 3, "one below the accepted task, not the declared 0");
+    let group = s
+        .create_group(&windows, &[agent("linux")], &delivery(Kind::Notice, "x", "all"))
+        .expect("broadcast");
+    assert_eq!(group[0].hops, 3, "a broadcast too");
+}
+
+#[test]
+fn workers_trading_replies_get_deeper_until_they_stop() {
+    let (_dir, s) = store();
+    let (linux, windows) = (agent("linux"), agent("windows"));
+    let mut last = s
+        .create_job(&linux, delivery(Kind::Message, "windows", "ping"))
+        .expect("root");
+    let mut depths = Vec::new();
+    let err = loop {
+        let (me, to) = if last.to == "windows" {
+            (&windows, "linux")
+        } else {
+            (&linux, "windows")
+        };
+        let next = NewJob {
+            reply_to: Some(last.id),
+            ..delivery(Kind::Message, to, "pong")
+        };
+        match s.create_job(me, next) {
+            Ok(job) => {
+                depths.push(job.hops);
+                last = job;
+            }
+            Err(e) => break e,
+        }
+        assert!(depths.len() <= 10, "the ping-pong must stop");
+    };
+    assert_eq!((err.code, depths), (Code::TooDeep, vec![1, 2, 3]));
+
+    // A worker answering main, and main answering it, keep the old rule: same depth.
+    let ask = NewJob {
+        from_role: Role::Main,
+        ..delivery(Kind::Message, "windows", "question")
+    };
+    let ask = s.create_job(&linux, ask).expect("main asks");
+    let answer = NewJob {
+        reply_to: Some(ask.id),
+        ..delivery(Kind::Message, "linux", "answer")
+    };
+    assert_eq!(s.create_job(&windows, answer).expect("worker answers").hops, 0);
+}
+
+#[test]
+fn open_jobs_per_sender_are_capped() {
+    let dir = TempDir::new();
+    let s = Store::open(&dir.0).expect("open").with_open_job_limit(3);
+    let (linux, windows, mac) = (agent("linux"), agent("windows"), agent("mac"));
+    let t = s.create_job(&linux, task("windows")).expect("1");
+    let ask = NewJob {
+        expects_reply: true,
+        ..delivery(Kind::Message, "mac", "question")
+    };
+    let ask = s.create_job(&linux, ask).expect("2");
+    s.create_job(&linux, delivery(Kind::Notice, "windows", "n")).expect("3");
+    let err = s.create_job(&linux, delivery(Kind::Report, "mac", "r")).err();
+    assert_eq!(
+        err.as_ref().map(|e| (e.code, e.retry_after)),
+        Some((Code::RateLimited, Some(60))),
+        "every kind counts"
+    );
+    let hint = err.map(|e| e.hint).unwrap_or_default();
+    assert!(hint.contains("At most 3 open jobs per sender"), "{hint}");
+    s.create_job(&windows, delivery(Kind::Notice, "linux", "n"))
+        .expect("the limit is per sender");
+
+    // Reading a notice closes it; a message that expects a reply stays open until answered.
+    s.inbox(&windows, Seq::new(0), None, 50).expect("windows reads");
+    s.inbox(&mac, Seq::new(0), None, 50).expect("mac reads");
+    let group = s.create_group(
+        &linux,
+        &[windows.clone(), mac.clone()],
+        &delivery(Kind::Notice, "x", "all"),
+    );
+    assert_eq!(
+        group.err().map(|e| e.code),
+        Some(Code::RateLimited),
+        "a broadcast counts every copy"
+    );
+    s.create_job(&linux, delivery(Kind::Notice, "windows", "one"))
+        .expect("one slot free");
+    let answer = NewJob {
+        reply_to: Some(ask.id),
+        ..delivery(Kind::Message, "linux", "answer")
+    };
+    s.create_job(&mac, answer).expect("answered");
+    accept(&s, &windows, t.id);
+    let result = NewJob {
+        reply_to: Some(t.id),
+        ..delivery(Kind::Result, "linux", "done")
+    };
+    let full = s.create_job(&linux, delivery(Kind::Notice, "mac", "x"));
+    assert!(full.is_ok(), "the answer freed a slot");
+    assert_eq!(
+        s.create_job(&linux, delivery(Kind::Notice, "mac", "y"))
+            .err()
+            .map(|e| e.code),
+        Some(Code::RateLimited)
+    );
+    for n in ["a", "b"] {
+        s.create_job(&windows, delivery(Kind::Notice, "linux", n))
+            .expect("windows fills its slots");
+    }
+    assert_eq!(
+        s.create_job(&windows, delivery(Kind::Notice, "linux", "c"))
+            .err()
+            .map(|e| e.code),
+        Some(Code::RateLimited)
+    );
+    s.create_job(&windows, result)
+        .expect("a result is never refused by the cap");
+
+    let dir = TempDir::new();
+    let off = Store::open(&dir.0).expect("open").with_open_job_limit(0);
+    for _ in 0..5 {
+        off.create_job(&linux, delivery(Kind::Notice, "windows", "n"))
+            .expect("0 turns it off");
+    }
+}

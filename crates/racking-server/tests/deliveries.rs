@@ -74,7 +74,12 @@ impl Server {
             }
             req.call()
         } else {
-            let mut req = self.http.post(&url).header("Authorization", &auth);
+            let mut req = if method == "PUT" {
+                self.http.put(&url)
+            } else {
+                self.http.post(&url)
+            }
+            .header("Authorization", &auth);
             for (k, v) in headers {
                 req = req.header(*k, *v);
             }
@@ -340,6 +345,137 @@ fn handoffs_move_forward_and_their_errors_are_cut() {
     assert_eq!(held["delivery"]["handoff_error"], "mode_off");
     assert_eq!(held["delivery"]["handoff_at"], "2030-03-17T17:46:40Z");
     assert_eq!(s.peek(&t)["delivery"]["handoff_attempts"], 3, "the sender sees it");
+    let (status, err) = handoff(json!({"via": "session", "attempt": 1_000_000, "outcome": "ok"}));
+    assert_eq!(
+        (status, code(&err)),
+        (400, "bad_request"),
+        "a forged jump would freeze later receipts"
+    );
+    assert!(
+        err["error"]["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("at most 103"),
+        "{err}"
+    );
+    let (status, _) = handoff(json!({"via": "session", "attempt": 4, "outcome": "ok"}));
+    assert_eq!(status, 200, "the next attempt still counts");
+}
+
+#[test]
+fn the_daemon_publishes_its_child_and_it_goes_with_the_daemon() {
+    let s = Server::start();
+    let put = |body: Value| s.call("PUT", "/agents/me", W1, DAEMON, Some(body));
+    let child = json!({"state": "paused", "paused_until": "2030-03-17T18:00:00Z", "launches_hour": 3,
+                       "last_turn_at": "2030-03-17T17:40:00Z", "last_stop_reason": "turn_limit"});
+    let (status, entry) = put(json!({"child": child}));
+    assert_eq!(status, 200, "{entry}");
+    assert_eq!(entry["child"], child, "the answer is the entry");
+    let w1 = s.agent("w1");
+    assert_eq!(w1["child"], child);
+    assert_eq!(s.agent("w2")["child"], Value::Null, "none published");
+    let (_, entry) = put(json!({"about": "desk"}));
+    assert_eq!(
+        (&entry["about"], &entry["child"]),
+        (&json!("desk"), &child),
+        "left out keeps it"
+    );
+
+    for bad in [
+        json!({"state": "sleeping"}),
+        json!({"state": "idle", "note": "free text"}),
+        json!({"state": "idle", "last_stop_reason": "Crashed badly"}),
+        json!({"state": "idle", "last_stop_reason": "x".repeat(33)}),
+        json!({"state": "idle", "last_stop_reason": "9lives"}),
+        json!({"state": "idle", "paused_until": "tomorrow"}),
+        json!({"state": "idle", "launches_hour": 3601}),
+        json!({"state": "idle", "launches_hour": -1}),
+        json!({"paused_until": "2030-03-17T18:00:00Z"}),
+    ] {
+        let (status, err) = put(json!({"child": bad}));
+        assert_eq!((status, code(&err)), (400, "bad_request"), "{bad}");
+    }
+    assert_eq!(s.agent("w1")["child"], child, "a refused update changes nothing");
+
+    let (_, entry) = put(json!({"child": {"state": "running"}}));
+    let running = json!({"state": "running", "paused_until": null, "launches_hour": null,
+                         "last_turn_at": null, "last_stop_reason": null});
+    assert_eq!(entry["child"], running, "replaced whole");
+
+    // Shown while the daemon was seen in the last 5 minutes, then gone.
+    s.clock.advance(300);
+    assert_eq!(s.agent("w1")["child"], running);
+    s.clock.advance(1);
+    assert_eq!(s.agent("w1")["child"], Value::Null, "the daemon is gone");
+    s.deliveries(W1);
+    assert_eq!(
+        s.agent("w1")["child"],
+        Value::Null,
+        "a daemon back after the gap left it behind"
+    );
+}
+
+#[test]
+fn the_child_summary_survives_a_restart_while_its_daemon_is_fresh() {
+    let dir = std::env::temp_dir().join(format!("racking-child-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let config = racking_server::Config::parse(&format!(
+        "bind = \"127.0.0.1:0\"\ndata_dir = {:?}\n{AGENTS}",
+        dir.display().to_string()
+    ))
+    .expect("config");
+    let clock = racking_server::Clock::manual(T0);
+    let http = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
+        .new_agent();
+    let child_of_w1 = |base: &str| -> Value {
+        let text = http
+            .get(format!("{base}/agents"))
+            .header("Authorization", format!("Bearer {OPS}"))
+            .call()
+            .expect("agents")
+            .into_body()
+            .read_to_string()
+            .expect("text");
+        let all: Value = serde_json::from_str(&text).expect("json");
+        all["agents"]
+            .as_array()
+            .expect("agents")
+            .iter()
+            .find(|a| a["name"] == "w1")
+            .map(|a| a["child"].clone())
+            .expect("w1")
+    };
+    let running = racking_server::start_with_clock(&config, clock.clone()).expect("start");
+    let base = format!("http://{}", running.addr());
+    let status = http
+        .put(format!("{base}/agents/me"))
+        .header("Authorization", format!("Bearer {W1}"))
+        .header("X-Rack-Client", "daemon")
+        .send_json(json!({"child": {"state": "failing", "last_stop_reason": "crashed"}}))
+        .expect("put")
+        .status()
+        .as_u16();
+    assert_eq!(status, 200);
+    running.stop();
+
+    let running = racking_server::start_with_clock(&config, clock.clone()).expect("restart");
+    let base = format!("http://{}", running.addr());
+    assert_eq!(
+        child_of_w1(&base)["last_stop_reason"],
+        "crashed",
+        "written at the first post"
+    );
+    running.stop();
+
+    clock.advance(301);
+    let running = racking_server::start_with_clock(&config, clock.clone()).expect("restart");
+    let base = format!("http://{}", running.addr());
+    assert_eq!(child_of_w1(&base), Value::Null, "too old to show after a restart");
+    running.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

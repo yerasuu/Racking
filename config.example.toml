@@ -57,6 +57,8 @@ token = "CHANGE-ME-windows-token"
 # Per-sender guards against an agent that sends without end (defaults shown).
 # [limits]
 # open_tasks_per_pair = 20   # tasks still open from one sender to one recipient
+# open_jobs_per_sender = 200 # jobs of any kind from one sender still waiting on their
+#                            # recipients (unread, unfinished, or unanswered); 0 turns it off
 # jobs_per_minute = 60       # jobs of any kind one sender creates per minute
 # Attachment sizes. One plain upload carries 64 MiB; bigger files go in
 # resumable chunks (rack attach does it) up to max_file_bytes (at most 16 GiB).
@@ -79,7 +81,8 @@ token = "CHANGE-ME-windows-token"
 # close JOB`); its outbox wait wakes. Jobs stored before receipts never go overdue.
 # [delivery]
 # read_secs = 900        # a task, notice, message or report still unread
-# result_secs = 86400    # a task received or accepted with no result (a task's due_secs wins)
+# result_secs = 86400    # a task received or accepted with no result (a task's due_secs wins),
+#                        # or a message or report read that expects a reply and has none
 # deliver_secs = 120     # reserved for the delivery daemon; never fires yet
 # handoff_secs = 300     # reserved for the delivery daemon; never fires yet
 # retire_secs = 1209600  # 14 days: an agent whose delivery daemon was not seen that long (never

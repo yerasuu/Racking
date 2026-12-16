@@ -186,6 +186,7 @@ struct Candidate {
     id: i64,
     kind: Kind,
     state: State,
+    expects_reply: bool,
     to: String,
     tracked_at: i64,
     due_secs: Option<i64>,
@@ -197,7 +198,10 @@ struct Candidate {
 
 impl Candidate {
     /// The step the job waits for and its deadline, or `None` when it waits for nothing the
-    /// server times (a delivered notice, a message that expects a reply).
+    /// server times (a read notice, or a message or report that expects no reply). Once read, a
+    /// task waits for its result and a message or report that expects a reply for its answer, both
+    /// within `result` (a task's own `due_secs` first); otherwise the asker would never learn that
+    /// its question was read and left.
     fn pending(&self, deadlines: Timers, daemon: bool) -> Option<(Stage, i64)> {
         if self.read_at.is_none() {
             // A recipient that reads its inbox itself needs no daemon receipts, so reading ends them.
@@ -207,8 +211,12 @@ impl Candidate {
                 _ => (Stage::Read, deadlines.read),
             });
         }
-        (self.kind == Kind::Task && matches!(self.state, State::Received | State::Accepted))
-            .then(|| (Stage::Result, self.due_secs.unwrap_or(deadlines.result)))
+        let waits = match self.kind {
+            Kind::Task => matches!(self.state, State::Received | State::Accepted),
+            Kind::Message | Kind::Report => self.expects_reply && self.state == State::Received,
+            Kind::Notice | Kind::Comment | Kind::Result => false,
+        };
+        waits.then(|| (Stage::Result, self.due_secs.unwrap_or(deadlines.result)))
     }
 }
 
@@ -377,7 +385,7 @@ impl Store {
         let due: Vec<(i64, Stage)> = {
             let mut stmt = tx.prepare_cached(&format!(
                 "SELECT id, kind, state, to_agent, tracked_at, due_secs, delivered_at, handoff_at, read_at, \
-                 overdue_stage FROM jobs WHERE tracked_at IS NOT NULL AND tracked_at <= ?1 AND dead_at IS NULL \
+                 overdue_stage, expects_reply FROM jobs WHERE tracked_at IS NOT NULL AND tracked_at <= ?1 AND dead_at IS NULL \
                  AND state IN {OPEN_STATES} AND kind IN ('task', 'notice', 'message', 'report')"
             ))?;
             // A task's `due_secs` may be as short as 1 s, so only jobs stored this very second are left out.
@@ -393,6 +401,7 @@ impl Store {
                     handoff_at: row.get(7)?,
                     read_at: row.get(8)?,
                     marked: row.get::<_, Option<super::Parsed<Stage>>>(9)?.map(|s| s.0),
+                    expects_reply: row.get(10)?,
                 })
             })?;
             let mut due = Vec::new();
@@ -563,7 +572,8 @@ impl Store {
     /// cannot undo a newer one. A successful one (`held` included: the owner's mode keeps it on
     /// the machine, and the sender sees why) sets `handoff_at` once and ends a `deliver` or
     /// `handoff` mark; a failed one only records the attempt and its error, so the `handoff`
-    /// deadline still runs. Needs a delivery receipt first.
+    /// deadline still runs. Needs a delivery receipt first. An attempt more than
+    /// `MAX_ATTEMPT_JUMP` past the stored one is refused (400).
     pub fn record_handoff(&self, me: &AgentName, id: JobId, handoff: &Handoff) -> ApiResult<Job> {
         self.receipt(me, id, "record a handoff of", |tx, job, now| {
             if job.receipts.delivered_at.is_none() {
@@ -573,8 +583,23 @@ impl Store {
                     format!("Confirm it first: POST /jobs/{id}/delivered."),
                 ));
             }
-            if job.receipts.handoff_attempts.is_some_and(|n| n >= handoff.attempt) {
+            let stored = job.receipts.handoff_attempts.unwrap_or(0);
+            if stored >= handoff.attempt {
                 return Ok(false);
+            }
+            if handoff.attempt > stored.saturating_add(MAX_ATTEMPT_JUMP) {
+                return Err(ApiError::new(
+                    Code::BadRequest,
+                    format!(
+                        "attempt: {} is more than {MAX_ATTEMPT_JUMP} past the stored {stored}",
+                        handoff.attempt
+                    ),
+                    format!(
+                        "Attempts count up one by one from the stored handoff_attempts (GET /jobs/{id}); send the \
+                         next one, at most {}.",
+                        stored.saturating_add(MAX_ATTEMPT_JUMP)
+                    ),
+                ));
             }
             tx.execute(
                 "UPDATE jobs SET handoff_attempts = ?2, handoff_via = ?3, handoff_error = ?4, \
@@ -632,6 +657,11 @@ impl Store {
         Ok(job)
     }
 }
+
+/// How far one handoff report may move `handoff_attempts` past the stored count. Attempts only
+/// move forward, so a single report of a huge number would freeze every later receipt of the job;
+/// a daemon counts one by one, and a few reports lost on the way stay far below this.
+const MAX_ATTEMPT_JUMP: i64 = 100;
 
 /// Bodies a page of `GET /deliveries/wait` carries at most, past its first job: up to 50 reports
 /// of 1 MiB would otherwise make one answer of 50 MiB.
@@ -1615,5 +1645,93 @@ mod tests {
             audit.contains("retire_agent") && audit.contains("retired: no daemon for 14 days"),
             "{audit}"
         );
+    }
+
+    #[test]
+    fn a_handoff_attempt_cannot_jump_far_past_the_stored_one() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        let id = s.server_id().to_owned();
+        let t = s.create_job(&linux, task("windows")).expect("task");
+        s.confirm_delivered(&windows, t.id, &id).expect("delivered");
+        let err = s
+            .record_handoff(
+                &windows,
+                t.id,
+                &handoff(Via::Session, MAX_ATTEMPT_JUMP + 1, false, None),
+            )
+            .err()
+            .expect("a first report far ahead");
+        assert_eq!(err.code, Code::BadRequest);
+        assert!(
+            err.hint.contains(&format!("at most {MAX_ATTEMPT_JUMP}")),
+            "{}",
+            err.hint
+        );
+        let job = s.get_job_with(&linux, t.id, Delivery::Peek).expect("job");
+        assert_eq!(job.receipts.handoff_attempts, None, "nothing stored");
+        s.record_handoff(&windows, t.id, &handoff(Via::Session, 5, false, Some("busy")))
+            .expect("a few lost reports are fine");
+        let top = 5 + MAX_ATTEMPT_JUMP;
+        let code = |attempt| {
+            s.record_handoff(&windows, t.id, &handoff(Via::Session, attempt, true, None))
+                .err()
+                .map(|e| e.code)
+        };
+        assert_eq!(
+            code(top + 1),
+            Some(Code::BadRequest),
+            "the cap follows the stored count"
+        );
+        assert_eq!(code(top), None, "up to the cap");
+        let job = s.get_job_with(&linux, t.id, Delivery::Peek).expect("job");
+        assert_eq!(job.receipts.handoff_attempts, Some(top));
+        assert_eq!(code(top + 1), None, "later receipts still move forward");
+    }
+
+    #[test]
+    fn a_message_that_expects_a_reply_goes_overdue_once_read_and_unanswered() {
+        let clock = Clock::manual(T0);
+        let (_dir, s) = store_at(&clock);
+        let (linux, windows) = (agent("linux"), agent("windows"));
+        let ask = |kind| NewJob {
+            expects_reply: true,
+            ..delivery(kind, "windows", "question")
+        };
+        let m = s.create_job(&linux, ask(Kind::Message)).expect("message");
+        let r = s.create_job(&linux, ask(Kind::Report)).expect("report");
+        let answered = s.create_job(&linux, ask(Kind::Message)).expect("message");
+        let plain = s
+            .create_job(&linux, delivery(Kind::Message, "windows", "fyi"))
+            .expect("no reply wanted");
+        clock.advance(10);
+        s.inbox(&windows, Seq::new(0), None, 50).expect("read all");
+        let reply = NewJob {
+            reply_to: Some(answered.id),
+            ..delivery(Kind::Message, "linux", "answer")
+        };
+        s.create_job(&windows, reply).expect("answer one");
+        s.inbox(&linux, Seq::new(0), None, 50).expect("the answer is read");
+
+        clock.advance(86_400 - 11);
+        assert_eq!(s.sweep(clock.now()).expect("sweep"), 0, "not yet");
+        clock.advance(1);
+        assert_eq!(
+            s.sweep(clock.now()).expect("sweep"),
+            2,
+            "read and unanswered, at result_secs"
+        );
+        assert_eq!(stage_of(&s, &linux, m.id), Some(Stage::Result));
+        assert_eq!(stage_of(&s, &linux, r.id), Some(Stage::Result));
+        assert_eq!(stage_of(&s, &linux, answered.id), None, "answered");
+        assert_eq!(stage_of(&s, &linux, plain.id), None, "no reply asked");
+        clock.advance(30 * 86_400);
+        assert_eq!(s.sweep(clock.now()).expect("sweep"), 0, "marked once");
+        let listed = s.overdue(&linux, false, 50).expect("overdue");
+        assert_eq!(listed.len(), 2);
+        let (job, closed) = s.close_job(&linux, m.id, Closer::Sender).expect("close");
+        assert!(closed);
+        assert_eq!(job.state, State::Received, "a message keeps its state");
     }
 }

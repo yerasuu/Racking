@@ -179,7 +179,10 @@ pub(super) static ROUTES: &[Route] = &[
                   `worker`) is the exception: the server config sets it. `daemon` is true while the agent's \
                   delivery daemon (requests with `X-Rack-Client: daemon`) made a request in the last 90 s or waits in \
                   `/deliveries/wait`; `daemon_last_seen` and `daemon_idle_secs` say when it was last seen (null: \
-                  never). The daemon's requests do not count as the agent's own activity (`online`, `last_seen`).",
+                  never). The daemon's requests do not count as the agent's own activity (`online`, `last_seen`). \
+                  `child` is the daemon's summary of the agent session it runs (`state`, `paused_until`, \
+                  `launches_hour`, `last_turn_at`, `last_stop_reason`), shown while the daemon was seen in the last \
+                  300 s, else null.",
         query: &[],
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/agents",
@@ -197,7 +200,10 @@ pub(super) static ROUTES: &[Route] = &[
         input: "`about` (up to 200 chars, one line), `rack_version` and `os` (1-40 of `A-Za-z0-9._-` and spaces), \
                 `capabilities` (up to 16 items, each 1-32 of `a-z0-9._-`, lowercased; e.g. `windows`, `nvidia`, \
                 `kb`). A field left out or null is kept; an empty string clears it. `capabilities` replaces the \
-                whole list; `[]` clears it.",
+                whole list; `[]` clears it. `child` (for the delivery daemon; left out or null keeps it, else \
+                replaced whole): `state` (`idle`, `running`, `paused`, `failing` or `off`), `paused_until` and \
+                `last_turn_at` (`YYYY-MM-DDTHH:MM:SSZ` or null), `launches_hour` (0-3600 or null), \
+                `last_stop_reason` (null or 1-32 of `a-z0-9_` starting with a letter); anything else 400.",
         example: "curl -s -X PUT -H \"Authorization: Bearer $RACK_TOKEN\" -d '{\"about\":\"Windows PC, GPU tests\"}' \
                   $RACK_URL/agents/me",
         handler: put_agent_info,
@@ -228,7 +234,9 @@ pub(super) static ROUTES: &[Route] = &[
                 work, null when absent. A hint, never an order: the receiver's own rules and owner decide), \
                 `hops` (0-3, default 0: how many tasks deep this job is in a chain; the server computes it, ignoring \
                 this, when `reply_to` or `parent` is set: a task replying to a job is one deeper, other replies \
-                keep its depth; over 3 answers 409 `too_deep`), `parent` (job id this one follows from, sent or \
+                keep its depth, except a worker's message, report or comment answering a worker's one, which is \
+                one deeper; a worker's job that is no reply is never less deep than one below the task it has \
+                accepted; over 3 answers 409 `too_deep`), `parent` (job id this one follows from, sent or \
                 received by you; the job is one deeper than it), `profile` (`task` only, and only from the main \
                 agent, else 403 `not_allowed`: 1-32 of `a-z0-9-`, lowercased; the profile of the worker's local \
                 policy the task asks to run in; null when absent. The worker's policy decides, never the job), \
@@ -421,7 +429,8 @@ pub(super) static ROUTES: &[Route] = &[
         summary: "Recipient only (its daemon), after `delivered`: one attempt to hand the job to the agent. Sets \
                   `handoff_attempts`, `handoff_via` and `handoff_error`; an `ok` attempt also sets `handoff_at` once \
                   and ends a `deliver` or `handoff` mark, a `failed` one leaves the `handoff` deadline running. \
-                  Attempts only move forward: one not above the stored count answers 200 and changes nothing. `held` \
+                  Attempts only move forward: one not above the stored count answers 200 and changes nothing, one \
+                  more than 100 above it answers 400 `bad_request` and stores nothing. `held` \
                   means the owner's mode keeps it on the machine (error `mode_off`), so the sender sees why. Without \
                   a delivery receipt 409 `bad_transition`. Allowed while paused. Answers the job summary.",
         query: &[],

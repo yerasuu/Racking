@@ -45,13 +45,13 @@ use crate::error::{ApiError, ApiResult, Code};
 use crate::invite::{FAILURE_WINDOW_SECS, MAX_FAILURES};
 use crate::net::{Cidr, Client};
 use crate::policy::{Links, Role, SendRules};
-use crate::presence::{self, Flush, InfoUpdate, Presence, Software};
+use crate::presence::{self, Child, ChildState, Flush, InfoUpdate, Presence, Software};
 use crate::rate::{PerMinute, PerWindow};
 use crate::registry::{Caller, Registry};
 use crate::store::{self, Claim, Download, Kind, Move, NewJob, Origin, Outcome, Priority, State, Store, View, limits};
 use crate::types::{
-    About, AgentName, AttachmentName, Capability, JobId, Label, Model, ProfileName, Seq, Sha256Hex, Target, Version,
-    truncate,
+    About, AgentName, AttachmentName, Capability, JobId, Label, Model, ProfileName, Seq, Sha256Hex, Target, UtcTime,
+    Version, truncate,
 };
 
 /// Requests served at once, wait requests included. Two agents need a handful;
@@ -365,8 +365,8 @@ fn serve(app: &App, request: &mut Request, client: Client, agent_out: &mut Optio
     if let Some(me) = agent {
         // The daemon's requests say the machine receives, not that the agent works: kept apart.
         if delivery::is_daemon(request) {
-            if let Some(at) = app.presence.touch_daemon(me)
-                && let Err(e) = app.store.save_daemon_seen(me, at)
+            if let Some(flush) = app.presence.touch_daemon(me)
+                && let Err(e) = app.store.save_daemon_flush(me, &flush)
             {
                 tracing::warn!(target: "racking::presence", agent = %me, error = %e.message, "could not save daemon_seen_at");
             }

@@ -9,10 +9,15 @@
 //! on its own, not whether an agent works, so it never makes the agent `online`. The first
 //! sighting is written at once, because the overdue sweep reads it from the store to decide
 //! whether `deliver` and `handoff` apply.
+//!
+//! The daemon also publishes a summary of the agent it runs (`child` in `PUT /agents/me`). It is
+//! kept in memory like presence and written at most once a minute, and shown only while the daemon
+//! is around: one not seen for `CHILD_SECS` takes it away, and comes back without it.
 
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::clock::{self, Clock};
@@ -22,6 +27,8 @@ use crate::types::{AgentName, Label};
 /// An agent is online when its last request is at most this old, or while it is inside a wait.
 pub const ONLINE_SECS: i64 = 90;
 const FLUSH_SECS: i64 = 60;
+/// A child summary is shown while the daemon was seen at most this long ago, and dropped once it was not.
+pub const CHILD_SECS: i64 = 300;
 const NEVER: i64 = i64::MIN;
 
 /// What an agent published about itself.
@@ -44,6 +51,13 @@ pub struct InfoUpdate {
     pub capabilities: Option<Vec<String>>,
 }
 
+impl InfoUpdate {
+    /// Whether it changes nothing, so the caller can skip the store.
+    pub fn is_empty(&self) -> bool {
+        self.about.is_none() && self.rack_version.is_none() && self.os.is_none() && self.capabilities.is_none()
+    }
+}
+
 impl Info {
     fn updated(&self, change: InfoUpdate) -> Self {
         Self {
@@ -53,6 +67,77 @@ impl Info {
             capabilities: change.capabilities.unwrap_or_else(|| self.capabilities.clone()),
         }
     }
+}
+
+/// What the agent's child (the agent session its daemon launches) is doing, as the daemon says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChildState {
+    Idle,
+    Running,
+    Paused,
+    Failing,
+    Off,
+}
+
+impl ChildState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChildState::Idle => "idle",
+            ChildState::Running => "running",
+            ChildState::Paused => "paused",
+            ChildState::Failing => "failing",
+            ChildState::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for ChildState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "idle" => Ok(ChildState::Idle),
+            "running" => Ok(ChildState::Running),
+            "paused" => Ok(ChildState::Paused),
+            "failing" => Ok(ChildState::Failing),
+            "off" => Ok(ChildState::Off),
+            other => Err(format!(
+                "`{}` must be idle, running, paused, failing or off",
+                crate::types::truncate(other, 20)
+            )),
+        }
+    }
+}
+
+/// The daemon's summary of its child, already validated: a state, times in Unix seconds, a count and
+/// a short code. Never free text, since every agent reads it in `GET /agents`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Child {
+    pub state: ChildState,
+    pub paused_until: Option<i64>,
+    pub launches_hour: Option<u32>,
+    pub last_turn_at: Option<i64>,
+    pub last_stop_reason: Option<String>,
+}
+
+impl Child {
+    fn to_json(&self) -> Value {
+        json!({
+            "state": self.state.as_str(),
+            "paused_until": self.paused_until.map(clock::rfc3339),
+            "launches_hour": self.launches_hour,
+            "last_turn_at": self.last_turn_at.map(clock::rfc3339),
+            "last_stop_reason": self.last_stop_reason,
+        })
+    }
+}
+
+/// What `touch_daemon` hands the caller to write when a write is due: the daemon's time and its
+/// child summary as memory has it (`None` once dropped).
+pub struct DaemonFlush {
+    pub at: i64,
+    pub child: Option<Child>,
 }
 
 /// The client software a request named in `X-Rack-Version` and `X-Rack-Os`, already validated.
@@ -75,6 +160,7 @@ pub struct Stored {
     pub last_seen: Option<i64>,
     pub daemon_seen: Option<i64>,
     pub info: Info,
+    pub child: Option<Child>,
 }
 
 struct Slot {
@@ -91,6 +177,10 @@ struct Slot {
     /// Read on every request and `GET /agents`; written only by `PUT /agents/me` and
     /// when a request names different software, so reads dominate.
     info: RwLock<Info>,
+    /// The daemon's summary of its child; written by `PUT /agents/me`, read by `GET /agents`.
+    child: RwLock<Option<Child>>,
+    /// When `child` was last written to the store, to throttle writes.
+    child_flushed: AtomicI64,
 }
 
 pub struct Presence {
@@ -100,7 +190,7 @@ pub struct Presence {
 }
 
 impl Slot {
-    fn new(name: AgentName, seen: i64, daemon_seen: i64, info: Info) -> Self {
+    fn new(name: AgentName, seen: i64, daemon_seen: i64, info: Info, child: Option<Child>) -> Self {
         Self {
             name,
             last_seen: AtomicI64::new(seen),
@@ -110,6 +200,8 @@ impl Slot {
             daemon_flushed: AtomicI64::new(daemon_seen),
             daemon_waiting: AtomicU32::new(0),
             info: RwLock::new(info),
+            child: RwLock::new(child),
+            child_flushed: AtomicI64::new(daemon_seen),
         }
     }
 }
@@ -118,6 +210,7 @@ impl Presence {
     /// One slot per configured agent; stored rows of agents no longer configured are ignored.
     pub fn new<'a>(names: impl ExactSizeIterator<Item = &'a AgentName>, mut stored: Vec<Stored>, clock: Clock) -> Self {
         let mut slots = Vec::with_capacity(names.len());
+        let now = clock.now();
         for name in names {
             let kept = stored
                 .iter()
@@ -125,8 +218,10 @@ impl Presence {
                 .map(|i| stored.swap_remove(i));
             let seen = kept.as_ref().and_then(|k| k.last_seen).unwrap_or(NEVER);
             let daemon_seen = kept.as_ref().and_then(|k| k.daemon_seen).unwrap_or(NEVER);
-            let info = kept.map(|k| k.info).unwrap_or_default();
-            slots.push(Arc::new(Slot::new(name.clone(), seen, daemon_seen, info)));
+            // A summary older than its daemon's presence describes a child nobody runs any more.
+            let fresh = daemon_seen != NEVER && now.saturating_sub(daemon_seen) <= CHILD_SECS;
+            let (info, child) = kept.map(|k| (k.info, k.child.filter(|_| fresh))).unwrap_or_default();
+            slots.push(Arc::new(Slot::new(name.clone(), seen, daemon_seen, info, child)));
         }
         Self {
             clock,
@@ -143,7 +238,7 @@ impl Presence {
     pub fn add(&self, agent: &AgentName) {
         let mut slots = self.slots.write().unwrap_or_else(PoisonError::into_inner);
         if !slots.iter().any(|s| &s.name == agent) {
-            slots.push(Arc::new(Slot::new(agent.clone(), NEVER, NEVER, Info::default())));
+            slots.push(Arc::new(Slot::new(agent.clone(), NEVER, NEVER, Info::default(), None)));
         }
     }
 
@@ -203,14 +298,18 @@ impl Presence {
     }
 
     /// Records a request of the agent's delivery daemon; it is not the agent's own activity, so
-    /// `last_seen` and `online` stay as they were. Returns the time to write to the store: at once
+    /// `last_seen` and `online` stay as they were. Returns what to write to the store: at once
     /// the first time ever, so the overdue sweep learns of the daemon without delay, then at most
-    /// once every `FLUSH_SECS`.
+    /// once every `FLUSH_SECS`. A daemon back after more than `CHILD_SECS` away drops the child
+    /// summary it left, so a stale one is never shown again.
     #[must_use]
-    pub fn touch_daemon(&self, agent: &AgentName) -> Option<i64> {
+    pub fn touch_daemon(&self, agent: &AgentName) -> Option<DaemonFlush> {
         let slot = self.slot(agent)?;
         let now = self.clock.now();
-        slot.daemon_seen.fetch_max(now, Ordering::Relaxed);
+        let before = slot.daemon_seen.fetch_max(now, Ordering::Relaxed);
+        if slot.daemon_waiting.load(Ordering::Relaxed) == 0 && now.saturating_sub(before) > CHILD_SECS {
+            *slot.child.write().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         let flushed = slot.daemon_flushed.load(Ordering::Relaxed);
         // `NEVER` is `i64::MIN`, so a daemon never written is always due.
         let due = now.saturating_sub(flushed) >= FLUSH_SECS
@@ -218,7 +317,28 @@ impl Presence {
                 .daemon_flushed
                 .compare_exchange(flushed, now, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok();
-        due.then_some(now)
+        if !due {
+            return None;
+        }
+        let child = slot.child.read().unwrap_or_else(PoisonError::into_inner).clone();
+        Some(DaemonFlush { at: now, child })
+    }
+
+    /// Replaces the agent's child summary in memory. Returns it when its last write to the store is
+    /// `FLUSH_SECS` old, so a daemon that posts often costs one write a minute; the daemon's own
+    /// flush (`touch_daemon`) writes whatever came in between.
+    #[must_use]
+    pub fn set_child(&self, agent: &AgentName, child: Child) -> Option<Child> {
+        let slot = self.slot(agent)?;
+        let now = self.clock.now();
+        *slot.child.write().unwrap_or_else(PoisonError::into_inner) = Some(child.clone());
+        let flushed = slot.child_flushed.load(Ordering::Relaxed);
+        let due = now.saturating_sub(flushed) >= FLUSH_SECS
+            && slot
+                .child_flushed
+                .compare_exchange(flushed, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok();
+        due.then_some(child)
     }
 
     pub fn begin_daemon_wait(&self, agent: &AgentName) {
@@ -300,6 +420,15 @@ fn entry(slot: &Slot, now: i64) -> Value {
     };
     let daemon_idle = daemon_last.map(|t| now.saturating_sub(t).max(0));
     let info = slot.info.read().unwrap_or_else(PoisonError::into_inner);
+    let child = if daemon_waiting || daemon_idle.is_some_and(|i| i <= CHILD_SECS) {
+        slot.child
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Child::to_json)
+    } else {
+        None
+    };
     json!({
         "name": slot.name.as_str(),
         "online": waiting || idle.is_some_and(|i| i <= ONLINE_SECS),
@@ -312,6 +441,7 @@ fn entry(slot: &Slot, now: i64) -> Value {
         "daemon": daemon_waiting || daemon_idle.is_some_and(|i| i <= ONLINE_SECS),
         "daemon_last_seen": daemon_last.map(clock::rfc3339),
         "daemon_idle_secs": daemon_idle,
+        "child": child,
     })
 }
 
@@ -397,11 +527,11 @@ mod tests {
             (json!(false), Value::Null)
         );
         assert_eq!(
-            p.touch_daemon(win),
+            p.touch_daemon(win).map(|f| f.at),
             Some(1_000_000),
             "the first sighting is written at once"
         );
-        assert_eq!(p.touch_daemon(win), None);
+        assert!(p.touch_daemon(win).is_none());
         let e = p.agent_json(win);
         assert_eq!(
             (e["daemon"].clone(), e["online"].clone()),
@@ -420,7 +550,7 @@ mod tests {
             (json!(false), json!(ONLINE_SECS + 1))
         );
         assert_eq!(
-            p.touch_daemon(win),
+            p.touch_daemon(win).map(|f| f.at),
             Some(1_000_000 + 2 * ONLINE_SECS + 6),
             "due again after FLUSH_SECS"
         );
@@ -429,6 +559,7 @@ mod tests {
             last_seen: None,
             daemon_seen: Some(999_000),
             info: Info::default(),
+            child: None,
         }];
         let p = Presence::new(names.iter(), stored, Clock::manual(1_000_000));
         assert_eq!(p.agent_json(win)["daemon_idle_secs"], 1_000, "kept across a restart");
@@ -446,6 +577,7 @@ mod tests {
                 about: Some("kept".to_owned()),
                 ..Info::default()
             },
+            child: None,
         }];
         let p = Presence::new(names.iter(), stored, clock.clone());
         let win = &names[1];
@@ -524,5 +656,41 @@ mod tests {
         });
         assert!(err.is_err());
         assert_eq!(p.agent_json(linux)["os"], "linux", "memory follows the store");
+    }
+
+    #[test]
+    fn child_writes_are_throttled_and_ride_on_the_daemon_flush() {
+        let clock = Clock::manual(1_000_000);
+        let names = names();
+        let p = Presence::new(names.iter(), Vec::new(), clock.clone());
+        let win = &names[1];
+        let child = |state| Child {
+            state,
+            paused_until: None,
+            launches_hour: Some(1),
+            last_turn_at: None,
+            last_stop_reason: None,
+        };
+        assert!(p.touch_daemon(win).is_some_and(|f| f.child.is_none()));
+        assert_eq!(
+            p.set_child(win, child(ChildState::Idle)),
+            Some(child(ChildState::Idle)),
+            "first post written"
+        );
+        clock.advance(30);
+        assert_eq!(p.set_child(win, child(ChildState::Running)), None, "throttled");
+        assert_eq!(p.agent_json(win)["child"]["state"], "running", "memory is current");
+        clock.advance(30);
+        let flush = p.touch_daemon(win).expect("daemon flush due");
+        assert_eq!(
+            flush.child,
+            Some(child(ChildState::Running)),
+            "the daemon flush writes it"
+        );
+        assert_eq!(
+            p.set_child(win, child(ChildState::Off)).map(|c| c.state),
+            Some(ChildState::Off)
+        );
+        assert_eq!(p.agent_json(&names[0])["child"], Value::Null);
     }
 }

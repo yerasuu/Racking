@@ -32,6 +32,7 @@ pub(super) fn whoami(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
             "max_hops": limits::MAX_HOPS,
             "recipients": limits::RECIPIENTS,
             "open_tasks_per_pair": app.store.open_task_limit(),
+            "open_jobs_per_sender": app.store.open_job_limit(),
             "jobs_per_minute": app.per_minute.limit(),
         },
         "quota": {"used": app.store.quota_used(&me.name)?, "limit": rules.per_agent_bytes},
@@ -71,14 +72,102 @@ pub(super) struct AgentInfoBody {
     os: Option<String>,
     #[serde(default)]
     capabilities: Option<Vec<String>>,
+    /// The delivery daemon's summary of its child; left out or null keeps the one shown.
+    #[serde(default)]
+    child: Option<ChildBody>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ChildBody {
+    state: String,
+    #[serde(default)]
+    paused_until: Option<String>,
+    #[serde(default)]
+    launches_hour: Option<u32>,
+    #[serde(default)]
+    last_turn_at: Option<String>,
+    #[serde(default)]
+    last_stop_reason: Option<String>,
+}
+
+/// Highest `launches_hour`: one launch a second, far above any real schedule.
+const LAUNCHES_HOUR_MAX: u32 = 3600;
+/// Longest `last_stop_reason`.
+const STOP_REASON_CHARS: usize = 32;
 
 pub(super) fn put_agent_info(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     let me = call.me()?;
-    let change = validate_info(call.body()?)?;
+    let mut input: AgentInfoBody = call.body()?;
+    let child = input.child.take().map(validate_child).transpose()?;
+    let change = validate_info(input)?;
+    if let Some(child) = child
+        && let Some(due) = app.presence.set_child(me, child)
+        && let Err(e) = app.store.save_child(me, &due)
+    {
+        // A lost write costs at most a minute of the summary after a restart: logged, not answered.
+        tracing::warn!(target: "racking::presence", agent = %me, error = %e.message, "could not save the child summary");
+    }
+    // A daemon that posts only its child summary costs no write beyond the one-a-minute flush.
+    if change.is_empty() {
+        return ok(app.presence.agent_json(me));
+    }
     ok(app
         .presence
         .update_info(me, change, |info| app.store.save_agent_info(me, info))?)
+}
+
+/// The single validation point of `child`: a closed set of states, times in the protocol's one
+/// format, a bounded count and a snake_case code. Free text is refused, not cut: every agent reads it.
+pub(super) fn validate_child(input: ChildBody) -> ApiResult<Child> {
+    let state = input
+        .state
+        .parse::<ChildState>()
+        .map_err(|e| ApiError::bad_request(format!("child.state: {e}")))?;
+    let time = |name: &str, value: Option<String>| -> ApiResult<Option<i64>> {
+        value
+            .map(|text| {
+                text.parse::<UtcTime>()
+                    .map(UtcTime::get)
+                    .map_err(|e| ApiError::bad_request(format!("child.{name}: {e}")))
+            })
+            .transpose()
+    };
+    if let Some(n) = input.launches_hour
+        && n > LAUNCHES_HOUR_MAX
+    {
+        return Err(ApiError::bad_request(format!(
+            "child.launches_hour: 0 to {LAUNCHES_HOUR_MAX}"
+        )));
+    }
+    let reason = input.last_stop_reason;
+    if let Some(code) = &reason
+        && !is_stop_code(code)
+    {
+        return Err(ApiError::new(
+            Code::BadRequest,
+            format!(
+                "child.last_stop_reason: `{}` must be 1 to {STOP_REASON_CHARS} of a-z0-9_ starting with a letter",
+                truncate(code, 40).escape_debug()
+            ),
+            "Send a short code such as `turn_limit` or `crashed`, never a message: every agent reads it.",
+        ));
+    }
+    Ok(Child {
+        state,
+        paused_until: time("paused_until", input.paused_until)?,
+        launches_hour: input.launches_hour,
+        last_turn_at: time("last_turn_at", input.last_turn_at)?,
+        last_stop_reason: reason,
+    })
+}
+
+fn is_stop_code(code: &str) -> bool {
+    (1..=STOP_REASON_CHARS).contains(&code.len())
+        && code.starts_with(|c: char| c.is_ascii_lowercase())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// The single validation point of `PUT /agents/me`: an empty string clears a field.

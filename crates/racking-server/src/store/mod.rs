@@ -700,6 +700,8 @@ pub struct Store {
     last_purge: AtomicI64,
     /// `[limits] open_tasks_per_pair`, counted from the jobs table so it survives restarts.
     open_task_limit: u32,
+    /// `[limits] open_jobs_per_sender`, counted from the jobs table; 0 turns it off.
+    open_job_limit: u32,
     /// The time of receipts and deadlines (`tracked_at`, `read_at`, `overdue_at`, `dead_at`);
     /// tests move it instead of sleeping. Other job timestamps use the system clock.
     clock: Clock,
@@ -734,6 +736,7 @@ impl Store {
             .map_err(|e| format!("cannot add the group column: {e}"))?;
         add_columns(&conn, LIMITS_COLUMNS).map_err(|e| format!("cannot add the limits column: {e}"))?;
         add_columns(&conn, delivery::COLUMNS).map_err(|e| format!("cannot add the receipt columns: {e}"))?;
+        add_columns(&conn, agents::CHILD_COLUMNS).map_err(|e| format!("cannot add the child column: {e}"))?;
         let server_id = delivery::load_server_id(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -752,6 +755,7 @@ impl Store {
             tmp_counter: AtomicU64::new(0),
             last_purge: AtomicI64::new(0),
             open_task_limit: SenderLimits::default().open_tasks_per_pair,
+            open_job_limit: SenderLimits::default().open_jobs_per_sender,
             clock: Clock::system(),
             deadlines: Timers::default(),
             last_sweep: AtomicI64::new(i64::MIN),
@@ -797,6 +801,16 @@ impl Store {
     #[must_use]
     pub fn with_open_task_limit(mut self, limit: u32) -> Self {
         self.open_task_limit = limit;
+        self
+    }
+
+    pub fn open_job_limit(&self) -> u32 {
+        self.open_job_limit
+    }
+
+    #[must_use]
+    pub fn with_open_job_limit(mut self, limit: u32) -> Self {
+        self.open_job_limit = limit;
         self
     }
 

@@ -106,6 +106,8 @@ const CHUNK_BYTES_RANGE: std::ops::RangeInclusive<u64> = 1024..=64 * MIB;
 pub struct SenderLimits {
     /// Tasks not yet done, failed or rejected from one sender to one recipient.
     pub open_tasks_per_pair: u32,
+    /// Jobs of any kind from one sender still waiting on their recipients; 0 turns it off.
+    pub open_jobs_per_sender: u32,
     /// Jobs of any kind one sender may create per wall-clock minute.
     pub jobs_per_minute: u32,
     /// One file sent through `POST /jobs/{id}/uploads`; the one-request
@@ -121,6 +123,7 @@ impl Default for SenderLimits {
     fn default() -> Self {
         Self {
             open_tasks_per_pair: 20,
+            open_jobs_per_sender: 200,
             jobs_per_minute: 60,
             max_file_bytes: 2 * GIB,
             max_job_bytes: 4 * GIB,
@@ -556,6 +559,9 @@ mod tests {
         assert_eq!((c.limits.open_tasks_per_pair, c.limits.jobs_per_minute), (20, 60));
         let c = cfg(&format!("{agents}[limits]\njobs_per_minute = 5\n")).expect("config");
         assert_eq!((c.limits.open_tasks_per_pair, c.limits.jobs_per_minute), (20, 5));
+        assert_eq!(c.limits.open_jobs_per_sender, 200);
+        let c = cfg(&format!("{agents}[limits]\nopen_jobs_per_sender = 0\n")).expect("0 turns it off");
+        assert_eq!(c.limits.open_jobs_per_sender, 0);
         assert!(cfg(&format!("{agents}[limits]\njobs_per_minute = 0\n")).is_err());
         assert!(cfg(&format!("{agents}[limits]\nbody_bytes = 9\n")).is_err());
     }
