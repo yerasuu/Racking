@@ -25,6 +25,7 @@ use super::{NoProfile, Policy, Problems, Profile, shell};
 mod background;
 mod settings;
 mod shape;
+mod unasked;
 
 pub use background::{UNATTENDED_VAR, unattended};
 pub use settings::{settings, settings_for, settings_in};
@@ -215,7 +216,8 @@ pub enum Restriction<'a> {
     /// An owner's limit (`super::limits`): denies or lets pass, never allows.
     Limit(Layer),
     /// The daemon's unattended `claude` child (`UNATTENDED_VAR`), in every mode: denies what would
-    /// run in the background and outlive the turn (`background`), lets the rest pass.
+    /// run in the background and outlive the turn (`background`) and messages nobody asked for
+    /// (`unasked`), lets the rest pass.
     Unattended,
 }
 
@@ -230,9 +232,13 @@ impl Restriction<'_> {
                 Some(why) => Verdict::Deny(format!("limit {}: {why}", layer.limit().kind)),
                 None => Verdict::Abstain,
             },
-            Restriction::Unattended => match background::refusal(c) {
-                Some(why) => Verdict::Deny(format!("unattended child: {why}; run it in the foreground")),
-                None => Verdict::Abstain,
+            Restriction::Unattended => match (background::refusal(c), unasked::refusal(c, rack_exe)) {
+                (Some(why), _) => Verdict::Deny(format!("unattended child: {why}; run it in the foreground")),
+                (None, Some(why)) => Verdict::Deny(format!(
+                    "unattended child: {why}; answer only your job, with rack accept, rack result, rack reject \
+                     or rack say --reply-to JOB"
+                )),
+                (None, None) => Verdict::Abstain,
             },
         }
     }
@@ -1675,5 +1681,49 @@ network = ["example.org:443"]
         }
         let v = evaluate_layers(&stdin("cargo test && cargo clippy"), &open, None).verdict;
         assert_eq!(v, Verdict::allow("mode open: no restriction"));
+    }
+
+    /// The unattended child sends nothing nobody asked for, in any mode: `rack say` without
+    /// `--reply-to`, `rack notify` and `rack report` are denied on top of what the mode allows, and
+    /// its answers to the job pass to what the mode says.
+    #[test]
+    fn the_unattended_layer_denies_unasked_messages_in_every_mode() {
+        let h = Hook::new("hook-unasked", POLICY);
+        let ctx = Context {
+            policy: Ok(&h.policy),
+            active: Ok(None),
+            rack_exe: Some("/opt/rack/rack"),
+        };
+        let protected = guard(&h.f);
+        let stdin = |command: &str| {
+            json!({"cwd": h.f.work, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}})
+            .to_string()
+        };
+        for mode in [Mode::Open, Mode::Auto, Mode::Profile, Mode::Supervised] {
+            let layers = Layers::for_mode(mode, None, &ctx, &protected, None).with(Restriction::Unattended);
+            for command in [
+                "rack say linux hi",
+                "rack notify linux hi",
+                "rack report linux Findings --body x",
+                "/opt/rack/rack notify linux hi",
+            ] {
+                let v = evaluate_layers(&stdin(command), &layers, ctx.rack_exe).verdict;
+                assert_eq!(v.name(), "deny", "{mode:?} {command}: {v:?}");
+                assert!(v.reason().contains("nobody asked for"), "{mode:?} {command}: {v:?}");
+            }
+            for command in [
+                "rack accept j7",
+                "rack reject j7 --reason no",
+                "rack result j7 --body done",
+                "rack say linux done --reply-to j3",
+            ] {
+                let without = Layers::for_mode(mode, None, &ctx, &protected, None);
+                let alone = evaluate_layers(&stdin(command), &without, ctx.rack_exe).verdict;
+                let v = evaluate_layers(&stdin(command), &layers, ctx.rack_exe).verdict;
+                assert_eq!(v, alone, "{mode:?} {command}: the mode decides");
+                assert_ne!(v.name(), "deny", "{mode:?} {command}: {v:?}");
+            }
+        }
     }
 }

@@ -20,6 +20,11 @@
 //! not even read it) and it goes again. Once named in a turn, a job the agent read is no longer
 //! skipped as read: only taken, closed or gone ends its tracking.
 //!
+//! On the child's path (decision #124) a job that reading closes (a notice, a message or report
+//! that expects no reply) is read here and recorded `no_model`, with no launch; every other job
+//! gets a turn of its own under its plan (`child::plan`), and two turns of the model at most
+//! (`TURN_TRIES`): after the second failed one it is `Track::Failed`, out of the launch queue.
+//!
 //! A stop signal (`shutdown`) cannot wait `ack_secs`: `Handoff::shut_down` asks the server at once
 //! about every job a turn named, and one not taken yet records `failed` with `shutdown` and is due
 //! again at the next start, without counting towards `MAX_FAILURES`.
@@ -36,6 +41,7 @@ use rack::config::ChildUse;
 use rack::policy::journal::{self, Entry};
 use rack::policy::mode_store::ModeStore;
 
+use super::child::plan::{Facts, Plan};
 use super::child::{ChildSlot, Deliver};
 use super::{Spool, closed};
 use crate::listen::{Inbox, Sent};
@@ -73,8 +79,12 @@ pub enum Track {
     Stopped,
     /// Named in a turn of the daemon's `claude` child; checked again at `next_at`.
     Launched,
-    /// Nothing to do: closed or gone on the server, or the agent already read it.
+    /// Nothing to do: closed or gone on the server, the agent already read it, or the daemon read
+    /// it without a model (level 0).
     Skipped,
+    /// `TURN_TRIES` turns of the child did not take it: no more launches for it. The job stays for
+    /// the agent and overdue for the sender.
+    Failed,
 }
 
 /// The sidecar of one spooled job.
@@ -103,12 +113,32 @@ pub struct Attempts {
     /// Why its last turn ended badly (`child::TurnEnd`), for the check that follows.
     #[serde(default)]
     pub turn_end: Option<String>,
+    /// Turns of the child that ran and did not take it (`MODEL_FAILURES`), for the one retry.
+    #[serde(default)]
+    pub turn_failures: u32,
 }
+
+/// Turns of the child one job gets (decision #124): the first and one retry, never the
+/// `MAX_FAILURES` of a hand-off, so a job the model cannot do does not re-launch it 20 times.
+pub const TURN_TRIES: u32 = 2;
+
+/// The failures of a turn the model ran, which spend the job's tries. The others (the daemon or the
+/// owner stopped the child, a launch that failed) do not: no model worked on the job.
+const MODEL_FAILURES: &[&str] = &[
+    "turn_timeout",
+    "turn_error",
+    "max_turns",
+    "child_exited",
+    "budget",
+    "unfinished",
+    "unattended",
+];
 
 /// The codes a turn's end may give a job (`child::TurnEnd`), and what a check without one says.
 const TURN_CODES: &[&str] = &[
     "turn_timeout",
     "turn_error",
+    "max_turns",
     "child_exited",
     "budget",
     "rate_limited",
@@ -166,6 +196,33 @@ impl Attempts {
             self.next_at = now + backoff(self.failures);
         }
         receipts
+    }
+
+    /// A turn of the child did not take the job, with `code`: a failure as `fail` records it,
+    /// and when the model worked on it (`MODEL_FAILURES`) for the `TURN_TRIES`th time, the job
+    /// leaves the launch queue (`Track::Failed`) with that code as its last receipt.
+    pub fn turn_failed(&mut self, code: &'static str, now: u64) -> Vec<Receipt> {
+        let receipts = self.fail("launch", code, now);
+        if MODEL_FAILURES.contains(&code) && self.track != Track::GaveUp {
+            self.turn_failures += 1;
+            if self.turn_failures >= TURN_TRIES {
+                self.track = Track::Failed;
+            }
+        }
+        receipts
+    }
+
+    /// Read by the daemon itself, since reading closes it and no model has to (level 0).
+    pub fn no_model(&mut self) -> Receipt {
+        self.attempt += 1;
+        self.track = Track::Skipped;
+        self.held = None;
+        Receipt {
+            attempt: self.attempt,
+            via: "launch",
+            ok: true,
+            error: Some("no_model"),
+        }
     }
 
     pub fn handed_off(&mut self) -> Receipt {
@@ -322,6 +379,8 @@ struct Ready {
     line: String,
     /// What a child's turn says about it: id and sender only.
     child_line: String,
+    /// What decides its plan, if it needs a model at all.
+    facts: Facts,
     attempts: Attempts,
 }
 
@@ -380,7 +439,7 @@ impl Handoff {
             }
             due.push((id, attempts));
         }
-        let mut ready = Vec::new();
+        let mut ready: Vec<Ready> = Vec::new();
         for (id, mut attempts) in due {
             let path = spool.attempts_path(&id);
             let job = match ctx.client.get::<Value>(&format!("/jobs/{id}?peek=1")) {
@@ -430,7 +489,7 @@ impl Handoff {
             if attempts.track == Track::Launched {
                 // The server, not the turn's `result`, says whether the agent took it: it did not.
                 let code = untaken_code(attempts.turn_end.take().as_deref(), read);
-                let receipts = attempts.fail("launch", code, now);
+                let receipts = attempts.turn_failed(code, now);
                 save(&path, &attempts);
                 for receipt in &receipts {
                     ctx.post(&id, receipt);
@@ -442,6 +501,8 @@ impl Handoff {
                 };
                 if attempts.track == Track::GaveUp {
                     eprintln!("rack: daemon: {id} {what}; gave up after {MAX_FAILURES} attempts");
+                } else if attempts.track == Track::Failed {
+                    eprintln!("rack: daemon: {id} {what}; failed after {TURN_TRIES} turns, no more launches for it");
                 } else {
                     eprintln!(
                         "rack: daemon: {id} {what} (attempt {}, next try in {} s)",
@@ -470,6 +531,7 @@ impl Handoff {
                 id,
                 line,
                 child_line,
+                facts: Facts::of(&parsed),
                 attempts,
             });
         }
@@ -507,24 +569,67 @@ impl Handoff {
                 }))
             }
         };
-        let outcome = match (outcome, self.child.as_mut()) {
-            (Some(o), _) => o,
-            (None, Some(child)) => {
-                let jobs: Vec<(String, String)> = ready
-                    .iter()
-                    .take(NAMED)
-                    .map(|r| (r.id.clone(), r.child_line.clone()))
-                    .collect();
-                Outcome::Child(child.deliver(&jobs, policy.as_ref(), super::mode_is_off(ctx.mode_store), now))
+        let mode_off = super::mode_is_off(ctx.mode_store);
+        let mut online = true;
+        let (batch, outcome, more) = match (outcome, self.child.as_mut()) {
+            (Some(o), _) => {
+                let more = ready.len() > NAMED;
+                ready.truncate(NAMED);
+                (ready, o, more)
             }
-            (None, None) => Outcome::Session(Err("no_session")),
+            (None, Some(child)) => {
+                // Level 0 (decision #124): what reading closes needs no model.
+                let mut models: Vec<(Ready, Plan)> = Vec::new();
+                for r in ready {
+                    match child.plan(&r.facts) {
+                        Some(plan) => models.push((r, plan)),
+                        None if online => online = settle_without_model(ctx, spool, r),
+                        None => {}
+                    }
+                }
+                if models.is_empty() {
+                    (Vec::new(), Outcome::Child(Deliver::Busy), false)
+                } else {
+                    // One job per turn, so its turn limit and its one retry are its own; the
+                    // running child's plan first, so a child is replaced only when nothing due fits it.
+                    let i = child
+                        .running_plan()
+                        .and_then(|p| models.iter().position(|(_, q)| q == p))
+                        .unwrap_or(0);
+                    let (first, plan) = models.remove(i);
+                    let got = child.deliver(
+                        &[(first.id.clone(), first.child_line.clone())],
+                        &plan,
+                        policy.as_ref(),
+                        mode_off,
+                        now,
+                    );
+                    let mut batch = vec![first];
+                    if !matches!(got, Deliver::Written(_) | Deliver::Busy) {
+                        // A hold or a launch failure is the same for every job waiting for a model.
+                        batch.extend(models.drain(..).map(|(r, _)| r).take(NAMED - 1));
+                    }
+                    if !models.is_empty() {
+                        soon(now + TURN_POLL_SECS);
+                    }
+                    (batch, Outcome::Child(got), false)
+                }
+            }
+            (None, None) => {
+                let more = ready.len() > NAMED;
+                ready.truncate(NAMED);
+                (ready, Outcome::Session(Err("no_session")), more)
+            }
         };
+        if !online {
+            self.gap_until = now + PAUSE_SECS;
+            soon(self.gap_until);
+        }
         if let Outcome::Child(Deliver::Busy) = outcome {
             soon(now + TURN_POLL_SECS);
             return next;
         }
-        let more = ready.len() > NAMED;
-        for mut r in ready.into_iter().take(NAMED) {
+        for mut r in batch {
             let path = spool.attempts_path(&r.id);
             let failed = match outcome {
                 Outcome::Session(Ok(pid)) => {
@@ -718,6 +823,32 @@ pub fn child_line(id: &str, job: &Job) -> String {
     format!("{id} from {from}{role}")
 }
 
+/// Reads a job that needs no model (`GET /jobs/{id}`, which closes a notice, or a message or report
+/// that expects no reply) and records it via `launch`, `ok`, `no_model`. `false` when the server
+/// could not be asked: the job is left as it was for the next pass.
+fn settle_without_model(ctx: &Ctx, spool: &Spool, mut r: Ready) -> bool {
+    let path = spool.attempts_path(&r.id);
+    match ctx.client.get::<Value>(&format!("/jobs/{}", r.id)) {
+        Ok(_) => {
+            let receipt = r.attempts.no_model();
+            save(&path, &r.attempts);
+            ctx.post(&r.id, &receipt);
+            eprintln!("rack: daemon: {} read and closed without a model", r.id);
+            true
+        }
+        Err(RackError::Api { status: 404, .. }) => {
+            r.attempts.track = Track::Skipped;
+            save(&path, &r.attempts);
+            eprintln!("rack: daemon: {} not handed off: gone from the server", r.id);
+            true
+        }
+        Err(e) => {
+            eprintln!("rack: daemon: hand-off paused, cannot read {} for level 0: {e}", r.id);
+            false
+        }
+    }
+}
+
 /// The jobs of a child's turn that ended in the subscription's limit: held (`rate_limited`) and
 /// due again once launches may start.
 fn rate_limited(ctx: &Ctx, spool: &Spool, jobs: &[String], until: u64) {
@@ -819,13 +950,15 @@ fn settle_launched(ctx: &Ctx, spool: &Spool, now: u64, settle_by: Instant) {
             continue;
         }
         let receipts = match turn_code(attempts.turn_end.take().as_deref()).filter(|c| *c != "shutdown") {
-            Some(code) => attempts.fail("launch", code, now),
+            Some(code) => attempts.turn_failed(code, now),
             None => vec![attempts.interrupted()],
         };
         save(&path, &attempts);
         let code = receipts.first().and_then(|r| r.error).unwrap_or("shutdown");
         let what = if attempts.track == Track::GaveUp {
             format!("gave up after {MAX_FAILURES} attempts")
+        } else if attempts.track == Track::Failed {
+            format!("failed after {TURN_TRIES} turns")
         } else {
             "it stays pending".to_owned()
         };
@@ -945,6 +1078,82 @@ mod tests {
         assert_eq!(turn_code(Some("made_up")), None);
         assert!(taken(&json!({"state": "accepted"})) && taken(&json!({"state": "done"})));
         assert!(!taken(&json!({"state": "received", "kind": "task"})));
+    }
+
+    /// A job gets two turns of the child, the first and one retry: the second failure of a turn the
+    /// model ran posts its own code and takes the job out of the launch queue. A failure where no
+    /// model worked on the job (the owner's mode, a launch that failed) spends no try, and the
+    /// 20-attempt limit still ends a job first if it comes first.
+    #[test]
+    fn a_job_gets_one_retry_of_its_turn_then_fails_with_the_precise_code() {
+        let mut a = Attempts::default();
+        a.launched(10);
+        let first = a.turn_failed("turn_error", 20);
+        assert_eq!(first.len(), 1);
+        assert_eq!((a.track, a.turn_failures, a.next_at), (Track::Pending, 1, 25));
+        a.launched(30);
+        let r = a.turn_failed("mode_off", 40);
+        assert_eq!(
+            (a.track, a.turn_failures),
+            (Track::Pending, 1),
+            "no model worked on it: {r:?}"
+        );
+        a.launched(50);
+        let last = a.turn_failed("unfinished", 60);
+        assert_eq!(
+            last,
+            [Receipt {
+                attempt: 6,
+                via: "launch",
+                ok: false,
+                error: Some("unfinished")
+            }]
+        );
+        assert_eq!((a.track, a.turn_failures, a.failures), (Track::Failed, 2, 3));
+        assert_eq!(a.error.as_deref(), Some("unfinished"));
+        for code in [
+            "turn_timeout",
+            "turn_error",
+            "max_turns",
+            "child_exited",
+            "budget",
+            "unattended",
+        ] {
+            let mut a = Attempts::default();
+            a.turn_failed(code, 0);
+            a.turn_failed(code, 0);
+            assert_eq!(a.track, Track::Failed, "{code}");
+        }
+        for code in [
+            "mode_off",
+            "instructions_changed",
+            "settings_changed",
+            "write_error",
+            "stopped",
+        ] {
+            let mut a = Attempts::default();
+            a.turn_failed(code, 0);
+            a.turn_failed(code, 0);
+            assert_eq!(a.track, Track::Pending, "{code}");
+        }
+        let mut a = Attempts {
+            failures: MAX_FAILURES - 1,
+            turn_failures: 1,
+            ..Attempts::default()
+        };
+        let r = a.turn_failed("turn_error", 0);
+        assert_eq!((a.track, r.len()), (Track::GaveUp, 2), "gave_up as before");
+        let ok = Attempts::default().no_model();
+        assert_eq!(
+            ok,
+            Receipt {
+                attempt: 1,
+                via: "launch",
+                ok: true,
+                error: Some("no_model")
+            }
+        );
+        assert_eq!(turn_code(Some("max_turns")), Some("max_turns"));
     }
 
     #[test]

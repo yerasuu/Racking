@@ -23,6 +23,7 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `policy/hook/mod.rs` | The `PreToolUse` hook's decision: verdicts, layers per mode, the truth-table tests. |
 | `policy/hook/settings.rs` | `settings_for`: the `--settings` file that registers the hook. |
 | `policy/hook/shape.rs` | The shape of a hook input and the field helpers shared with the limits. |
+| `policy/hook/background.rs`, `policy/hook/unasked.rs` | The unattended child's layer (`RACK_UNATTENDED=1`): no background forms, no `rack say`, `notify` or `report` nobody asked for. |
 | `policy/protected/mod.rs` | The protected set of `auto`: its places (`Sources`, built by `Layout::protected_sources`, with a system install's `SystemPlaces`), file and search checks, hard links, path spellings. |
 | `policy/protected/command.rs` | The Bash tripwire: command lines scanned for protected names, `sudo` (and what a `full` grant still refuses) and the owner's `rack` subcommands. |
 | `policy/protected/rules.rs` | Files protected by what they are: instruction files, Claude Code settings and hooks, sudoers and polkit. |
@@ -55,7 +56,7 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `commands/install.rs` | `install`: `--user` and `--system`, their options and refusals. |
 | `mode_cmd/`, `policy_cmd.rs`, `root_cmd.rs` | The work behind `rack mode` (`narrow.rs`: `rack mode narrow` and the worker's overlay), `rack policy` (`Files`) and `rack root`. |
 | `pairing.rs` | Pairing codes, fingerprints, the terminal confirmation, writing `rack.conf`. |
-| `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications, the service manager (`service.rs`: `sd_notify` and the exit codes), the stop on SIGTERM or SIGINT (`shutdown.rs`: the signal count and the drain's decision; `Handoff::shut_down` stops the child through `ChildSlot::stop` and settles its jobs); `daemon/child/` its own `claude` child (caps, the limit matcher in `limit.rs`, the pinned instruction files in `trust.rs`). |
+| `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications, the service manager (`service.rs`: `sd_notify` and the exit codes), the stop on SIGTERM or SIGINT (`shutdown.rs`: the signal count and the drain's decision; `Handoff::shut_down` stops the child through `ChildSlot::stop` and settles its jobs); `daemon/child/` its own `claude` child (caps, the limit matcher in `limit.rs`, the pinned instruction files in `trust.rs`, what a job costs in `plan.rs`: level 0 without a model, the plan by kind of job, escalation, the appended system prompt). |
 | `session.rs`, `listen.rs`, `watch.rs` | The session registry, a session's inbox, the watch loop. |
 | `install/` | `rack install`: the pure plan, the executors (`Real`, `DryRun`, `Recorder`) and the file writes (`mod.rs`, `files.rs`, `json.rs`); the system install (`system.rs`, `accounts.rs`), the Racking section of the global `CLAUDE.md` (`claude_md.rs`: pure edits between the markers, and root's descriptor-checked walk into the worker's home) and the `Runner` every other program goes through (`runner.rs`). |
 | `pull.rs`, `state.rs`, `update/` | Jobs to `kb` entries, local cursors, `rack update`. |

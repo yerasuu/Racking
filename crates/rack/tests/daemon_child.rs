@@ -271,6 +271,19 @@ fn without_a_session_the_job_goes_to_the_child_as_ids_only_with_a_clean_environm
         assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
     }
     assert!(args.contains(&"--strict-mcp-config".to_owned()) && args.contains(&"--verbose".to_owned()));
+    // A task: the configured tools, its turn limit and the fixed brevity rules (decision #124).
+    assert!(args.windows(2).any(|w| w == ["--max-turns", "30"]), "{args:?}");
+    let rules = args
+        .windows(2)
+        .find(|w| w[0] == "--append-system-prompt")
+        .map(|w| w[1].clone())
+        .expect("--append-system-prompt");
+    assert!(
+        rules.starts_with("You run unattended for Racking")
+            && rules.contains("Never run rack say, rack notify or rack report on your own")
+            && rules.contains("ok: <result in at most 12 words>"),
+        "{rules}"
+    );
     let settings = env.config_dir().join("daemon-child-settings.json");
     assert!(args.ends_with(&["--settings".to_owned(), settings.display().to_string()]));
     let hook: Value = serde_json::from_slice(&fs::read(&settings).expect("settings")).expect("json");
@@ -289,6 +302,15 @@ fn without_a_session_the_job_goes_to_the_child_as_ids_only_with_a_clean_environm
     // The one RACK_ variable is the daemon's own marker for the hook, never one of its own.
     let rack_vars: Vec<&str> = child_env.lines().filter(|l| l.contains("RACK_")).collect();
     assert_eq!(rack_vars, ["RACK_UNATTENDED=1"], "{child_env}");
+    let claude_vars: Vec<&str> = child_env.lines().filter(|l| l.starts_with("CLAUDE_CODE_")).collect();
+    assert_eq!(
+        claude_vars,
+        [
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"
+        ],
+        "{child_env}"
+    );
     assert!(
         child_env.contains(&format!("HOME={}\n", env.root.display())),
         "{child_env}"
@@ -315,7 +337,7 @@ fn without_a_session_the_job_goes_to_the_child_as_ids_only_with_a_clean_environm
 }
 
 #[test]
-fn an_unread_job_goes_again_after_the_ack_deadline_until_the_agent_reads_it() {
+fn an_unread_job_goes_again_after_the_ack_deadline_once_then_fails() {
     let env = Env::new(OK_TURN, "daemon_child = true\n[daemon.child]\nack_secs = 30\n");
     env.trust();
     let id = env.send_task("Do the thing");
@@ -354,23 +376,153 @@ fn an_unread_job_goes_again_after_the_ack_deadline_until_the_agent_reads_it() {
     assert_eq!(env.read("stdin").lines().count(), 2, "delivered again");
 
     // Read but not taken: a child may read a job and die before it answers, so being read no
-    // longer ends the tracking once a turn named the job.
+    // longer ends the tracking once a turn named the job. It was the job's second turn (decision
+    // #124: one retry), so it fails with that code and is not launched again.
     env.ok(WINDOWS, &["show", &id]);
     env.due_now(&id);
     let err = env.once(&[]);
     assert!(
-        err.contains(&format!("{id} not taken after the child's turn: unfinished")),
+        err.contains(&format!(
+            "{id} not taken after the child's turn: unfinished; failed after 2 turns, no more launches for it"
+        )),
         "{err}"
     );
-    assert_eq!(env.attempts(&id)["track"], "pending");
-    assert_eq!(env.delivery(&id)["handoff_error"], "unfinished");
+    let a = env.attempts(&id);
+    assert_eq!(
+        (a["track"].as_str(), a["turn_failures"].as_u64()),
+        (Some("failed"), Some(2)),
+        "{a}"
+    );
+    let d = env.delivery(&id);
+    assert_eq!(
+        (
+            d["handoff_via"].as_str(),
+            d["handoff_error"].as_str(),
+            d["handoff_attempts"].as_u64()
+        ),
+        (Some("launch"), Some("unfinished"), Some(4))
+    );
 
     env.ok(WINDOWS, &["accept", &id]);
     env.due_now(&id);
     let err = env.once(&[]);
-    assert!(err.contains(&format!("{id} taken up after the child's turn")), "{err}");
-    assert_eq!(env.attempts(&id)["track"], "skipped");
-    assert_eq!(env.read("stdin").lines().count(), 2);
+    assert!(!err.contains(&id), "out of the launch queue: {err}");
+    assert_eq!(env.attempts(&id)["track"], "failed");
+    assert_eq!(env.read("stdin").lines().count(), 2, "never written a third time");
+    assert_eq!(env.launches(), 2);
+}
+
+/// Level 0 (decision #124): a notice, and a message or report that expects no reply, are read by
+/// the daemon and closed with a `launch` `ok` `no_model` receipt, and no child starts for them; a
+/// message that expects a reply gets a child with the reply's tools and turn limit.
+#[test]
+fn jobs_that_reading_closes_launch_no_child_and_replies_get_the_small_plan() {
+    let env = Env::new(OK_TURN, "daemon_child = true\n");
+    env.trust();
+    let id_of = |out: String| out.split_whitespace().next().expect("id").to_owned();
+    let notice = id_of(env.ok(LINUX, &["notify", "windows", "CI is red"]));
+    let message = id_of(env.ok(LINUX, &["say", "windows", "FYI the build moved"]));
+    let report = id_of(env.ok(LINUX, &["report", "windows", "Findings", "--body", "all green"]));
+    let err = env.once(&[]);
+    for id in [&notice, &message, &report] {
+        assert!(err.contains(&format!("{id} read and closed without a model")), "{err}");
+        let job = env.get(&format!("/jobs/{id}?peek=1"), LINUX);
+        assert_eq!(job["state"], "received", "{job}");
+        assert!(job["delivery"]["read_at"].is_string(), "{job}");
+        assert_eq!(
+            (
+                job["delivery"]["handoff_via"].as_str(),
+                job["delivery"]["handoff_error"].as_str()
+            ),
+            (Some("launch"), Some("no_model")),
+            "{job}"
+        );
+        assert_eq!(env.attempts(id)["track"], "skipped");
+    }
+    assert_eq!(env.launches(), 0, "no model for them");
+    assert!(!err.contains("written to claude child"), "{err}");
+
+    let question = id_of(env.ok(LINUX, &["say", "windows", "Which branch?", "--expects-reply"]));
+    let err = env.once(&[]);
+    assert!(err.contains(&format!("{question} written to claude child")), "{err}");
+    assert!(err.contains("(model haiku, max turns 8,"), "{err}");
+    let args: Vec<String> = env.read("args").lines().map(str::to_owned).collect();
+    for pair in [
+        ["--tools", "Bash,Read,Grep,Glob"],
+        ["--max-turns", "8"],
+        ["--model", "haiku"],
+    ] {
+        assert!(args.windows(2).any(|w| w == pair), "{pair:?} in {args:?}");
+    }
+    assert_eq!(env.launches(), 1);
+}
+
+/// Level 2: main's suggested model replaces `model` only when the owner allows escalation, and
+/// only from the closed list; never because a turn failed.
+#[test]
+fn main_s_model_hint_is_honoured_only_when_escalation_is_allowed() {
+    for (conf, hint, want) in [
+        ("daemon_child = true\n", "opus", "haiku"),
+        (
+            "daemon_child = true\n[daemon.child]\nallow_escalation = true\n",
+            "opus",
+            "opus",
+        ),
+        (
+            "daemon_child = true\n[daemon.child]\nallow_escalation = true\n",
+            "fable",
+            "haiku",
+        ),
+    ] {
+        let env = Env::new("exit 3", conf);
+        env.trust();
+        let out = env.ok(LINUX, &["send", "windows", "Hard work", "--body", "x", "--model", hint]);
+        let id = out.split_whitespace().next().expect("id").to_owned();
+        env.once(&[]);
+        let args: Vec<String> = env.read("args").lines().map(str::to_owned).collect();
+        assert!(
+            args.windows(2).any(|w| w == ["--model", want]),
+            "{conf} {hint}: {args:?}"
+        );
+        // The turn failed (the fake exits): checked, retried once with the same model, then failed.
+        // Whether a run sees the exit itself (`child_exited`) or the next one finds the job unread
+        // (`unattended`) depends on timing; either is a failed turn.
+        let mut all = String::new();
+        for _ in 0..6 {
+            if env.attempts(&id)["track"] == "failed" {
+                break;
+            }
+            env.due_now(&id);
+            all.push_str(&env.once(&[]));
+        }
+        assert!(
+            all.contains(&format!("{id} written to claude child")),
+            "the retry: {all}"
+        );
+        assert!(all.contains("failed after 2 turns, no more launches for it"), "{all}");
+        let args: Vec<String> = env.read("args").lines().map(str::to_owned).collect();
+        assert!(
+            args.windows(2).any(|w| w == ["--model", want]),
+            "no escalation on failure: {args:?}"
+        );
+        assert_eq!(env.launches(), 2, "one retry, then no more");
+        let a = env.attempts(&id);
+        assert_eq!(
+            (a["track"].as_str(), a["turn_failures"].as_u64()),
+            (Some("failed"), Some(2)),
+            "{a}"
+        );
+        let code = env.delivery(&id)["handoff_error"].as_str().map(str::to_owned);
+        assert!(
+            matches!(code.as_deref(), Some("child_exited" | "unattended")),
+            "{code:?}"
+        );
+        assert_eq!(a["error"].as_str(), code.as_deref());
+        // Out of the queue: another run launches nothing.
+        env.due_now(&id);
+        env.once(&[]);
+        assert_eq!(env.launches(), 2);
+    }
 }
 
 /// A turn that ends badly gives its jobs the reason the daemon knows, posted as the hand-off's

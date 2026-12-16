@@ -104,12 +104,26 @@ pub struct ChildCaps {
     pub failing_launches: u32,
     /// `unlimited = true`: no USD caps (nor `--max-budget-usd`) and no turns per child; launches
     /// per hour become `LAUNCHES_MAX`. What stays: the rate-limit pause, one child, the turn cut,
-    /// the failing-launch pause.
+    /// the failing-launch pause, `--max-turns` and the one retry per job.
     pub unlimited: bool,
+    /// `--max-turns` of a child that works on a task.
+    pub max_turns_task: u32,
+    /// `--max-turns` of a child that answers a message or report expecting a reply (or reads a
+    /// comment or result).
+    pub max_turns_reply: u32,
+    /// Whether main's suggested model (`model` of a job, among `ESCALATION_MODELS`) may replace
+    /// `model` for that job (level 2 of decision #124). Off by default: the sender's hint alone
+    /// never spends more.
+    pub allow_escalation: bool,
 }
 
 /// The most launches per hour `launches_per_hour` allows, and what `unlimited` uses.
 pub const LAUNCHES_MAX: u32 = 60;
+/// The most `max_turns_task` and `max_turns_reply` allow.
+const MAX_TURNS_MAX: u64 = 200;
+/// What `CLAUDE_CODE_MAX_OUTPUT_TOKENS` bounds each of the child's responses to (tool inputs
+/// included, so a `Write` of about 30 KB still fits).
+pub const CHILD_MAX_OUTPUT_TOKENS: &str = "8192";
 
 impl ChildCaps {
     /// Launches allowed in any 60 minutes.
@@ -135,6 +149,9 @@ impl Default for ChildCaps {
             ack_secs: 300,
             failing_launches: 3,
             unlimited: false,
+            max_turns_task: 30,
+            max_turns_reply: 8,
+            allow_escalation: false,
         }
     }
 }
@@ -213,6 +230,9 @@ fn parse_daemon_settings(text: &str) -> std::result::Result<DaemonSettings, Stri
             "daemon.child.ack_secs" => caps.ack_secs = number(&key, value, 30, 86_400)?,
             "daemon.child.max_turn_usd" => caps.max_turn_usd = usd(&key, value)?,
             "daemon.child.max_day_usd" => caps.max_day_usd = usd(&key, value)?,
+            "daemon.child.max_turns_task" => caps.max_turns_task = number(&key, value, 1, MAX_TURNS_MAX)?,
+            "daemon.child.max_turns_reply" => caps.max_turns_reply = number(&key, value, 1, MAX_TURNS_MAX)?,
+            "daemon.child.allow_escalation" => caps.allow_escalation = switch(value)?,
             k if k.starts_with("daemon.child.") => return Err(format!("unknown key `{}` in [daemon.child]", &k[13..])),
             _ => {}
         }
@@ -270,20 +290,24 @@ fn usd(key: &str, value: &str) -> std::result::Result<f64, String> {
 /// The only variables the daemon's `claude` child gets: the environment is cleared (as `env -i`)
 /// and these are copied from the daemon's own, when set. No API key ever reaches it, so the child
 /// runs on the owner's subscription login (in `CLAUDE_CONFIG_DIR`, or `~/.claude`), and no
-/// `RACK_*` variable either: the child's `rack` finds the same `rack.conf` the daemon did. The one
-/// exception is `RACK_UNATTENDED=1` (`hook::UNATTENDED_VAR`), set here, never copied: it reaches
-/// the hook through `claude` and only adds denies (background forms), so a process that sets it
-/// can tighten its own hook, never loosen it.
+/// `RACK_*` variable either: the child's `rack` finds the same `rack.conf` the daemon did. Three
+/// are set here, never copied: `RACK_UNATTENDED=1` (`hook::UNATTENDED_VAR`), which reaches the hook
+/// through `claude` and only adds denies (background forms, unasked messages), so a process that
+/// sets it can tighten its own hook, never loosen it; `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
+/// (`CHILD_MAX_OUTPUT_TOKENS`), which bounds each response; and
+/// `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which keeps `claude` from calls a job does not
+/// need (telemetry, error reports, update checks) (decision #124).
 #[must_use]
 pub fn child_env() -> Vec<(&'static str, OsString)> {
     [crate::platform::HOME_VAR, "PATH", "USER", "LANG", "CLAUDE_CONFIG_DIR"]
         .into_iter()
         .chain(crate::platform::CHILD_ENV_EXTRA.iter().copied())
         .filter_map(|name| std::env::var_os(name).map(|v| (name, v)))
-        .chain(std::iter::once((
-            crate::policy::hook::UNATTENDED_VAR,
-            OsString::from("1"),
-        )))
+        .chain([
+            (crate::policy::hook::UNATTENDED_VAR, OsString::from("1")),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", OsString::from(CHILD_MAX_OUTPUT_TOKENS)),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", OsString::from("1")),
+        ])
         .collect()
 }
 
@@ -441,7 +465,8 @@ mod tests {
         let s = parse_daemon_settings(
             "[daemon]\nchild = true\n[daemon.child]\nmodel = \"sonnet\"\ntools = \"Bash, Read\"\n\
              launches_per_hour = 2\nturns_per_child = 3\nmax_turn_usd = 0.05\nmax_day_usd = 1\nack_secs = 60\n\
-             failing_launches = 5\nunlimited = true\n",
+             failing_launches = 5\nunlimited = true\nmax_turns_task = 12\nmax_turns_reply = 3\n\
+             allow_escalation = true\n",
         )
         .expect("section");
         assert_eq!(s.child, ChildUse::Always);
@@ -457,6 +482,9 @@ mod tests {
                 ack_secs: 60,
                 failing_launches: 5,
                 unlimited: true,
+                max_turns_task: 12,
+                max_turns_reply: 3,
+                allow_escalation: true,
             }
         );
         assert_eq!(
@@ -466,6 +494,7 @@ mod tests {
         );
         assert_eq!(ChildCaps::default().launch_cap(), 6);
         assert!(!ChildCaps::default().unlimited, "off by default");
+        assert!(!ChildCaps::default().allow_escalation, "off by default");
         for (bad, says) in [
             ("daemon_child = maybe", "true, fallback or false"),
             (
@@ -482,6 +511,12 @@ mod tests {
             ("[daemon.child]\nbudget = 3", "unknown key `budget`"),
             ("[daemon.child]\nunlimited = yes", "unlimited must be true or false"),
             ("[daemon.child]\nfailing_launches = 0", "from 1 to 20"),
+            ("[daemon.child]\nmax_turns_task = 0", "from 1 to 200"),
+            ("[daemon.child]\nmax_turns_reply = 201", "from 1 to 200"),
+            (
+                "[daemon.child]\nallow_escalation = yes",
+                "allow_escalation must be true or false",
+            ),
         ] {
             let err = parse_daemon_settings(bad).expect_err(bad);
             assert!(err.contains(says), "{bad}: {err}");
