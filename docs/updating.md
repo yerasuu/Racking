@@ -38,7 +38,7 @@ Decision #128: a binary carries a [minisign](https://jedisct1.github.io/minisign
 The flow, on the owner's machine (not the server, and not through an agent's tools):
 
 ```sh
-minisign -G -p crewwire.pub -s ~/.minisign/crewwire.key       # once: the key pair; keep the secret key offline, protected by its password
+minisign -G -E -p crewwire.pub -s ~/.minisign/crewwire.key       # once: the key pair; keep the secret key offline, protected by its password
 cargo build --release
 minisign -Sm target/release/crew -s ~/.minisign/crewwire.key -t "crewwire 0.3.0 x86_64-unknown-linux-gnu crew"
 crew publish --target x86_64-unknown-linux-gnu --sig target/release/crew.minisig target/release/crew

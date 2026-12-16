@@ -104,10 +104,10 @@ if [ "$dry" = 1 ]; then
   echo "== dry run: nothing is signed or published"
   for f in "${files[@]}"; do
     t=${target_of[$f]}
-    echo "would sign   minisign -Sm $dir/$f -s $key -t \"crewwire $version $t ${f%"-$t"*}\""
+    echo "would sign   minisign -S -l -m $dir/$f -s $key -t \"crewwire $version $t ${f%"-$t"*}\""
     echo "would verify minisign -Vm $dir/$f -p $pub"
     [ -n "${flag_of[$f]+set}" ] || continue
-    echo "would sign   minisign -Sm $dir/$f -s $key -x $dir/$f.legacy.minisig -t \"racking $version $t ${old_of[$f]}\""
+    echo "would sign   minisign -S -l -m $dir/$f -s $key -x $dir/$f.legacy.minisig -t \"racking $version $t ${old_of[$f]}\""
     echo "crew publish --target $t ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f"
     echo "crew publish --target $t --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
   done
@@ -123,9 +123,9 @@ echo "== signing (minisign asks for the key password)"
 for f in "${files[@]}"; do
   t=${target_of[$f]}
   name=${f%"-$t"*}
-  minisign -Sm "$dir/$f" -s "$key" -t "crewwire $version $t $name"
+  minisign -S -l -m "$dir/$f" -s "$key" -x "$dir/$f.minisig" -t "crewwire $version $t $name"
   [ -z "${old_of[$f]+set}" ] \
-    || minisign -Sm "$dir/$f" -s "$key" -x "$dir/$f.legacy.minisig" -t "racking $version $t ${old_of[$f]}"
+    || minisign -S -l -m "$dir/$f" -s "$key" -x "$dir/$f.legacy.minisig" -t "racking $version $t ${old_of[$f]}"
 done
 
 echo "== verifying every signature against $pub"
