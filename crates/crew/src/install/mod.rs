@@ -81,6 +81,13 @@ pub(crate) struct Legacy {
     pub(crate) bins: Vec<OldBin>,
     /// Claude Code still lists the MCP server under its old name (`~/.claude.json`).
     pub(crate) mcp_registered: bool,
+    /// The owner's files (`policy.toml`, `mode.json`) that hold paths into the old config
+    /// directory, and what to rewrite them with.
+    pub(crate) stale: Vec<PathBuf>,
+    pub(crate) renames: Vec<crew::renamed::Rename>,
+    /// The folder the daemon's record of trusted instructions names, when it is under the old
+    /// directory: only the owner can pin them again.
+    pub(crate) stale_trust: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,10 +197,21 @@ impl Facts {
                     .and_then(|m| m.get(crew::legacy::MCP_SERVER))
                     .is_some()
             });
+        let old_dir = (self.config_dir.file_name().is_some_and(|n| n == "crew"))
+            .then(|| self.config_dir.with_file_name(crew::legacy::CONFIG_DIR));
+        let renames = crew::renamed::user(old_dir.as_deref());
+        let stale = migration::stale_files(&self.config_dir, &renames)
+            .into_iter()
+            .map(|name| self.config_dir.join(name))
+            .collect();
+        let stale_trust = crew::renamed::stale_trust(&self.config_dir.join(crew::layout::CHILD_TRUST_FILE), &renames);
         Legacy {
             hooks_dir,
             bins,
             mcp_registered,
+            stale,
+            renames,
+            stale_trust,
         }
     }
 
@@ -309,6 +327,15 @@ pub(crate) enum Step {
     Move {
         from: PathBuf,
         to: PathBuf,
+    },
+    /// Rewrite the paths from before the rename in the string values of one of the owner's files
+    /// (`crew::renamed`), keeping its owner and mode and, once, a copy of it as it was
+    /// (`*.before-crew`); nothing when it holds none (or does not exist).
+    RenamePaths {
+        path: PathBuf,
+        /// Where the file is until the migration's moves have run, for a dry run to look at.
+        before: Option<PathBuf>,
+        renames: Vec<crew::renamed::Rename>,
     },
     /// Make the old program `link` an alias of `target` beside it for the release after the rename
     /// (`platform::make_alias`): replaced, never deleted, so whatever runs the old name keeps working.
@@ -512,6 +539,13 @@ impl Step {
                 from.display(),
                 to.display()
             ),
+            Step::RenamePaths { path, .. } => format!(
+                "rewrite the paths from before the rename (rack to crew) in the values of {}, keeping it as it was \
+                 in {}{}",
+                path.display(),
+                path.display(),
+                crew::renamed::BACKUP_SUFFIX
+            ),
             Step::Alias { link, target } => format!(
                 "make {} an alias of {} (its old name, kept for one release)",
                 link.display(),
@@ -616,6 +650,11 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
                 path: facts.hooks_dir.clone(),
                 private: true,
             });
+            steps.extend(facts.legacy.stale.iter().map(|path| Step::RenamePaths {
+                path: path.clone(),
+                before: None,
+                renames: facts.legacy.renames.clone(),
+            }));
             for (name, content) in scripts {
                 steps.push(Step::WriteFile {
                     path: facts.hook_path(name),
@@ -661,6 +700,7 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
                     command: format!("claude mcp add --scope user crewwire -- {}", shell_word(to)),
                 });
             }
+            steps.extend(trust_todo(facts).map(|text| Step::Note { text }));
             steps
         }
         Goal::Uninstall { purge } => {
@@ -718,6 +758,16 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
             steps
         }
     }
+}
+
+/// What the owner must do when the daemon's trusted instructions name a folder under the old
+/// config directory: run the command; never done for them.
+pub(crate) fn trust_todo(facts: &Facts) -> Option<String> {
+    facts
+        .legacy
+        .stale_trust
+        .as_deref()
+        .map(|w| crew::renamed::trust_todo(w, &facts.legacy.renames, crew::layout::TRUST_COMMAND))
 }
 
 fn read_text(path: &Path) -> Result<Option<String>> {
@@ -812,6 +862,7 @@ pub(crate) fn pending(step: &Step, ctx: &Ctx) -> Result<Option<String>> {
         )?,
         Step::Alias { link, target } => (!platform::is_alias(link, target))
             .then(|| format!("not an alias of {}: {}", target.display(), link.display())),
+        Step::RenamePaths { path, before, renames } => migration::rename_pending(path, before.as_deref(), renames)?,
         Step::Run { .. }
         | Step::OwnedDir { .. }
         | Step::OwnedFile { .. }
@@ -932,6 +983,7 @@ fn perform(step: &Step, ctx: &Ctx) -> Result<()> {
         Step::Alias { link, target } => {
             platform::make_alias(link, target).map_err(|e| local(format!("alias {}", link.display()), e))
         }
+        Step::RenamePaths { path, renames, .. } => migration::rename_paths(path, renames),
         Step::Run { .. }
         | Step::OwnedDir { .. }
         | Step::OwnedFile { .. }

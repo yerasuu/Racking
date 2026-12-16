@@ -58,6 +58,11 @@ pub const CHILD_STATE_FILE: &str = "daemon-child.json";
 pub const CHILD_TRUST_FILE: &str = "daemon-instructions.json";
 pub const CHILD_SETTINGS_FILE: &str = "daemon-child-settings.json";
 pub const CHILD_RAN_MARKER: &str = "daemon-child.ran";
+/// The command that pins the worker folder's instruction files (`CHILD_TRUST_FILE`), in a user
+/// install and in a system install, where the owner runs it as the worker (root is refused, since
+/// the record lies in the worker's state directory). Only the owner runs it: nothing re-pins.
+pub const TRUST_COMMAND: &str = "crew daemon --trust-instructions";
+pub const SYSTEM_TRUST_COMMAND: &str = "sudo -u crew-worker crew daemon --trust-instructions";
 /// The evidence of the daemon's unattended child (task #126): one JSON line per turn it ran
 /// (`TURNS_LOG`, rotated as `turns.jsonl.1` ... up to `TURNS_LOG_KEEP_MAX`), each turn's raw
 /// stream-json events (`TURNS_DIR/t<N>.jsonl`), and the turn running now (`CHILD_TURN_FILE`,

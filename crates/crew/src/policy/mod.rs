@@ -227,11 +227,21 @@ impl fmt::Display for Problems {
 pub fn load(path: &Path, state_dir: &Path, trust: &Trust) -> std::result::Result<Policy, Problems> {
     let text =
         std::fs::read_to_string(path).map_err(|e| Problems(vec![format!("cannot read {}: {e}", path.display())]))?;
+    load_text(&text, path, state_dir, trust)
+}
+
+/// `load` of `text` as the file at `path` will hold it: the file's owner and mode are checked, its
+/// content is `text` (the installer's, for a policy whose paths it is about to rewrite).
+///
+/// # Errors
+///
+/// As `load`.
+pub fn load_text(text: &str, path: &Path, state_dir: &Path, trust: &Trust) -> std::result::Result<Policy, Problems> {
     let mut problems = Vec::new();
     if let Some(p) = trust.check(path) {
         problems.push(p);
     }
-    let raw: RawPolicy = match toml::from_str(&text) {
+    let raw: RawPolicy = match toml::from_str(text) {
         Ok(r) => r,
         Err(e) => {
             problems.push(format!("{}: {}", path.display(), e.message()));

@@ -6,15 +6,19 @@
 //! and the old hook scripts are not copied (`crew install --user` writes the new hooks). The copy
 //! is made in a private directory beside the new one and renamed into place, so a crash leaves no
 //! half directory under the new name and the next run starts over; an existing new directory is
-//! never written to.
+//! never written to. In the copy, the paths into the old directory that `policy.toml` and
+//! `mode.json` hold become paths into the new one (`renamed::user`: string values only, the file
+//! as it was kept beside it as `*.before-crew`); a copy made by an earlier version is rewritten by
+//! `crew install --user`. The daemon's record of trusted instructions is copied as it is: when it
+//! names the old folder, the lines say to run `crew daemon --trust-instructions`, never re-pin.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::layout::{CREW_CONF, Install, Layout};
-use crate::{legacy, platform};
+use crate::layout::{CHILD_TRUST_FILE, CREW_CONF, Install, Layout, MODE_FILE, POLICY_FILE, TRUST_COMMAND};
+use crate::{legacy, platform, renamed};
 
 /// The prefix of the staging directory, beside the new one.
 const STAGE_PREFIX: &str = ".crew-migrating-";
@@ -31,6 +35,10 @@ pub struct Copied {
     pub files: usize,
     /// Entries left out because they are links, which a copy does not follow.
     pub links: Vec<PathBuf>,
+    /// The files (in `new`) whose paths into the old directory were rewritten, and how many.
+    pub rewritten: Vec<(PathBuf, usize)>,
+    /// What the owner must do about instructions trusted for a folder under the old directory.
+    pub trust_todo: Option<String>,
 }
 
 impl Copied {
@@ -50,6 +58,15 @@ impl Copied {
                 .iter()
                 .map(|l| format!("crew: not copied, a link: {}", l.display())),
         );
+        lines.extend(self.rewritten.iter().map(|(path, n)| {
+            format!(
+                "crew: rewrote {n} path(s) in {} (as it was: {}{})",
+                path.display(),
+                path.display(),
+                renamed::BACKUP_SUFFIX
+            )
+        }));
+        lines.extend(self.trust_todo.iter().map(|t| format!("crew: todo: {t}")));
         lines
     }
 }
@@ -106,9 +123,13 @@ pub fn copy_config(old: &Path, new: &Path) -> io::Result<Option<Copied>> {
         new: new.to_path_buf(),
         files: 0,
         links: Vec::new(),
+        rewritten: Vec::new(),
+        trust_todo: None,
     };
+    let renames = renamed::user(Some(old));
     let result = make_private_dir(&stage)
         .and_then(|()| copy_tree(old, &stage, true, &mut copied))
+        .and_then(|()| rewrite_paths(&stage, new, &renames, &mut copied))
         .and_then(|()| {
             // Checked again right before: another process may have finished first.
             if fs::symlink_metadata(new).is_ok() {
@@ -131,6 +152,31 @@ pub fn copy_config(old: &Path, new: &Path) -> io::Result<Option<Copied>> {
             }
         }
     }
+}
+
+/// Rewrites the paths into the old directory in the copy at `stage` (before it is renamed `new`, so
+/// a crash leaves no half-rewritten directory), with a one-time backup of each file changed.
+fn rewrite_paths(stage: &Path, new: &Path, renames: &[renamed::Rename], copied: &mut Copied) -> io::Result<()> {
+    for name in [POLICY_FILE, MODE_FILE] {
+        let path = stage.join(name);
+        let text = match fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let out = renamed::file_text(&path, &text, renames);
+        if out.count == 0 {
+            continue;
+        }
+        // Both copies carry the permission bits of the file copied: the backup through `fs::copy`,
+        // the file because writing an existing file keeps them.
+        fs::copy(&path, stage.join(format!("{name}{}", renamed::BACKUP_SUFFIX)))?;
+        fs::write(&path, out.text)?;
+        copied.rewritten.push((new.join(name), out.count));
+    }
+    copied.trust_todo = renamed::stale_trust(&stage.join(CHILD_TRUST_FILE), renames)
+        .map(|w| renamed::trust_todo(&w, renames, TRUST_COMMAND));
+    Ok(())
 }
 
 fn make_private_dir(path: &Path) -> io::Result<()> {
@@ -266,6 +312,56 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(STAGE_PREFIX))
             .collect();
         assert!(leftovers.is_empty(), "no staging directory is left");
+    }
+
+    #[test]
+    fn paths_into_the_old_directory_are_rewritten_in_the_copy() {
+        let d = Dir::new("paths");
+        let old = old_config(&d.0);
+        let o = old.display();
+        let policy = format!(
+            "# kept: {o}/spool\nversion = 1\n[worker]\nworkdir = '{o}/work'\n[modes.m]\nbase = \"auto\"\n\
+             limits = {{ fs-write = [\"{o}/work\", \"{o}et\"] }}\n"
+        );
+        fs::write(old.join("policy.toml"), &policy).expect("policy");
+        let mode = format!("{{\"mode\":\"auto\",\"limits\":[{{\"kind\":\"fs-write\",\"values\":[\"{o}/work\"]}}]}}");
+        fs::write(old.join("mode.json"), &mode).expect("mode");
+        let record = format!("{{\"workdir\":\"{o}/work\",\"files\":{{}},\"trusted_at\":1}}");
+        fs::write(old.join(CHILD_TRUST_FILE), &record).expect("record");
+        let new = d.0.join("crew");
+        let n = new.display();
+        let copied = copy_config(&old, &new).expect("copy").expect("copied");
+        assert_eq!(
+            fs::read_to_string(new.join("policy.toml")).expect("policy"),
+            format!(
+                "# kept: {o}/spool\nversion = 1\n[worker]\nworkdir = '{n}/work'\n[modes.m]\nbase = \"auto\"\n\
+                 limits = {{ fs-write = [\"{n}/work\", \"{o}et\"] }}\n"
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("policy.toml.before-crew")).expect("backup"),
+            policy
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("mode.json")).expect("mode"),
+            mode.replace(&format!("{o}/work"), &format!("{n}/work"))
+        );
+        assert_eq!(fs::read_to_string(new.join(CHILD_TRUST_FILE)).expect("record"), record);
+        assert_eq!(
+            fs::read_to_string(old.join("policy.toml")).expect("old"),
+            policy,
+            "the old one stays"
+        );
+        let lines = copied.lines().join("\n");
+        assert!(
+            lines.contains("rewrote 2 path(s) in") && lines.contains("rewrote 1 path(s) in"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("crew: todo: the daemon's claude child stays held")
+                && lines.contains("run crew daemon --trust-instructions"),
+            "{lines}"
+        );
     }
 
     #[test]

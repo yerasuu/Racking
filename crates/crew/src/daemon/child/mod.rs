@@ -439,7 +439,13 @@ impl ChildSlot {
             return Deliver::Failed("no_workdir");
         };
         let workdir = PathBuf::from(policy.workdir.as_str());
-        if let Err(why) = trust::check(&self.setup.state_dir.join(TRUST_FILE), &workdir) {
+        // A system install's owner pins them as the worker; the reason names that command.
+        let command = if self.setup.installed_settings.is_some() {
+            trust::SYSTEM_COMMAND
+        } else {
+            trust::COMMAND
+        };
+        if let Err(why) = trust::check(&self.setup.state_dir.join(TRUST_FILE), &workdir, command) {
             self.stop("the instruction files are not as trusted", "instructions_changed");
             self.refuse(&why);
             return Deliver::Held("instructions_changed", now + RECHECK_SECS);
@@ -1467,6 +1473,54 @@ mod tests {
         assert!(
             !f.root.join(SETTINGS_FILE).exists(),
             "no settings file in the state directory"
+        );
+    }
+
+    /// After the rename the record still names the old folder: held, and the reason names the
+    /// command for this install (the worker's in a system install), never a re-pin.
+    #[test]
+    fn instructions_trusted_for_the_old_folder_are_held_with_the_command() {
+        use std::os::unix::fs::MetadataExt;
+        let f = Fake::new("oldfolder", OK_TURN);
+        let old = f.root.join("rack-work");
+        fs::create_dir_all(&old).expect("old");
+        trust::trust(&f.root.join(TRUST_FILE), &old, T0).expect("trust old");
+        let record = fs::read(f.root.join(TRUST_FILE)).expect("record");
+        let policy = f.policy();
+        let want = |command: &str| {
+            format!(
+                "the trusted instructions are of {}, the worker folder is {}; run {command}",
+                old.display(),
+                f.work.display()
+            )
+        };
+        let mut user = f.slot(ChildCaps::default());
+        assert_eq!(
+            user.deliver_task(&jobs(&["j1"]), Some(&policy), false, T0),
+            Deliver::Held("instructions_changed", T0 + RECHECK_SECS)
+        );
+        assert_eq!(user.refusal.as_deref(), Some(want(trust::COMMAND).as_str()));
+        let me = fs::metadata(&f.root).expect("meta").uid();
+        let mut system = ChildSlot::new(Setup {
+            installed_settings: Some((
+                f.root.join("etc/worker-settings.json"),
+                Trust::Root(crew::layout::SystemRoot::under(&f.root, me)),
+            )),
+            ..f.setup(ChildCaps::default())
+        });
+        assert_eq!(
+            system.deliver_task(&jobs(&["j1"]), Some(&policy), false, T0),
+            Deliver::Held("instructions_changed", T0 + RECHECK_SECS)
+        );
+        assert_eq!(
+            system.refusal.as_deref(),
+            Some(want("sudo -u crew-worker crew daemon --trust-instructions").as_str())
+        );
+        assert_eq!(f.launches(1), 0, "nothing started");
+        assert_eq!(
+            fs::read(f.root.join(TRUST_FILE)).expect("record"),
+            record,
+            "never re-pinned"
         );
     }
 

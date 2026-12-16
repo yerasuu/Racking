@@ -37,6 +37,22 @@ const ALLOWED: &[(&str, &str, &str)] = &[
         "crew install --system sets the owner and mode of root's mode.json (and checks them in --verify); it \
          never reads or writes the mode",
     ),
+    (
+        "crew/src/install/migration.rs",
+        "MODE_FILE",
+        "the rename's rewrite of paths from before it (rack to crew) in the string values of the owner's mode.json, \
+         bytes in and out, its owner and mode kept; it never decides or reads the mode",
+    ),
+    (
+        "crew/src/install/migration.rs",
+        "mode::lock(",
+        "that rewrite holds the owner's mode.json lock, as every change of the owner's (ModeStore::lock) does",
+    ),
+    (
+        "crew/src/migrate.rs",
+        "MODE_FILE",
+        "the same rewrite in the private copy of an old user config directory, before it is renamed into place",
+    ),
 ];
 
 /// `layout.rs` names the files, `mode.rs` reads and writes one file it is given, `mode_store.rs`

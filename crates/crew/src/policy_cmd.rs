@@ -183,7 +183,11 @@ fn default_workdir() -> Result<PathBuf> {
 
 pub fn check(layout: &Layout) -> Result<()> {
     let files = Files::locate(layout)?;
-    let p = require(&files)?;
+    let p = require(&files).inspect_err(|_| {
+        if let Some(hint) = renamed_hint(&files.policy, layout) {
+            crew::outln!("hint: {hint}");
+        }
+    })?;
     let enabled = p.profiles.values().filter(|p| p.enabled).count();
     let root_enabled = p.root_actions.values().filter(|a| a.enabled).count();
     crew::outln!(
@@ -194,6 +198,39 @@ pub fn check(layout: &Layout) -> Result<()> {
         p.root_actions.len()
     );
     Ok(())
+}
+
+/// When a policy that does not validate holds paths from before the rename (a workdir under
+/// `/var/lib/rack` that is no directory since the move): the command that rewrites them.
+fn renamed_hint(policy: &Path, layout: &Layout) -> Option<String> {
+    let text = fs::read_to_string(policy).ok()?;
+    let system = layout.install() == crew::layout::Install::System;
+    let renames = if system {
+        crew::renamed::system(None)
+    } else {
+        crew::renamed::user(
+            policy
+                .parent()
+                .map(|d| d.with_file_name(crew::legacy::CONFIG_DIR))
+                .as_deref(),
+        )
+    };
+    let n = crew::renamed::toml(&text, &renames).count;
+    let fix = if system {
+        "sudo crew install --system"
+    } else {
+        "crew install --user"
+    };
+    (n > 0).then(|| {
+        format!(
+            "{} holds {n} path(s) from before the rename to crew (under /etc/rack, /var/lib/rack or the old config \
+             directory rack): run {fix}, which rewrites them in place and keeps the file as it was in {}{}, or \
+             change rack to crew in those paths yourself",
+            policy.display(),
+            policy.display(),
+            crew::renamed::BACKUP_SUFFIX
+        )
+    })
 }
 
 pub fn show(layout: &Layout) -> Result<()> {
@@ -627,6 +664,32 @@ pub fn settings(layout: &Layout) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_policy_with_paths_from_before_the_rename_gets_a_hint() {
+        let dir = std::env::temp_dir().join(format!("crew-policy-hint-{}", std::process::id()));
+        let config = dir.join("crew");
+        fs::create_dir_all(&config).expect("dir");
+        let policy = config.join("policy.toml");
+        let layout = Layout::user_in(&config);
+        fs::write(
+            &policy,
+            "# /home/me/.config/rack\nversion = 1\n[worker]\nworkdir = '/home/me/work'\n",
+        )
+        .expect("w");
+        assert_eq!(renamed_hint(&policy, &layout), None, "a comment is no path");
+        fs::write(
+            &policy,
+            "version = 1\n[worker]\nworkdir = '/home/me/.config/rack/work'\n",
+        )
+        .expect("w");
+        let hint = renamed_hint(&policy, &layout).expect("hint");
+        assert!(
+            hint.contains("1 path(s) from before the rename") && hint.contains("run crew install --user"),
+            "{hint}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_hanging_judge_is_denied_at_the_deadline() {

@@ -15,15 +15,33 @@
 //! install's own steps then write the new units, sudoers drop-in and `install.toml`, and the
 //! daemon is started again. The old programs in `/usr/local/bin` are never deleted: they become
 //! links to the new ones for the alias release.
+//!
+//! The owner's files keep the paths they held: a moved `policy.toml` whose workdir is
+//! `/var/lib/rack/home/work` would stop validating. Right after the moves (and on any install whose
+//! files still hold such paths) `RenamePaths` rewrites them in `policy.toml` and `mode.json`
+//! (`crew::renamed`: string values only, owner and mode kept, the file as it was kept once as
+//! `*.before-crew`), before the policy is read for the worker's settings and sudoers drop-in.
+//! The daemon's record of trusted instructions is never rewritten: a `todo:` names the command.
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use crew::layout::{INSTALL_FILE, Sudo, parse_install};
+use crew::client::{CrewError, Result};
+use crew::layout::{
+    CHILD_TRUST_FILE, INSTALL_FILE, MODE_FILE, POLICY_FILE, SYSTEM_TRUST_COMMAND, Sudo, Trust, parse_install,
+};
 use crew::legacy::system as old;
+use crew::platform;
+use crew::policy::{self, Policy};
+use crew::renamed::{self, Rename};
 
 use super::accounts::Accounts;
 use super::system::{BIN_DIR, Places, SystemFacts, UNIT_NAME, WORKER_GROUP, WORKER_USER};
-use super::{OLD_PROGRAMS, Step, When, updater};
+use super::{OLD_PROGRAMS, Step, When, files, local, updater};
+
+/// The owner's files that can hold paths (`crew.conf` and `environments.toml` hold none).
+const PATH_FILES: [&str; 2] = [POLICY_FILE, MODE_FILE];
 
 /// Where the old install record is set aside, in the owner's directory: kept as the record of
 /// what was migrated, read by nothing.
@@ -40,6 +58,16 @@ pub(crate) struct OldInstall {
     pub(crate) conflicts: Vec<String>,
     /// Why the old worker account cannot become the new one, if it cannot.
     pub(crate) suspicious: Option<String>,
+    /// The owner's files that hold paths from before the rename now (an install migrated by a
+    /// version that did not rewrite them): their `RenamePaths` steps are planned even with nothing
+    /// else left of the old install.
+    pub(crate) stale: Vec<&'static str>,
+    /// The policy validates only as it is now, with paths into directories the moves have not
+    /// renamed yet: the settings and the sudoers drop-in are made again once they have run.
+    pub(crate) policy_pending: bool,
+    /// The folder the daemon's record of trusted instructions names, when it is from before the
+    /// rename: the owner pins them again as the worker.
+    pub(crate) stale_trust: Option<String>,
 }
 
 impl OldInstall {
@@ -53,6 +81,10 @@ impl OldInstall {
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| parse_install(&t).ok());
+        let renames = renamed::system(places.prefix());
+        let stale = stale_files(&owner_dir(places), &renames);
+        let state = state_dir(places);
+        let stale_trust = renamed::stale_trust(&state.join(CHILD_TRUST_FILE), &renames);
         let found = exists(old::INSTALL_FILE)
             || exists(old::POLICY_DIR)
             || exists(old::STATE_DIR)
@@ -65,7 +97,11 @@ impl OldInstall {
             || accounts.group(old::WORKER_GROUP).is_some()
             || std::fs::symlink_metadata(places.at(super::system::POLICY_DIR).join(old_conf())).is_ok();
         if !found {
-            return Self::default();
+            return Self {
+                stale,
+                stale_trust,
+                ..Self::default()
+            };
         }
         let mut conflicts = Vec::new();
         for (from, to) in dir_moves() {
@@ -89,6 +125,9 @@ impl OldInstall {
             sudo: record.map(|i| i.sudo),
             conflicts,
             suspicious,
+            stale,
+            policy_pending: false,
+            stale_trust,
         }
     }
 }
@@ -112,6 +151,66 @@ pub(crate) fn owner_dir(places: &Places) -> PathBuf {
     let new = places.at(super::system::POLICY_DIR);
     let was = places.at(old::POLICY_DIR);
     if !new.exists() && was.is_dir() { was } else { new }
+}
+
+/// The worker's state directory as `owner_dir` finds the owner's: the old one until it is moved.
+fn state_dir(places: &Places) -> PathBuf {
+    let new = places.at(super::system::STATE_DIR);
+    let was = places.at(old::STATE_DIR);
+    if !new.exists() && was.is_dir() { was } else { new }
+}
+
+/// The names of the files in `dir` (of `PATH_FILES`) that hold paths `renames` rewrites.
+pub(crate) fn stale_files(dir: &Path, renames: &[Rename]) -> Vec<&'static str> {
+    PATH_FILES
+        .into_iter()
+        .filter(|name| {
+            let path = dir.join(name);
+            fs::read_to_string(&path).is_ok_and(|t| renamed::file_text(&path, &t, renames).count > 0)
+        })
+        .collect()
+}
+
+/// The policy at `path` as the install will leave it: with its paths from before the rename
+/// rewritten when that validates. While the moves have not run, those paths still point at the
+/// old directories, so the policy validates only as it is: then it is that, and `true` says the
+/// settings made from it are made again after the moves. When neither validates, the problems are
+/// those of the rewritten policy, the one the owner will have to fix.
+pub(crate) fn load_policy(
+    path: &Path,
+    state_dir: &Path,
+    trust: &Trust,
+    renames: &[Rename],
+) -> (std::result::Result<Option<Policy>, String>, bool) {
+    let problems = |p: policy::Problems| format!("{} has problems: {}", path.display(), p.0.join("; "));
+    let text = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Ok(None), false),
+        _ => match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                return (
+                    Err(format!("{} has problems: cannot read it: {e}", path.display())),
+                    false,
+                );
+            }
+        },
+    };
+    let after = renamed::toml(&text, renames);
+    if after.count == 0 {
+        return (
+            policy::load_text(&text, path, state_dir, trust)
+                .map(Some)
+                .map_err(problems),
+            false,
+        );
+    }
+    match policy::load_text(&after.text, path, state_dir, trust) {
+        Ok(p) => (Ok(Some(p)), false),
+        Err(why) => match policy::load_text(&text, path, state_dir, trust) {
+            Ok(p) => (Ok(Some(p)), true),
+            Err(_) => (Err(problems(why)), false),
+        },
+    }
 }
 
 /// The server's file in `owner_dir`: `crew.conf`, or the old `rack.conf` beside it.
@@ -201,6 +300,121 @@ pub(crate) fn steps(f: &SystemFacts, with_prefix: &dyn Fn(Vec<String>) -> Vec<St
         });
     }
     steps
+}
+
+/// The rewrites of the owner's files, right after the moves: every file a migration moved, or
+/// those that hold paths from before the rename now.
+pub(crate) fn rename_steps(f: &SystemFacts) -> Vec<Step> {
+    let renames = renamed::system(f.places.prefix());
+    let names: Vec<&str> = if f.old.found {
+        PATH_FILES.to_vec()
+    } else {
+        f.old.stale.clone()
+    };
+    names
+        .into_iter()
+        .map(|name| Step::RenamePaths {
+            path: f.places.at(super::system::POLICY_DIR).join(name),
+            before: Some(f.places.at(old::POLICY_DIR).join(name)),
+            renames: renames.clone(),
+        })
+        .collect()
+}
+
+/// What the owner must do when the daemon's trusted instructions name a folder from before the
+/// rename: pin them again, as the worker. Never done for them (root must not approve for the
+/// worker, and the approval is the owner's).
+pub(crate) fn trust_todo(f: &SystemFacts) -> Option<String> {
+    let renames = renamed::system(f.places.prefix());
+    f.old
+        .stale_trust
+        .as_deref()
+        .map(|w| renamed::trust_todo(&unstaged(f, w), &renames, SYSTEM_TRUST_COMMAND))
+}
+
+/// A path as the machine names it: without the `--root` prefix of a staged root.
+fn unstaged(f: &SystemFacts, path: &str) -> String {
+    f.places
+        .prefix()
+        .and_then(|p| Path::new(path).strip_prefix(p).ok())
+        .map_or_else(|| path.to_owned(), |rest| format!("/{}", rest.display()))
+}
+
+/// `RenamePaths`' condition: how many paths from before the rename `path` holds (or, while the
+/// moves have not run, the file at `before` that becomes it).
+pub(crate) fn rename_pending(path: &Path, before: Option<&Path>, renames: &[Rename]) -> Result<Option<String>> {
+    let read = |p: &Path| match fs::read_to_string(p) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(local(p.display(), e)),
+    };
+    let text = match read(path)? {
+        Some(t) => t,
+        None => match before
+            .filter(|_| fs::symlink_metadata(path).is_err())
+            .map(read)
+            .transpose()?
+        {
+            Some(Some(t)) => t,
+            _ => return Ok(None),
+        },
+    };
+    let n = renamed::file_text(path, &text, renames).count;
+    Ok((n > 0).then(|| format!("{n} path(s) from before the rename in {}", path.display())))
+}
+
+/// `RenamePaths`: the rewrite through a staged file renamed over the old one, with its owner and
+/// mode; the file as it was copied once beside it, with the same. `mode.json` only under its lock,
+/// so a `crew mode` change made meanwhile is not lost.
+pub(crate) fn rename_paths(path: &Path, renames: &[Rename]) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(local(path.display(), e)),
+    };
+    if !meta.is_file() {
+        return Err(CrewError::Local(format!(
+            "{} is not a regular file (a link?); crew will not rewrite it: replace its paths from before the rename \
+             by hand (rack to crew)",
+            path.display()
+        )));
+    }
+    let _lock = match path.parent() {
+        Some(dir) if path.file_name().is_some_and(|n| n == MODE_FILE) => {
+            Some(policy::mode::lock(dir).map_err(CrewError::Local)?)
+        }
+        _ => None,
+    };
+    let text = fs::read_to_string(path).map_err(|e| local(path.display(), e))?;
+    let out = renamed::file_text(path, &text, renames);
+    if out.count == 0 {
+        return Ok(());
+    }
+    let mode = platform::file_mode(&meta).map_or(0o600, |m| m & 0o7777);
+    // Root gives both files the owner the file had; anyone else writes only their own files, and a
+    // chown to themselves could fail for a group they are not in.
+    let owner = platform::file_uid(&meta)
+        .zip(platform::file_gid(&meta))
+        .filter(|(uid, _)| platform::effective_uid().is_some_and(|me| me == 0 || me != *uid));
+    let mut name = path.as_os_str().to_owned();
+    name.push(renamed::BACKUP_SUFFIX);
+    let backup = PathBuf::from(name);
+    let write = |to: &Path, bytes: &[u8]| {
+        files::stage(to, bytes, mode, owner)
+            .and_then(|tmp| files::commit(&tmp, to))
+            .map_err(|e| local(to.display(), e))
+    };
+    if fs::symlink_metadata(&backup).is_err() {
+        write(&backup, text.as_bytes())?;
+    }
+    write(path, out.text.as_bytes())?;
+    crew::outln!(
+        "rewrote {} path(s) in {} (as it was: {})",
+        out.count,
+        path.display(),
+        backup.display()
+    );
+    Ok(())
 }
 
 /// After the programs are installed: the old programs in the bin directory become aliases of

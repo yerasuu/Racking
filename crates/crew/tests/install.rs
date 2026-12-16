@@ -760,6 +760,159 @@ fn a_system_install_from_before_the_rename_is_migrated_in_place() {
     );
 }
 
+/// The policy, mode and trust record an install from before the rename left, naming its own
+/// directories (under the stage, where the policy's paths are checked as written).
+fn old_owner_files(s: &System) -> (String, String, String) {
+    let stage = s.root.display().to_string();
+    fs::create_dir_all(s.at("/var/lib/crew/home/work")).expect("workdir");
+    let policy = format!(
+        "# Written before the rename: this comment keeps /var/lib/rack and {stage}/var/lib/rack as they are.\n\
+         version = 1\n\
+         \n\
+         [worker]\n\
+         workdir = '{stage}/var/lib/rack/home/work'\n\
+         \n\
+         [modes.tight]\n\
+         base = \"auto\"\n\
+         [modes.tight.limits]\n\
+         fs-write = [\n  \"{stage}/var/lib/rack/home\", # under /var/lib/rack/home\n  '/var/lib/racket',\n]\n\
+         \n\
+         [root.actions.clean]\n\
+         description = \"Clean the worker's cache in /var/lib/rack\"\n\
+         enabled = true\n\
+         argv = [\"/usr/bin/rm\", \"-rf\", \"{stage}/var/lib/rack/home/cache\"]\n"
+    );
+    let mode = format!(
+        "{{\"mode\":\"auto\",\"set_at\":1,\"limits\":[{{\"kind\":\"fs-write\",\"values\":[\"{stage}/var/lib/rack/home\"]}}]}}\n"
+    );
+    let record = format!("{{\"workdir\":\"{stage}/var/lib/rack/home/work\",\"files\":{{}},\"trusted_at\":1}}\n");
+    for (file, text, mode_bits) in [
+        ("/etc/crew/policy.toml", &policy, 0o640),
+        ("/etc/crew/mode.json", &mode, 0o644),
+        ("/var/lib/crew/daemon-instructions.json", &record, 0o600),
+    ] {
+        fs::write(s.at(file), text).expect("write");
+        fs::set_permissions(s.at(file), fs::Permissions::from_mode(mode_bits)).expect("chmod");
+    }
+    (policy, mode, record)
+}
+
+#[test]
+fn a_migration_rewrites_the_old_paths_in_the_owner_files_in_one_run() {
+    let s = System::new("paths");
+    let (code, out) = s.install(&[]);
+    assert_eq!(code, Some(0), "{out}");
+    let (policy, mode, record) = old_owner_files(&s);
+    s.make_old();
+    let stage = s.root.display().to_string();
+    let new_policy = policy
+        .replace(
+            &format!("workdir = '{stage}/var/lib/rack/home/work'"),
+            &format!("workdir = '{stage}/var/lib/crew/home/work'"),
+        )
+        .replace(
+            &format!("\"{stage}/var/lib/rack/home\", #"),
+            &format!("\"{stage}/var/lib/crew/home\", #"),
+        )
+        .replace(
+            &format!("\"{stage}/var/lib/rack/home/cache\"]"),
+            &format!("\"{stage}/var/lib/crew/home/cache\"]"),
+        )
+        // Any string value is rewritten, a description too; comments and '/var/lib/racket' stay.
+        .replace("cache in /var/lib/rack\"", "cache in /var/lib/crew\"");
+    assert_ne!(new_policy, policy);
+
+    let (code, out) = s.install(&["--dry-run"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("would: rewrite the paths from before the rename") && out.contains("made again"),
+        "{out}"
+    );
+    assert!(s.at("/etc/rack/policy.toml").is_file(), "a dry run changed something");
+
+    // Cut short before anything moved: the next run finishes it, rewrite included.
+    fs::write(s.dir.join("fail-usermod"), "").expect("fail");
+    let (code, out) = s.install(&[]);
+    assert_ne!(code, Some(0), "{out}");
+    assert_eq!(
+        fs::read_to_string(s.at("/etc/rack/policy.toml")).expect("policy"),
+        policy
+    );
+
+    let (code, out) = s.install(&[]);
+    assert_eq!(code, Some(0), "one run is enough: {out}");
+    let policy_path = s.at("/etc/crew/policy.toml");
+    assert!(
+        out.contains(&format!("rewrote 4 path(s) in {}", policy_path.display())),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&policy_path).expect("policy"), new_policy);
+    let backup = s.at("/etc/crew/policy.toml.before-crew");
+    assert_eq!(fs::read_to_string(&backup).expect("backup"), policy);
+    let bits = |p: &std::path::Path| fs::metadata(p).expect("meta").permissions().mode() & 0o7777;
+    assert_eq!((bits(&policy_path), bits(&backup)), (0o640, 0o640));
+    assert_eq!(
+        fs::read_to_string(s.at("/etc/crew/mode.json")).expect("mode"),
+        mode.replace("/var/lib/rack/home", "/var/lib/crew/home")
+    );
+    assert_eq!(
+        fs::read_to_string(s.at("/etc/crew/mode.json.before-crew")).expect("mode backup"),
+        mode
+    );
+    let sudoers = fs::read_to_string(s.at("/etc/sudoers.d/50-crew-worker")).expect("sudoers");
+    assert!(
+        sudoers.contains(&format!("{stage}/var/lib/crew/home/cache")) && !sudoers.contains("/var/lib/rack/"),
+        "{sudoers}"
+    );
+    let settings = fs::read_to_string(s.at("/etc/crew/worker-settings.json")).expect("settings");
+    assert!(!settings.contains("/var/lib/rack/"), "{settings}");
+    // The trusted instructions stay the owner's to pin again, as the worker.
+    let todo = "sudo -u crew-worker crew daemon --trust-instructions";
+    assert!(
+        out.contains("todo: the daemon's claude child stays held") && out.contains(todo),
+        "{out}"
+    );
+    let moved_record = s.at("/var/lib/crew/daemon-instructions.json");
+    assert_eq!(
+        fs::read_to_string(&moved_record).expect("record"),
+        record,
+        "never re-pinned"
+    );
+
+    let (code, out) = s.install(&["--verify"]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("note: the daemon's claude child stays held") && out.contains(todo),
+        "{out}"
+    );
+    let (code, out) = s.install(&[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(!out.contains("rewrote"), "a second run changes nothing: {out}");
+    assert_eq!(fs::read_to_string(&policy_path).expect("policy"), new_policy);
+    assert_eq!(fs::read_to_string(&backup).expect("backup"), policy);
+
+    // A machine migrated by a version that moved the files without rewriting them: the policy no
+    // longer validates as it is, --verify says why, one run repairs it.
+    fs::copy(&backup, &policy_path).expect("old policy");
+    fs::remove_file(&backup).expect("rm backup");
+    let (code, out) = s.install(&["--verify"]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains(&format!(
+            "drift: 4 path(s) from before the rename in {}",
+            policy_path.display()
+        )),
+        "{out}"
+    );
+    let (code, out) = s.install(&[]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("rewrote 4 path(s)"), "{out}");
+    assert_eq!(fs::read_to_string(&policy_path).expect("policy"), new_policy);
+    assert_eq!(fs::read_to_string(&backup).expect("backup"), policy);
+    let (code, out) = s.install(&["--verify"]);
+    assert_eq!(code, Some(0), "{out}");
+}
+
 #[test]
 fn old_and_new_system_installs_side_by_side_are_refused() {
     let s = System::new("conflict");
@@ -837,6 +990,80 @@ fn a_user_install_from_before_the_rename_is_copied_and_rewired() {
     let gone = r.crew(&["--user", "--uninstall"]);
     assert!(gone.status.success(), "{}", text(&gone));
     assert!(!r.0.join(".local/bin/crew").exists() && fs::symlink_metadata(&alias).is_err());
+}
+
+/// A config directory copied by a version that did not rewrite its paths: `crew install --user`
+/// rewrites them, `--verify` reports them until then, and the trusted instructions stay the owner's.
+#[test]
+fn a_user_install_rewrites_the_old_paths_of_an_earlier_copy() {
+    let r = Root::new("userpaths");
+    let new = r.0.join(".config/crew");
+    fs::create_dir_all(&new).expect("dir");
+    let home = r.0.display().to_string();
+    let policy = format!(
+        "# from {home}/.config/rack\nversion = 1\n[worker]\nworkdir = \"{home}/.config/rack/work\"\n\
+         [profiles.p]\ndescription = \"x\"\nread = [\"{home}/.config/rack/spool\", \"{home}/.config/racket\"]\n"
+    );
+    fs::write(new.join("crew.conf"), "server = \"http://127.0.0.1:7878\"\n").expect("conf");
+    fs::write(new.join("policy.toml"), &policy).expect("policy");
+    fs::set_permissions(new.join("policy.toml"), fs::Permissions::from_mode(0o600)).expect("chmod");
+    let record = format!("{{\"workdir\":\"{home}/.config/rack/work\",\"files\":{{}},\"trusted_at\":1}}");
+    fs::write(new.join("daemon-instructions.json"), &record).expect("record");
+
+    let verify = r.crew(&["--user", "--verify"]);
+    assert!(!verify.status.success(), "{}", text(&verify));
+    assert!(
+        text(&verify).contains("2 path(s) from before the rename"),
+        "{}",
+        text(&verify)
+    );
+    let first = r.crew(&["--user"]);
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(text(&first).contains("rewrote 2 path(s) in"), "{}", text(&first));
+    assert!(
+        text(&first).contains("todo: the daemon's claude child stays held")
+            && text(&first).contains("run crew daemon --trust-instructions"),
+        "{}",
+        text(&first)
+    );
+    let rewritten = fs::read_to_string(new.join("policy.toml")).expect("policy");
+    assert_eq!(
+        rewritten,
+        policy.replace(&format!("\"{home}/.config/rack/"), &format!("\"{home}/.config/crew/"))
+    );
+    assert!(
+        rewritten.starts_with(&format!("# from {home}/.config/rack\n")),
+        "{rewritten}"
+    );
+    assert!(rewritten.contains("/.config/racket"), "{rewritten}");
+    assert_eq!(
+        fs::read_to_string(new.join("policy.toml.before-crew")).expect("backup"),
+        policy
+    );
+    let bits = fs::metadata(new.join("policy.toml"))
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(bits, 0o600);
+    assert_eq!(
+        fs::read_to_string(new.join("daemon-instructions.json")).expect("record"),
+        record,
+        "never re-pinned"
+    );
+    let verify = r.crew(&["--user", "--verify"]);
+    assert!(verify.status.success(), "{}", text(&verify));
+    assert!(
+        text(&verify).contains("note: the daemon's claude child stays held"),
+        "{}",
+        text(&verify)
+    );
+    let again = r.crew(&["--user"]);
+    assert!(
+        again.status.success() && !text(&again).contains("rewrote"),
+        "{}",
+        text(&again)
+    );
 }
 
 #[test]

@@ -87,6 +87,9 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
     if verify {
         refresh(&facts.details, 0o600);
         let drift = install::verify(&install::plan(&facts, Goal::Install), &ctx)?;
+        if let Some(todo) = install::trust_todo(&facts) {
+            crew::outln!("note: {todo}");
+        }
         return report_drift(&drift, "user", "crew install --user");
     }
     let goal = if uninstall {
@@ -198,7 +201,8 @@ fn system(opts: &Opts) -> Result<()> {
     };
     let sudo = grant(opts.value("sudo"), default)?;
     let runner = PathRunner::for_root(root.uid());
-    let facts = SystemFacts::gather(&root, task, sudo, &runner, !opts.flag("no-claude-md"), update_key)?;
+    let claude_md = !opts.flag("no-claude-md");
+    let mut facts = SystemFacts::gather(&root, task, sudo, &runner, claude_md, update_key)?;
     if let Some(refused) = system::refusal(&facts, task, opts.flag("force")) {
         return Err(refused);
     }
@@ -210,17 +214,44 @@ fn system(opts: &Opts) -> Result<()> {
         for note in install::updater_notes(&facts) {
             crew::outln!("note: {note}");
         }
+        if let Some(todo) = install::migration::trust_todo(&facts) {
+            crew::outln!("note: {todo}");
+        }
         return report_drift(&drift, "system", "sudo crew install --system");
     }
     let goal = match task {
         Task::Uninstall { purge } => Goal::Uninstall { purge },
         Task::Install | Task::Verify => Goal::Install,
     };
+    // The policy validates only with the paths it held before the old directories move: the
+    // migration runs first, then the machine is read again and the settings, the sudoers drop-in
+    // and the rest are made from the policy as rewritten, in this same run.
+    let mut skip = 0;
+    if goal == Goal::Install && facts.old.policy_pending && !dry {
+        install::execute(&system::migration_plan(&facts), &mut Real(&ctx))?;
+        let was = facts.old.clone();
+        facts = SystemFacts::gather(&root, task, sudo, &runner, claude_md, update_key)?;
+        // What the migration found still decides the restart and the notes.
+        facts.old.found = was.found;
+        facts.old.sudo = was.sudo;
+        if let Some(refused) = system::refusal(&facts, task, opts.flag("force")) {
+            return Err(refused);
+        }
+        skip = system::migration_plan(&facts).len();
+    }
     let steps = system::plan(&facts, goal);
-    install::precheck(&steps, &ctx)?;
+    let steps = steps.get(skip..).unwrap_or_default();
+    install::precheck(steps, &ctx)?;
     if dry {
-        install::execute(&steps, &mut DryRun(&ctx))?;
-        show_block(&steps);
+        if facts.old.policy_pending {
+            crew::outln!(
+                "note: the policy holds paths from before the rename that the moves make valid: the worker's \
+                 settings and sudoers file below are made from it as it is, and made again with the rewritten \
+                 paths when the install runs"
+            );
+        }
+        install::execute(steps, &mut DryRun(&ctx))?;
+        show_block(steps);
         if goal == Goal::Install {
             crew::outln!("the sudoers file it would install:");
             for line in facts.sudoers_text().lines() {
@@ -235,7 +266,7 @@ fn system(opts: &Opts) -> Result<()> {
         }
         Ok(())
     } else {
-        install::execute(&steps, &mut Real(&ctx))
+        install::execute(steps, &mut Real(&ctx))
     }
 }
 

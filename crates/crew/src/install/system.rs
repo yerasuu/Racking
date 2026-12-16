@@ -18,7 +18,7 @@ use crew::layout::{
     SystemRoot, Trust, WORKER_HOME, parse_install,
 };
 use crew::platform;
-use crew::policy::{self, Policy};
+use crew::policy::Policy;
 
 use super::accounts::Accounts;
 use super::migration::{self, OldInstall};
@@ -80,6 +80,10 @@ pub(crate) struct Places {
 }
 
 impl Places {
+    /// The `--root` prefix of a staged root.
+    pub(crate) fn prefix(&self) -> Option<&Path> {
+        self.prefix.as_deref()
+    }
     pub(crate) fn at(&self, fixed: &str) -> PathBuf {
         match &self.prefix {
             None => PathBuf::from(fixed),
@@ -219,7 +223,7 @@ impl SystemFacts {
         let accounts = Accounts::read(root.prefix());
         // Before a migration has run, the owner's files are still in the old directory.
         let owner_dir = migration::owner_dir(&places);
-        let old = OldInstall::gather(&places, &accounts);
+        let mut old = OldInstall::gather(&places, &accounts);
         // A migration also renames the old group.
         let renames: &[&'static str] = if old.found && task == Task::Install {
             &["groupmod"]
@@ -227,8 +231,14 @@ impl SystemFacts {
             &[]
         };
         let policy_path = owner_dir.join(POLICY_FILE);
-        let loaded = policy::load_optional(&policy_path, &places.state_dir(), &Trust::Root(root.clone()))
-            .map_err(|p| format!("{} has problems: {}", policy_path.display(), p.0.join("; ")));
+        // The policy as this run leaves it: its paths from before the rename rewritten.
+        let (loaded, pending) = migration::load_policy(
+            &policy_path,
+            &places.state_dir(),
+            &Trust::Root(root.clone()),
+            &crew::renamed::system(places.prefix()),
+        );
+        old.policy_pending = pending;
         let environment = (sudo == Sudo::Full).then(|| Layout::this_machine_environment(root));
         let crew_path = std::env::current_exe().map_err(|e| local("cannot find the running crew", e))?;
         let owner_uid = std::env::var("SUDO_UID").ok().and_then(|v| v.parse().ok());
@@ -540,6 +550,21 @@ pub(crate) fn refusal(f: &SystemFacts, task: Task, force: bool) -> Option<CrewEr
     None
 }
 
+/// The first steps of an install plan: the migration from before the rename, then the rewrite of
+/// the paths in the owner's files. `plan` starts with exactly these, so a run that does them first
+/// (`policy_pending`) skips as many steps of the plan it makes afterwards.
+pub(crate) fn migration_plan(f: &SystemFacts) -> Vec<Step> {
+    let prefix = f.prefix_args();
+    let with_prefix = |mut args: Vec<String>| {
+        let mut out = prefix.clone();
+        out.append(&mut args);
+        out
+    };
+    let mut steps = migration::steps(f, &with_prefix);
+    steps.extend(migration::rename_steps(f));
+    steps
+}
+
 /// The steps for `goal`. Pure: the same facts give the same steps.
 pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
     let p = &f.places;
@@ -562,7 +587,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
     }
     match goal {
         Goal::Install => {
-            let mut steps = migration::steps(f, &with_prefix);
+            let mut steps = migration_plan(f);
             steps.extend([
                 Step::Run {
                     program: "groupadd",
@@ -708,6 +733,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
             });
             steps.extend(updater::notes(f).into_iter().map(|text| Step::Note { text }));
             steps.extend(migration::notes(f).into_iter().map(|text| Step::Note { text }));
+            steps.extend(migration::trust_todo(f).map(|text| Step::Note { text }));
             steps
         }
         Goal::Uninstall { purge } => {
