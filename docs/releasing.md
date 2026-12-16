@@ -28,6 +28,6 @@ Stable releases only: `X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` test buil
 ## Not automated
 
 - The server image is not published to a registry; `docs/deploy.md` builds it on the host. The server binary reaches clients through `rack publish` (`docs/updating.md`).
-- Signing: the tag is signed by you; the pipeline checks that it is annotated, not the signature.
+- Signing: the tag is signed by you; the pipeline checks that it is annotated, not the signature. The binaries CI attaches are unsigned: sign them offline with minisign and publish them as described in [signing.md](signing.md).
 - The live part of the modes harness (real Claude Code sessions) costs money and needs a login, so CI does not run it; run `scripts/modes/run.sh` by hand before a release that touches the policy or the hook.
 - Nothing here was run on GitHub yet: the workflows were validated as YAML and the gate script against local tags only.

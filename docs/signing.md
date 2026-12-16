@@ -1,0 +1,87 @@
+# Signing releases
+
+Decision #128: releases are signed **offline by the owner** with [minisign](https://jedisct1.github.io/minisign/) (ed25519). The private key never goes to GitHub or CI. CI builds and publishes **unsigned** binaries; you download them, check CI's checksums, sign them on your own machine and publish binary plus signature to the Racking server.
+
+Status of the first version: the signing side (this page, `scripts/sign-release.sh`, the CI assets) exists. `rack publish --sig FILE.minisig` is being added in a separate change, and the client side (`rack update` verifying a signature against a pinned public key) comes in a later task. Until both land, signatures are produced and checked by you with `minisign` but **no client enforces them yet**.
+
+## 1. Generate the key (once)
+
+```sh
+mkdir -p ~/.minisign && chmod 700 ~/.minisign
+minisign -G -p racking.pub -s ~/.minisign/racking.key     # asks for a password: choose a strong one
+```
+
+`racking.pub` is public: keep a copy where you can find it (the release machine, a password manager, a printed note). The secret key is `~/.minisign/racking.key`, protected by its password.
+
+## 2. Where the private key lives
+
+- Offline: on the owner's machine or a removable drive, not on a server, not on the Racking host, not on a CI runner.
+- Backed up: at least one encrypted copy on separate media. Losing the key means a rotation (section 7), not a recovery.
+- Never in a repository, a GitHub secret, an environment variable or a chat. The workflows reference no signing key.
+- The password is typed into minisign by you. `scripts/sign-release.sh` never reads or prints it.
+
+## 3. Tag and wait for CI
+
+Follow [releasing.md](releasing.md) up to the pushed tag `vX.Y.Z`. `release.yml` runs the gate, builds, and creates the GitHub release with, besides the install archives:
+
+| Asset | Targets |
+|---|---|
+| `rack-TARGET`, `racking-server-TARGET` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` |
+| `racking-mcp-TARGET` | `x86_64-unknown-linux-gnu` |
+| `rack-x86_64-pc-windows-gnu.exe`, `racking-mcp-x86_64-pc-windows-gnu.exe` | `x86_64-pc-windows-gnu` |
+| `SHA256SUMS` | every file above |
+
+The Linux binaries are built through zig for glibc 2.28 and the system loader, as `scripts/build.sh` does; CI checks the interpreter and the glibc symbol versions.
+
+## 4. Download
+
+```sh
+gh release download vX.Y.Z -D release-X.Y.Z
+```
+
+## 5. Verify and sign
+
+```sh
+scripts/sign-release.sh X.Y.Z --pub racking.pub --dry-run     # checks SHA256SUMS, prints the plan, signs nothing
+scripts/sign-release.sh X.Y.Z --pub racking.pub               # signs every binary, verifies every signature
+```
+
+Options: `--dir DIR` (default `./release-X.Y.Z`), `--key FILE` (default `~/.minisign/racking.key`), `--pub FILE` (default `./racking.pub`). The script first runs `sha256sum --check` on `SHA256SUMS` and aborts on any mismatch, then runs `minisign -Sm FILE -s KEY -t "racking X.Y.Z TARGET NAME"` for each binary (minisign prompts for the password), then `minisign -Vm` against the public key, and prints the publish commands. Archives are not signed.
+
+Note what the checksum step proves: that the files you downloaded are the ones the release holds. It does not prove CI built them from the tagged source. Build provenance attestation is not wired yet (a TODO in `release.yml`: it needs a pinned action). For a stronger check, rebuild one binary with `scripts/build.sh` and compare hashes, which is only reproducible on the same toolchain.
+
+## 6. Publish to the server
+
+The script prints, one per artifact:
+
+```sh
+rack publish --target x86_64-unknown-linux-gnu --sig release-X.Y.Z/rack-x86_64-unknown-linux-gnu.minisig release-X.Y.Z/rack-x86_64-unknown-linux-gnu
+```
+
+Run them yourself, or add `--publish` to the script to run them in order, stopping at the first failure. Publishing needs your admin token as before ([updating.md](updating.md)). The `--sig` option may not exist in your `rack` yet; until it does, publish without it and keep the `.minisig` files with the release.
+
+## How clients get the public key
+
+Not implemented yet: a later task adds the client side. The plan is that each machine **pins** `racking.pub` by hand (a file or config entry written by the owner, never fetched from the server or GitHub), and `rack update` refuses a binary whose signature does not verify against it. Until then the key is distributed by you, out of band.
+
+## 7. Rotation and revocation
+
+What the first version does and does not do:
+
+- **Rotation**: generate a new key, sign new releases with it, and reinstall the pinned public key on every machine by hand. Machines still pinning the old key will reject releases signed by the new one; there is no automatic key handover, because an automatic handover signed by a stolen key would defeat the point.
+- **Revocation**: there is no revocation list. If the key is compromised, the answer is to stop trusting it: every machine must replace the pin (which makes the old key's signatures be refused), then you publish new releases signed with the new key. Until a machine is re-pinned, it still trusts the stolen key. Nothing tells machines about the compromise automatically.
+- A lost key (not stolen) is the same operation: new key, re-pin everywhere.
+- Keep a record of which key signed which version.
+
+## What an attacker can and cannot do
+
+Assuming clients verify against a pinned key (the later task); before it, the "cannot" column does not hold for clients.
+
+| Attacker holds | Can | Cannot |
+|---|---|---|
+| The Racking server or its admin token | Replace or delete published binaries and signatures, withhold updates, serve an old signed version (rollback) | Produce a signature that verifies against the pinned key, so a swapped binary is refused |
+| The GitHub repository or release | Change the unsigned CI assets, and the CI workflow itself | Sign them. You catch it only if you compare against a build you trust before signing: signing is your approval of those bytes, so check the checksums and the release page before you sign |
+| The LAN | Read and modify traffic between a machine and the server, block updates | Make a client accept a binary without a valid signature |
+| The offline private key and its password | Sign any binary | Nothing is left: rotate (section 7) |
+
+Not covered: a signed but vulnerable old version can be replayed (no rollback protection in the first version beyond `rack update` installing only newer versions), and a compromised machine that holds the pin.

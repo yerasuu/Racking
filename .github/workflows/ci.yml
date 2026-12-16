@@ -41,6 +41,18 @@ jobs:
         with: { fetch-depth: 0 }
       - run: shellcheck -S warning scripts/*.sh scripts/modes/*.sh scripts/autonomy/*.sh install/install.sh deploy/install.sh deploy/docker/*.sh
       - run: bash -n scripts/release-gate.sh
+      - run: bash -n scripts/sign-release.sh
+      # The signing helper's dry run needs no key and no minisign: it checks SHA256SUMS and prints the commands.
+      - name: sign-release.sh dry run on a fake release
+        run: |
+          d=$(mktemp -d)
+          mkdir "$d/rel"
+          echo bin > "$d/rel/rack-x86_64-unknown-linux-gnu"
+          (cd "$d/rel" && sha256sum -- * > SHA256SUMS)
+          scripts/sign-release.sh 0.0.0 --dir "$d/rel" --dry-run | tee "$d/out"
+          grep -q 'rack publish --target x86_64-unknown-linux-gnu --sig' "$d/out"
+          echo tampered >> "$d/rel/rack-x86_64-unknown-linux-gnu"
+          ! scripts/sign-release.sh 0.0.0 --dir "$d/rel" --dry-run
       # Refuses a tag that does not exist, so it must exit 1 and print each failed check.
       - name: The gate rejects a version that was never prepared
         run: "! scripts/release-gate.sh v99.99.99"
