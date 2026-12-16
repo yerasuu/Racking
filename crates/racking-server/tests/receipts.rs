@@ -107,7 +107,10 @@ fn ids(v: &Value) -> Vec<String> {
 fn whoami_names_the_server_and_its_features() {
     let s = Server::start("");
     let me = s.ok("GET", "/whoami", W1, None);
-    assert_eq!(me["features"], json!(["receipts", "deliveries"]));
+    assert_eq!(
+        me["features"],
+        json!(["receipts", "deliveries", "signatures", "update_notice"])
+    );
     let id = me["server_id"].as_str().expect("server_id");
     assert_eq!(id.len(), 32);
     assert_eq!(s.ok("GET", "/whoami", BOSS, None)["server_id"], id, "one id per server");

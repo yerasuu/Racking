@@ -74,11 +74,22 @@ pub fn latest(client: &Client, target: &str, channel: Channel) -> Result<Availab
     parse_manifest(manifest, target, channel)
 }
 
-/// Whether the origin keeps test builds apart. A service from before the slots
-/// would store a test build over the stable release.
-pub fn has_test_slot(client: &Client) -> Result<bool> {
+/// What the origin can do with a publish, read from the keys its manifest has.
+pub struct Support {
+    /// It keeps test builds apart. A service from before the slots would store a
+    /// test build over the stable release.
+    pub test_slot: bool,
+    /// It stores a minisign signature (`X-Minisig`). A service from before
+    /// signatures would ignore the header and publish the binary unsigned.
+    pub signatures: bool,
+}
+
+pub fn support(client: &Client) -> Result<Support> {
     let manifest: serde_json::Value = client.get("/dist/manifest")?;
-    Ok(manifest.get("prerelease").is_some_and(serde_json::Value::is_object))
+    Ok(Support {
+        test_slot: manifest.get("prerelease").is_some_and(serde_json::Value::is_object),
+        signatures: manifest.get("signed_only").is_some_and(serde_json::Value::is_boolean),
+    })
 }
 
 /// Downloads `release` for `target` into `dest`. The caller checks size and

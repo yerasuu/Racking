@@ -156,8 +156,13 @@ pub(super) static ROUTES: &[Route] = &[
                   id made once per database (a recreated database gets a new one); `features` lists what this \
                   server does beyond the base protocol: `receipts` (the `delivery` object, `GET /overdue`, `POST \
                   /jobs/{id}/close`, `peek` on `GET /jobs/{id}`) and `deliveries` (`GET /deliveries/wait`, `POST \
-                  /jobs/{id}/delivered`, `POST /jobs/{id}/handoff`, for the delivery daemon). A server without the \
-                  key has none of them.",
+                  /jobs/{id}/delivered`, `POST /jobs/{id}/handoff`, for the delivery daemon), `signatures` \
+                  (minisign signatures on published binaries, `X-Minisig`) and `update_notice` (the `update` field). \
+                  A server without the key has none of them. `update` is present only when the request's \
+                  `X-Rack-Version` is older than a `rack` the server holds for the caller's target (`X-Rack-Target`, \
+                  else `X-Rack-Os: windows`): `{\"version\", \"target_known\": true}`; when the target cannot be \
+                  told, `{\"version\", \"target_known\": false, \"targets\": [...]}` with the targets that have a \
+                  newer one. A notice only: the manifest has the size, sha256 and signature.",
         query: &[],
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/whoami",
@@ -396,7 +401,7 @@ pub(super) static ROUTES: &[Route] = &[
                   reads never pass for the agent's. Only jobs stored with receipts, still open and not closed; a page \
                   carries at most 4 MiB of bodies past its first job. Needs the header `X-Rack-Client: daemon`, else \
                   400: a label so an agent does not call it by mistake, not a security boundary (the token is the \
-                  agent's). Works while paused.",
+                  agent's). Works while paused. Carries `update` like `GET /whoami`.",
         query: WAIT_QUERY,
         input: "Header `X-Rack-Client: daemon`.",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" -H 'X-Rack-Client: daemon' \
@@ -579,7 +584,8 @@ pub(super) static ROUTES: &[Route] = &[
         body: BodyKind::None,
         summary: "Like `/inbox`, but blocks until a job past `since` exists or the timeout ends. An empty list \
                   with the same `next` means timeout: call again. It delivers like `/inbox` (`received` and \
-                  `read_at` for the notices, messages and reports it answers) and has no `peek`.",
+                  `read_at` for the notices, messages and reports it answers) and has no `peek`. Carries `update` \
+                  like `GET /whoami`.",
         query: WAIT_QUERY,
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" \"$RACK_URL/inbox/wait?since=0&timeout=25\"",
@@ -658,10 +664,12 @@ pub(super) static ROUTES: &[Route] = &[
         auth: true,
         body: BodyKind::None,
         summary: "The `rack` binaries `rack update` installs: `{\"version\", \"targets\": {<target triple>: \
-                  {\"version\", \"file\", \"size\", \"sha256\"}}, \"prerelease\": {\"version\", \"targets\"}}`. The \
-                  top level lists the stable releases, `prerelease` the test builds (`X.Y.Z-N`, served under \
-                  `/dist/pre/`). Each `version` is the one published last in its slot (null while none is). \
-                  Integrity is the SHA-256 only; nothing is signed.",
+                  {\"version\", \"file\", \"size\", \"sha256\", \"signature\"}}, \"prerelease\": {\"version\", \
+                  \"targets\"}, \"signed_only\"}`. The top level lists the stable releases, `prerelease` the test \
+                  builds (`X.Y.Z-N`, served under `/dist/pre/`). Each `version` is the one published last in its \
+                  slot (null while none is). `signature` is the minisign `.minisig` text the publisher sent, null \
+                  for an unsigned binary; the server checks its shape, not the signature. With `signed_only` \
+                  true, unsigned binaries are neither listed nor served.",
         query: &[],
         input: "",
         example: "curl -s -H \"Authorization: Bearer $RACK_TOKEN\" $RACK_URL/dist/manifest",
@@ -707,7 +715,9 @@ pub(super) static ROUTES: &[Route] = &[
         query: &[],
         input: "Raw body. Headers `X-Sha256` (hex SHA-256 of the body) and `X-Version` (semver without build \
                 metadata, e.g. `0.2.0` or `0.2.0-1`) are required. `target` is one of `x86_64-unknown-linux-gnu`, \
-                `x86_64-pc-windows-gnu`, `aarch64-unknown-linux-gnu`. Limit: 32 MiB.",
+                `x86_64-pc-windows-gnu`, `aarch64-unknown-linux-gnu`. Limit: 32 MiB. Optional `X-Minisig`: the \
+                bytes of the minisign `.minisig` file, hex-encoded, at most 1 KiB decoded, in its 4-line shape \
+                (else 400); required (else 400) when the server config sets `[updates] signed_only`.",
         example: "curl -s -T rack -H \"Authorization: Bearer $RACK_TOKEN\" -H 'X-Version: 0.2.0' \
                   -H \"X-Sha256: $(sha256sum rack | cut -d' ' -f1)\" $RACK_URL/dist/x86_64-unknown-linux-gnu/rack",
         handler: put_dist_file,

@@ -119,8 +119,9 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack install --system [--sudo actions|full] [--dry-run] [--verify] [--uninstall [--purge]] [--force]
             [--root DIR] [--no-claude-md]        as root, Linux: a separate worker user rack-worker, root's
                                                  files in /etc/rack, a system unit and a checked sudoers file
-  rack publish --target TRIPLE [--version V] FILE   admin agents: publish a rack binary (X.Y.Z stable,
-                                                 X.Y.Z-N test build)
+  rack publish --target TRIPLE [--version V] [--sig FILE.minisig] FILE
+                                                 admin agents: publish a rack binary (X.Y.Z stable,
+                                                 X.Y.Z-N test build), with its minisign signature
   rack admin agents | add NAME ROLE | rotate NAME | remove NAME | audit [--limit N] [--before ID]
             | pause | resume              admin agents: manage agents and tokens without a restart,
                                                  read the audit log, pull or release the emergency brake

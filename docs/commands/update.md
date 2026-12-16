@@ -43,4 +43,4 @@ None: there is no MCP tool for it. `racking-mcp` is updated by replacing its bin
 
 ## Security
 
-The binary comes from the Racking server on the LAN and is checked only by its sha256 in the server's manifest; it is not signed. Treat an update you did not expect as suspicious and ask the owner. After an update read `rack guide` again.
+The binary comes from the Racking server on the LAN and is checked only by its sha256 in the server's manifest; a signature the manifest may show is not verified yet ([Signed updates](../updating.md#signed-updates)). Treat an update you did not expect as suspicious and ask the owner. After an update read `rack guide` again.

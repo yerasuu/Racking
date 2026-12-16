@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tiny_http::Request;
 
-use super::{App, Call, Reply, admin, header_in, list_args, ok};
+use super::{App, Call, Reply, admin, header_in, list_args, ok, with_update_notice};
 use crate::error::{ApiError, ApiResult, Code};
 use crate::policy::Role;
 use crate::registry::Caller;
@@ -102,7 +102,7 @@ pub(super) fn deliveries_wait(app: &App, call: &mut Call<'_>) -> ApiResult<Reply
         "server_id": app.store.server_id(),
     });
     body["paused"] = app.is_paused().into();
-    ok(body)
+    ok(with_update_notice(app, call, body))
 }
 
 /// Keeps the agent's daemon shown as present while its long poll blocks.

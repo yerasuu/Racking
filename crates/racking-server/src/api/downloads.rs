@@ -1,6 +1,8 @@
-//! The distribution routes: manifest, download and upload of `rack` builds.
+//! The distribution routes: manifest, download and upload of `rack` builds,
+//! and the update notice other answers carry.
 
 use super::*;
+use crate::types::Minisig;
 
 pub(super) fn dist_manifest(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     call.me()?;
@@ -23,20 +25,97 @@ pub(super) fn dist_target(call: &Call<'_>) -> ApiResult<Target> {
 }
 
 pub(super) fn get_dist_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
-    call.me()?;
-    let target = dist_target(call)?;
-    Ok(Reply::File(app.dist.download(Slot::Stable, target)?))
+    download(app, call, Slot::Stable)
 }
 
 pub(super) fn get_dist_pre_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
-    call.me()?;
+    download(app, call, Slot::Pre)
+}
+
+/// Serves a binary and audits who took which version; a binary not found is not audited.
+fn download(app: &App, call: &Call<'_>, slot: Slot) -> ApiResult<Reply> {
+    let me = call.me()?;
     let target = dist_target(call)?;
-    Ok(Reply::File(app.dist.download(Slot::Pre, target)?))
+    let (file, version) = app.dist.download(slot, target)?;
+    admin::record(
+        app,
+        me.as_str(),
+        "dist.download",
+        Some(&format!("{target} {version}")),
+        "ok",
+    );
+    Ok(Reply::File(file))
+}
+
+/// `X-Minisig`: the `.minisig` file in hex, since a header cannot carry its newlines.
+fn minisig_header(call: &Call<'_>) -> ApiResult<Option<Minisig>> {
+    let Some(hex) = call.header("X-Minisig") else {
+        return Ok(None);
+    };
+    let bad = |why: String| {
+        ApiError::new(
+            Code::BadRequest,
+            format!("X-Minisig: {why}"),
+            "Send the bytes of the .minisig file minisign wrote, hex-encoded (`rack publish --sig FILE` does it).",
+        )
+    };
+    let hex = hex.trim();
+    if hex.len() > Minisig::MAX_BYTES * 2 {
+        return Err(bad(format!("the signature is over {} bytes", Minisig::MAX_BYTES)));
+    }
+    let bytes = decode_hex(hex).ok_or_else(|| bad("not hex".to_owned()))?;
+    Minisig::from_bytes(&bytes).map(Some).map_err(bad)
+}
+
+fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    hex.as_bytes()
+        .chunks(2)
+        .map(|pair| {
+            let digit = |b: u8| char::from(b).to_digit(16);
+            Some((digit(pair[0])? * 16 + digit(pair[1])?) as u8)
+        })
+        .collect()
+}
+
+/// The `update` field of `/whoami` and the long polls (decision #128), present when
+/// the server holds a `rack` newer than the one the caller declares in `X-Rack-Version`.
+/// The target is `X-Rack-Target` when valid; else the only target of its `X-Rack-Os`
+/// (Windows has one); else unknown, and the notice lists the targets that have one.
+/// A missing or invalid header, or a failure to read the slots, means no notice: it
+/// must never fail the answer it rides on.
+fn update_notice(app: &App, call: &Call<'_>) -> Option<Value> {
+    let current: Version = call.header("X-Rack-Version")?.trim().parse().ok()?;
+    let target = call
+        .header("X-Rack-Target")
+        .and_then(|t| t.trim().parse::<Target>().ok())
+        .or_else(|| match call.header("X-Rack-Os").map(str::trim) {
+            Some("windows") => Some(Target::WindowsX86_64),
+            _ => None,
+        });
+    match app.dist.notice(&current, target) {
+        Ok(notice) => notice,
+        Err(e) => {
+            tracing::warn!(target: "racking::dist", error = %e.message, "could not build the update notice");
+            None
+        }
+    }
+}
+
+/// Adds `update` to `body` when there is a notice; absent otherwise, so answers keep their old shape.
+pub(super) fn with_update_notice(app: &App, call: &Call<'_>, mut body: Value) -> Value {
+    if let Some(notice) = update_notice(app, call) {
+        body["update"] = notice;
+    }
+    body
 }
 
 pub(super) fn put_dist_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     let me = call.caller()?;
     if !me.admin {
+        admin::record(app, me.name.as_str(), "dist.publish", None, Code::NotAdmin.as_str());
         return Err(ApiError::new(
             Code::NotAdmin,
             format!("agent {} may not publish rack binaries", me.name),
@@ -70,13 +149,30 @@ pub(super) fn put_dist_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> 
         return Err(dist::too_large());
     }
     let me = me.name.clone();
-    let published = app.dist.publish(target, &version, call.request.as_reader(), &claimed)?;
+    let signature = minisig_header(call);
+    let what = format!(
+        "{target} {} {}",
+        version.as_str(),
+        if matches!(signature, Ok(Some(_))) {
+            "signed"
+        } else {
+            "unsigned"
+        }
+    );
+    let published = signature.and_then(|sig| {
+        app.dist
+            .publish(target, &version, sig.as_ref(), call.request.as_reader(), &claimed)
+    });
+    let outcome = published.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok");
+    admin::record(app, me.as_str(), "dist.publish", Some(&what), outcome);
+    let published = published?;
     tracing::info!(
         target: "racking::dist",
         agent = %me,
         %target,
         version = version.as_str(),
         slot = Slot::of(&version).as_str(),
+        signed = !published["signature"].is_null(),
         "published rack"
     );
     ok(published)

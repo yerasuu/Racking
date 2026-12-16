@@ -39,14 +39,15 @@ fn update_refused(install: Install, check: bool) -> Option<&'static str> {
 }
 
 pub(crate) fn publish(layout: &Layout, args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &["target", "version"], &[])?;
+    let opts = Opts::parse(args, &["target", "version", "sig"], &[])?;
     let [file] = opts.positionals(1, "FILE, the rack binary to publish")? else {
         return Err(RackError::Usage("expected FILE".to_owned()));
     };
     let target = opts
         .value("target")
         .ok_or_else(|| RackError::Usage("--target TRIPLE is required, e.g. x86_64-pc-windows-gnu".to_owned()))?;
-    update::publish(&connect(layout)?, target, opts.value("version"), Path::new(file))
+    let sig = opts.value("sig").map(Path::new);
+    update::publish(&connect(layout)?, target, opts.value("version"), sig, Path::new(file))
 }
 
 #[cfg(test)]

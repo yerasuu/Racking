@@ -54,7 +54,7 @@ pub(super) fn inbox_wait(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     let listing = app
         .store
         .wait(args.deadline, |s| s.inbox(me, args.since, None, args.limit))?;
-    ok(app.listing_json(&listing))
+    ok(with_update_notice(app, call, app.listing_json(&listing)))
 }
 
 pub(super) fn outbox(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {

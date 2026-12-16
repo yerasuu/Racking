@@ -28,7 +28,7 @@ use tiny_http::{Header, Request, Response, ResponseBox};
 
 pub use self::docs::guide;
 use self::docs::help;
-use self::downloads::{dist_manifest, get_dist_file, get_dist_pre_file, put_dist_file};
+use self::downloads::{dist_manifest, get_dist_file, get_dist_pre_file, put_dist_file, with_update_notice};
 use self::jobs::{
     CreateJobBody, accept_job, cancel_job, create_job, get_attachment, get_job, put_attachment, receive_job, reject_job,
 };

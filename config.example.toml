@@ -76,6 +76,13 @@ token = "CHANGE-ME-windows-token"
 # per_agent_bytes = 8589934592     # 8 GiB
 # disk_free_min_bytes = 1073741824 # 1 GiB
 
+# rack binaries for `rack update` (docs/updating.md, Signed updates). With
+# signed_only, a publish without a minisign signature (`rack publish --sig`)
+# is refused with 400, and the manifest lists only signed binaries. The server
+# checks the signature's shape only; it never verifies it.
+# [updates]
+# signed_only = false
+
 # Deadlines after which a job is marked overdue (defaults shown, 1 to 2592000 s).
 # The sender sees it in GET /overdue (`rack overdue`) and may close it (`rack
 # close JOB`); its outbox wait wakes. Jobs stored before receipts never go overdue.

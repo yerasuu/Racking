@@ -41,6 +41,8 @@ struct RawConfig {
     quota: Quota,
     #[serde(default)]
     delivery: Deadlines,
+    #[serde(default)]
+    updates: Updates,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +90,16 @@ pub struct Config {
     pub limits: SenderLimits,
     pub quota: Quota,
     pub delivery: Deadlines,
+    pub updates: Updates,
+}
+
+/// `[updates]`: what the server accepts as a `rack` binary to publish.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Updates {
+    /// Refuse a publish without a minisign signature and list only signed
+    /// binaries in the manifest. Off by default, so existing setups keep working.
+    pub signed_only: bool,
 }
 
 const MIB: u64 = 1024 * 1024;
@@ -338,6 +350,7 @@ impl Config {
             limits: raw.limits,
             quota: raw.quota,
             delivery: raw.delivery,
+            updates: raw.updates,
         })
     }
 }
@@ -590,6 +603,15 @@ mod tests {
         assert!(cfg(&format!("{agents}[limits]\nmax_file_bytes = 0\n")).is_err());
         assert!(cfg(&format!("{agents}[limits]\nupload_chunk_bytes = 10\n")).is_err());
         assert!(cfg(&format!("{agents}[quota]\nper_agent = 10\n")).is_err());
+    }
+
+    #[test]
+    fn updates_signed_only() {
+        let agents = format!("[agents.a]\ntoken = \"{T1}\"\n[agents.b]\ntoken = \"{T2}\"\n");
+        assert!(!cfg(&agents).expect("config").updates.signed_only, "off by default");
+        let c = cfg(&format!("{agents}[updates]\nsigned_only = true\n")).expect("config");
+        assert!(c.updates.signed_only);
+        assert!(cfg(&format!("{agents}[updates]\nsigned = true\n")).is_err());
     }
 
     #[test]

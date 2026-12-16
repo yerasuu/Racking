@@ -1,8 +1,10 @@
 //! `rack update` (and `--check`) installs the newest `rack` the origin
 //! publishes for this build's target; `rack publish` puts one there.
 //!
-//! Integrity rests on the SHA-256 in the origin's manifest, with no signature
-//! (decision #21, option B): whoever controls the origin controls the binary.
+//! Integrity rests on the SHA-256 in the origin's manifest (decision #21,
+//! option B): whoever controls the origin controls the binary. `rack publish
+//! --sig` sends a minisign signature the origin stores and shows (decision #128);
+//! `rack update` does not verify it yet.
 //! What this module does guarantee is that a failed update never leaves the
 //! machine without a working `rack`: the new file is checked (size, hash, and
 //! that it runs and reports the expected version) before it replaces anything.
@@ -27,6 +29,8 @@ use version::Version;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Set by build.rs from Cargo's `TARGET`.
 pub const TARGET: &str = env!("RACK_TARGET");
+/// The largest `.minisig` file `rack publish --sig` sends; the server holds the same bound.
+const SIG_MAX_BYTES: u64 = 1024;
 /// A healthy `rack --version` answers at once; this only bounds a broken binary.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -211,8 +215,9 @@ fn install(c: &Client, release: &Release, exe: &Path, tmp: &Path) -> std::result
 }
 
 /// `rack publish`: uploads `file` as the release for `target`. Without
-/// `version`, the file's own `--version` output names it.
-pub fn publish(c: &Client, target: &str, version: Option<&str>, file: &Path) -> Result<()> {
+/// `version`, the file's own `--version` output names it. `sig` is the
+/// `.minisig` file `minisign -Sm FILE` wrote; the server stores and shows it.
+pub fn publish(c: &Client, target: &str, version: Option<&str>, sig: Option<&Path>, file: &Path) -> Result<()> {
     // The target goes into the URL path; the service checks it against its list of targets.
     if target.is_empty()
         || !target
@@ -230,23 +235,77 @@ pub fn publish(c: &Client, target: &str, version: Option<&str>, file: &Path) -> 
             ))
         })?,
     };
-    // A service from before the test slot stores every upload as the release, so a
-    // test build sent there would reach everyone running a plain `rack update`.
-    if version.is_prerelease() && !origin::has_test_slot(c)? {
-        return Err(RackError::Local(format!(
-            "the server keeps no test builds apart and would publish {version} as the stable release; \
-             update racking-server first, or publish a stable X.Y.Z"
-        )));
+    let sig_hex = sig.map(read_signature).transpose()?.map(|text| hex(text.as_bytes()));
+    if version.is_prerelease() || sig_hex.is_some() {
+        let support = origin::support(c)?;
+        // A service from before the test slot stores every upload as the release, so a
+        // test build sent there would reach everyone running a plain `rack update`.
+        if version.is_prerelease() && !support.test_slot {
+            return Err(RackError::Local(format!(
+                "the server keeps no test builds apart and would publish {version} as the stable release; \
+                 update racking-server first, or publish a stable X.Y.Z"
+            )));
+        }
+        if sig_hex.is_some() && !support.signatures {
+            return Err(RackError::Local(
+                "the server does not store signatures and would publish the binary unsigned; update \
+                 racking-server first, or publish without --sig"
+                    .to_owned(),
+            ));
+        }
     }
     let v = version.to_string();
-    let published: Value = c.put_file(&format!("/dist/{target}/rack"), file, &[("X-Version", &v)])?;
+    let mut headers = vec![("X-Version", v.as_str())];
+    if let Some(sig) = &sig_hex {
+        headers.push(("X-Minisig", sig));
+    }
+    let published: Value = c.put_file(&format!("/dist/{target}/rack"), file, &headers)?;
+    let signed = !published["signature"].is_null();
+    if sig_hex.is_some() && !signed {
+        return Err(RackError::Local(format!(
+            "the server published rack {v} for {target} without the signature; publish it again \
+             with a racking-server that stores signatures"
+        )));
+    }
     rack::outln!(
-        "published rack {v} for {target} in the {} slot: {} bytes, sha256 {}",
+        "published rack {v} for {target} in the {} slot: {} bytes, sha256 {}, {}",
         published["slot"].as_str().unwrap_or("stable"),
         published["size"],
-        published["sha256"].as_str().unwrap_or("?")
+        published["sha256"].as_str().unwrap_or("?"),
+        if signed { "signed" } else { "unsigned" }
     );
     Ok(())
+}
+
+/// Reads a `.minisig` file for `--sig`: at most `SIG_MAX_BYTES`, UTF-8 text with
+/// no control characters but tabs and newlines. The server checks the minisign
+/// shape itself; this catches a wrong file (the binary, a key) before the upload.
+fn read_signature(path: &Path) -> Result<String> {
+    let shown = path.display();
+    let file = fs::File::open(path).map_err(|e| RackError::Local(format!("--sig {shown}: {e}")))?;
+    let mut bytes = Vec::new();
+    file.take(SIG_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| RackError::Local(format!("--sig {shown}: {e}")))?;
+    if bytes.len() as u64 > SIG_MAX_BYTES {
+        return Err(RackError::Usage(format!(
+            "--sig {shown} is over {SIG_MAX_BYTES} bytes: pass the .minisig file `minisign -Sm FILE` wrote"
+        )));
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) if !text.is_empty() && !text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') => Ok(text),
+        _ => Err(RackError::Usage(format!(
+            "--sig {shown} is not text: pass the .minisig file `minisign -Sm FILE` wrote"
+        ))),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
 }
 
 pub fn print_version() {
@@ -346,6 +405,38 @@ fn one_line(e: &RackError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_files_are_bounded_text() {
+        let dir = std::env::temp_dir().join(format!("rack-sig-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let minisig = include_str!("../../../../testdata/test.minisig");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).expect("write");
+            path
+        };
+        let good = write("good.minisig", minisig.as_bytes());
+        assert_eq!(read_signature(&good).ok().as_deref(), Some(minisig));
+        assert_eq!(hex(b"\n\xff"), "0aff");
+
+        let big = write("big.minisig", &[b'a'; 1025]);
+        assert!(matches!(read_signature(&big), Err(RackError::Usage(m)) if m.contains("over 1024 bytes")));
+        let at_limit = write("limit.minisig", &[b'a'; 1024]);
+        assert!(
+            read_signature(&at_limit).is_ok(),
+            "the bound is inclusive; the server judges the shape"
+        );
+        let binary = write("rack", b"\x7fELF\x02\x01\x01\x00");
+        assert!(matches!(read_signature(&binary), Err(RackError::Usage(m)) if m.contains("not text")));
+        let crlf = write("crlf.minisig", minisig.replace('\n', "\r\n").as_bytes());
+        assert!(matches!(read_signature(&crlf), Err(RackError::Usage(_))));
+        let empty = write("empty.minisig", b"");
+        assert!(matches!(read_signature(&empty), Err(RackError::Usage(_))));
+        assert!(matches!(read_signature(&dir.join("missing")), Err(RackError::Local(_))));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reported_version_lines() {

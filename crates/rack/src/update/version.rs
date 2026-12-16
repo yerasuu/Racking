@@ -167,10 +167,16 @@ mod tests {
             match expect {
                 "ok" => assert_eq!(v(s).to_string(), s),
                 "bad" => assert!(s.parse::<Version>().is_err(), "{s}"),
+                "lt" => {
+                    let (a, b) = s
+                        .split_once(' ')
+                        .unwrap_or_else(|| panic!("lt needs two versions: {s}"));
+                    assert!(v(a) < v(b) && v(b) > v(a), "{s}");
+                }
                 other => panic!("unknown case `{other}`"),
             }
             cases += 1;
         }
-        assert!(cases > 20, "the table was read");
+        assert!(cases > 40, "the table was read");
     }
 }

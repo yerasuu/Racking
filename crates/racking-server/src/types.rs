@@ -304,6 +304,92 @@ impl Version {
     pub fn has_build(&self) -> bool {
         self.0.contains('+')
     }
+
+    /// SemVer precedence (item 11): build metadata is ignored and a pre-release
+    /// sorts below its release. Only the update notice orders versions on the
+    /// server; `rack update` keeps its own order and both follow `testdata/versions.txt`.
+    pub fn precedence(&self, other: &Version) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+
+    /// The parts precedence compares. The text passed `from_str`, so every core
+    /// number fits a `u64` and every all-digit identifier is a number.
+    fn key(&self) -> (Vec<u64>, bool, Vec<PreIdent<'_>>) {
+        let rest = self.0.split_once('+').map_or(self.0.as_str(), |(v, _)| v);
+        let (core, pre) = rest.split_once('-').map_or((rest, None), |(c, p)| (c, Some(p)));
+        let core = core.split('.').map(|n| n.parse().unwrap_or(0)).collect();
+        let idents = pre.map_or_else(Vec::new, |p| {
+            p.split('.')
+                .map(|id| id.parse().map_or(PreIdent::Alpha(id), PreIdent::Num))
+                .collect()
+        });
+        (core, pre.is_none(), idents)
+    }
+}
+
+/// One pre-release identifier. Numbers are declared first so they sort below
+/// alphanumeric identifiers, as SemVer item 11.4.3 asks.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum PreIdent<'a> {
+    Num(u64),
+    Alpha(&'a str),
+}
+
+/// The text of a minisign detached signature (a `.minisig` file), checked for
+/// its shape only: `untrusted comment: ...`, a base64 signature line,
+/// `trusted comment: ...` and a base64 global signature, at most `MAX_BYTES`.
+/// The server stores and shows it; verifying it is the client's job.
+pub struct Minisig(String);
+
+impl Minisig {
+    pub const MAX_BYTES: usize = 1024;
+    /// base64 of the algorithm (2 bytes), the key id (8) and the Ed25519 signature (64).
+    const SIG_CHARS: usize = 100;
+    /// base64 of the Ed25519 global signature over the signature and the trusted comment.
+    const GLOBAL_CHARS: usize = 88;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Checks raw bytes, as they arrive hex-decoded from `X-Minisig`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > Self::MAX_BYTES {
+            return Err(format!("the signature is over {} bytes", Self::MAX_BYTES));
+        }
+        let text = std::str::from_utf8(bytes).map_err(|_| "the signature is not UTF-8 text".to_owned())?;
+        // minisign separates the fields of its trusted comment with a tab.
+        if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+            return Err("the signature has control characters (only tabs and \\n line ends)".to_owned());
+        }
+        let base64 = |line: &str, chars: usize| {
+            let body = line.trim_end_matches('=');
+            line.len() == chars
+                && line.len() - body.len() <= 2
+                && body
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        };
+        let lines: Vec<&str> = text.strip_suffix('\n').unwrap_or(text).split('\n').collect();
+        let ok = match lines.as_slice() {
+            [untrusted, sig, trusted, global] => {
+                untrusted.starts_with("untrusted comment:")
+                    && base64(sig, Self::SIG_CHARS)
+                    && trusted.starts_with("trusted comment:")
+                    && base64(global, Self::GLOBAL_CHARS)
+            }
+            _ => false,
+        };
+        if ok {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(
+                "not a minisign signature: expected the 4 lines `untrusted comment: ...`, the signature in \
+                 base64, `trusted comment: ...` and the global signature in base64"
+                    .to_owned(),
+            )
+        }
+    }
 }
 
 impl FromStr for Version {
@@ -580,6 +666,7 @@ pub fn truncate(s: &str, max: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
 
     #[test]
     fn content_ranges_follow_rfc_9110() {
@@ -661,6 +748,7 @@ mod tests {
     #[test]
     fn versions() {
         // The same table as rack's update::version tests, so both parsers accept the same grammar.
+        let parse = |v: &str| v.parse::<Version>().unwrap_or_else(|e| panic!("{e}"));
         let mut cases = 0;
         for line in include_str!("../../../testdata/versions.txt").lines() {
             let Some((expect, v)) = line.split_once(' ').filter(|_| !line.starts_with('#')) else {
@@ -670,16 +758,53 @@ mod tests {
             match expect {
                 "ok" => assert!(v.parse::<Version>().is_ok(), "{v}"),
                 "bad" => assert!(v.parse::<Version>().is_err(), "{v}"),
+                "lt" => {
+                    let (a, b) = v
+                        .split_once(' ')
+                        .unwrap_or_else(|| panic!("lt needs two versions: {v}"));
+                    let (a, b) = (parse(a), parse(b));
+                    assert_eq!(a.precedence(&b), Ordering::Less, "{v}");
+                    assert_eq!(b.precedence(&a), Ordering::Greater, "{v}");
+                }
                 other => panic!("unknown case `{other}`"),
             }
             cases += 1;
         }
-        assert!(cases > 20, "the table was read");
-        let parse = |v: &str| v.parse::<Version>().unwrap_or_else(|e| panic!("{e}"));
+        assert!(cases > 40, "the table was read");
+        assert_eq!(parse("1.0.0+a").precedence(&parse("1.0.0+b")), Ordering::Equal);
         assert!(parse("0.1.4-1").is_prerelease());
         assert!(!parse("0.1.4").is_prerelease());
         assert!(!parse("0.1.4+a-b").is_prerelease());
         assert!(parse("0.1.4+a-b").has_build() && !parse("0.1.4-1").has_build());
+    }
+
+    /// A signature in the shape `minisign -Sm` writes, shared with the other tests.
+    const MINISIG: &str = include_str!("../../../testdata/test.minisig");
+
+    #[test]
+    fn minisig_shape() {
+        let sig = Minisig::from_bytes(MINISIG.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(sig.as_str(), MINISIG);
+        assert!(
+            Minisig::from_bytes(MINISIG.trim_end().as_bytes()).is_ok(),
+            "the last newline is optional"
+        );
+
+        let bad = |text: &str| Minisig::from_bytes(text.as_bytes()).is_err();
+        assert!(bad(""));
+        assert!(bad(&MINISIG.replace('\n', "\r\n")), "CR is not allowed");
+        assert!(bad(&MINISIG.replace("untrusted comment:", "comment:")));
+        assert!(bad(&MINISIG.replace("trusted comment: ", "note: ")));
+        assert!(bad(&MINISIG.replace("RUQf6", "RUQf*")), "not base64");
+        assert!(bad(&MINISIG.replace("RUQf6", "RUQf")), "wrong length");
+        assert!(bad(&format!("{MINISIG}extra\n")), "a fifth line");
+        assert!(
+            bad(&MINISIG.replace("test.txt", "test\u{1b}.txt")),
+            "an escape character"
+        );
+        assert!(Minisig::from_bytes(&[0xff, 0xfe]).is_err(), "not UTF-8");
+        let long = MINISIG.replace("test.txt", &"x".repeat(Minisig::MAX_BYTES));
+        assert!(Minisig::from_bytes(long.as_bytes()).is_err_and(|e| e.contains("over 1024")));
     }
 
     #[test]

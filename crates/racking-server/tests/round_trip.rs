@@ -340,7 +340,10 @@ fn dist_publish_and_download() {
     let empty = json!({"version": null, "targets": {}});
     assert_eq!(
         (status, m),
-        (200, json!({"version": null, "targets": {}, "prerelease": empty}))
+        (
+            200,
+            json!({"version": null, "targets": {}, "prerelease": empty, "signed_only": false})
+        )
     );
     let (status, err) = s.call("GET", "/dist/manifest", None, None);
     assert_eq!((status, err["error"]["code"].as_str()), (401, Some("no_token")));
@@ -389,7 +392,7 @@ fn dist_publish_and_download() {
     assert_eq!(m["version"], "0.2.1", "the top version is the last published");
     assert_eq!(
         m["targets"]["x86_64-unknown-linux-gnu"],
-        json!({"version": "0.2.0", "file": "rack", "size": linux_rack.len(), "sha256": sha(linux_rack)})
+        json!({"version": "0.2.0", "file": "rack", "size": linux_rack.len(), "sha256": sha(linux_rack), "signature": null})
     );
     assert_eq!(m["targets"]["x86_64-pc-windows-gnu"]["file"], "rack.exe");
 
@@ -467,7 +470,7 @@ fn dist_prerelease_slot() {
 
     let (status, m) = s.call("GET", "/dist/manifest", Some(WINDOWS), None);
     assert_eq!(status, 200);
-    let entry = |v: &str, body: &[u8]| json!({"version": v, "file": "rack", "size": body.len(), "sha256": sha(body)});
+    let entry = |v: &str, body: &[u8]| json!({"version": v, "file": "rack", "size": body.len(), "sha256": sha(body), "signature": null});
     assert_eq!(m["version"], "0.1.3");
     assert_eq!(m["targets"]["x86_64-unknown-linux-gnu"], entry("0.1.3", stable));
     assert_eq!(

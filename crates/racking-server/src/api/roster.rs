@@ -5,7 +5,7 @@ use super::*;
 pub(super) fn whoami(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     let me = call.caller()?;
     let rules = app.store.upload_rules();
-    ok(json!({
+    let body = json!({
         "agent": me.name.as_str(),
         "role": me.role.as_str(),
         "roles_enforced": app.send_rules.enforced(),
@@ -39,12 +39,13 @@ pub(super) fn whoami(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
         "version": env!("CARGO_PKG_VERSION"),
         "server_id": app.store.server_id(),
         "features": FEATURES,
-    }))
+    });
+    ok(with_update_notice(app, call, body))
 }
 
 /// What `GET /whoami` says this server does beyond the base protocol, for clients to check
 /// before they rely on it.
-pub(super) const FEATURES: &[&str] = &["receipts", "deliveries"];
+pub(super) const FEATURES: &[&str] = &["receipts", "deliveries", "signatures", "update_notice"];
 
 pub(super) fn agents(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     call.me()?;

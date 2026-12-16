@@ -168,7 +168,7 @@ pub fn start_with_clock(config: &Config, clock: Clock) -> Result<Running, String
         .with_open_job_limit(config.limits.open_jobs_per_sender)
         .with_upload_rules(store::UploadRules::new(&config.limits, &config.quota))
         .with_receipts(clock.clone(), config.delivery.into());
-    let dist = dist::Dist::open(&config.data_dir)?;
+    let dist = dist::Dist::open(&config.data_dir, config.updates)?;
     let app = Arc::new(api::App::new(config, store, dist, clock)?);
     if config.public_bind {
         tracing::warn!(

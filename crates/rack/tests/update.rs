@@ -284,4 +284,60 @@ fn publish_then_update_replaces_and_failures_keep_the_old_binary() {
         fs::read(&stable).expect("read stable")
     );
     assert_eq!(files_in(&env.root.join("bin")), ["rack"], "no temp file left");
+
+    // --sig sends the .minisig file; the server stores it and says so. It is not verified yet.
+    let sig = env.root.join("rack-stable.minisig");
+    fs::write(&sig, include_str!("../../../testdata/test.minisig")).expect("sig");
+    let publish_signed = |sig: &Path| {
+        env.run(
+            real,
+            LINUX,
+            &[
+                "publish",
+                "--target",
+                TARGET,
+                "--version",
+                "99.2.0",
+                "--sig",
+                &sig.display().to_string(),
+                &stable.display().to_string(),
+            ],
+        )
+    };
+    let out = publish_signed(&sig);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim_end().ends_with(", signed"),
+        "{}",
+        text(&out)
+    );
+    // A file that is not a signature is refused before anything is sent.
+    let out = publish_signed(&stable);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "the server refuses the shape: {}",
+        text(&out)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("X-Minisig"),
+        "{}",
+        text(&out)
+    );
+    let big = env.root.join("big.minisig");
+    fs::write(&big, [b'a'; 1025]).expect("big");
+    let out = publish_signed(&big);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("over 1024 bytes"),
+        "{}",
+        text(&out)
+    );
+    // The installed copy is now a script; ask the real rack.
+    let out = env.run(real, WINDOWS, &["update", "--check"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("available 99.2.0: update available"),
+        "the signed release is listed like any other: {}",
+        text(&out)
+    );
 }
