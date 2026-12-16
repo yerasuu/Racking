@@ -125,13 +125,14 @@ impl Store {
             return Err(not_yours(&start));
         }
         let root = JobId::new(conn.query_row(ROOT_SQL, [id.get()], |row| row.get(0))?);
-        let omitted: u64 = conn.query_row(
+        let omitted: i64 = conn.query_row(
             &format!(
                 "{TREE} SELECT count(*) FROM jobs JOIN tree ON id = tid WHERE from_agent <> ?2 AND to_agent <> ?2"
             ),
             params![root.get(), me.as_str()],
             |row| row.get(0),
         )?;
+        let omitted = u64::try_from(omitted).unwrap_or(0);
         let columns = match query.view {
             View::Full => JOB_COLUMNS,
             View::Summary | View::Preview => SUMMARY_COLUMNS,
