@@ -157,7 +157,9 @@ impl Env {
         let mut cmd = Command::new("sh");
         cmd.args([
             "-c",
-            "(\"$0\" daemon --trust-instructions >\"$1\" 2>&1; echo $? >\"$2.tmp\"; mv \"$2.tmp\" \"$2\") &",
+            // The subshell waits for this shell to exit ($$ is still the outer shell's pid inside it) so
+            // the daemon never starts while an ancestor of this test run is still its parent.
+            "(while kill -0 $$ 2>/dev/null; do sleep 0.01; done; \"$0\" daemon --trust-instructions >\"$1\" 2>&1; echo $? >\"$2.tmp\"; mv \"$2.tmp\" \"$2\") &",
             env!("CARGO_BIN_EXE_crew"),
         ])
         .arg(&out)

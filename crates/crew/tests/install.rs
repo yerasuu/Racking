@@ -769,14 +769,25 @@ fn the_old_name_is_an_alias_that_never_migrates_an_update_probe() {
     let run = |name: &str| {
         let exe = dir.join(name);
         fs::copy(env!("CARGO_BIN_EXE_crew"), &exe).expect("copy");
-        let out = Command::new(&exe)
-            .arg("--version")
-            .env("HOME", dir.join("home"))
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("CREW_CONFIG")
-            .env_remove("RACK_CONFIG")
-            .output()
-            .expect("run");
+        // A parallel test that forks while this file is still open for writing makes the first exec fail
+        // with "text file busy"; the file is complete, so trying again is enough.
+        let mut tries = 0;
+        let out = loop {
+            let attempt = Command::new(&exe)
+                .arg("--version")
+                .env("HOME", dir.join("home"))
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("CREW_CONFIG")
+                .env_remove("RACK_CONFIG")
+                .output();
+            match attempt {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                other => break other.expect("run"),
+            }
+        };
         fs::remove_file(&exe).expect("rm");
         out
     };
