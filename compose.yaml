@@ -1,14 +1,14 @@
 # docker compose up -d   (see docs/deploy.md)
 #
-# Default: Racking only, published on RACKING_BIND_IP (default 127.0.0.1).
+# Default: Crewwire only, published on CREWWIRE_BIND_IP (default 127.0.0.1).
 # Behind Traefik with TLS (off by default; copy config/traefik-dynamic.yml.example
 # to config/traefik-dynamic.yml and edit it, set ACME_EMAIL):
 #   docker compose -f compose.yaml -f compose.traefik.yaml --profile traefik up -d
-# The second file removes the host port of `racking`, so only Traefik is exposed.
+# The second file removes the host port of `crewwire`, so only Traefik is exposed.
 services:
-  racking:
+  crewwire:
     build: .
-    image: racking-server:local
+    image: crewwire-server:local
     restart: unless-stopped
     # The server handles SIGTERM: it stops accepting, lets requests in flight
     # finish (shutdown_grace_secs, default 10) and checkpoints SQLite. `init: true`
@@ -30,10 +30,11 @@ services:
     # The only thing that decides who can reach the server over the network is
     # the address Docker publishes this port on (the server inside the
     # container accepts any peer, see config/server.example.toml). Default:
-    # this machine. For the LAN set RACKING_BIND_IP=192.168.1.20 (shell or
-    # .env file). Never 0.0.0.0 or a public address.
+    # this machine. For the LAN set CREWWIRE_BIND_IP=192.168.1.20 (shell or
+    # .env file; the old RACKING_BIND_IP is still read for one release). Never
+    # 0.0.0.0 or a public address.
     ports:
-      - "${RACKING_BIND_IP:-127.0.0.1}:7878:7878"
+      - "${CREWWIRE_BIND_IP:-${RACKING_BIND_IP:-127.0.0.1}}:7878:7878"
     # Alternative on Linux, only for real peer addresses in the server log:
     # remove `ports:`, set `bind` in server.toml to the LAN address, and
     # uncomment:
@@ -48,7 +49,7 @@ services:
     profiles: ["traefik"]
     image: traefik:v3.6.25
     restart: unless-stopped
-    depends_on: [racking]
+    depends_on: [crewwire]
     # No Docker socket: routes come from config/traefik-dynamic.yml (file
     # provider), so Traefik cannot reach the Docker API. See docs/deploy.md.
     command:
@@ -65,7 +66,7 @@ services:
       - --entryPoints.websecure.transport.respondingTimeouts.idleTimeout=120s
       # TLS-ALPN challenge: needs port 443 only; port 80 just redirects.
       - --certificatesResolvers.le.acme.tlsChallenge=true
-      - --certificatesResolvers.le.acme.email=${ACME_EMAIL:-webmaster@racking.invalid}
+      - --certificatesResolvers.le.acme.email=${ACME_EMAIL:-webmaster@crewwire.invalid}
       - --certificatesResolvers.le.acme.storage=/acme/acme.json
       - --log.level=INFO
     ports:
@@ -83,5 +84,7 @@ services:
         max-file: "3"
 
 volumes:
+  # The name from before the rename to crewwire (decision #135), kept so an existing server keeps its
+  # database (racking.db) and attachments.
   racking-data:
   traefik-acme:

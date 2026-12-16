@@ -1,0 +1,38 @@
+[package]
+name = "crewwire-cli"
+description = "Command-line client for a Crewwire server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The library keeps the short name `crew::`; the binary is the `crew` command.
+[lib]
+name = "crew"
+path = "src/lib.rs"
+
+[[bin]]
+name = "crew"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "3", default-features = false, features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# Same version and features as crewwire-server, so the lockfile gains no new crate.
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+# Verifies the owner's minisign signatures of updates (decision #128): verify only, no dependencies.
+minisign-verify = "=0.3.0"
+
+# The daemon's SIGTERM and SIGINT handler (platform::shutdown_flag), with no `unsafe` of crew's own.
+# Same version and features as crewwire-server, so the lockfile gains no new crate.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.5"
+
+[dev-dependencies]
+crewwire-server = { path = "../crewwire-server" }
+
+[lints]
+workspace = true

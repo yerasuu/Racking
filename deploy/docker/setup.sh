@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Set up racking-server in Docker on this Raspberry Pi from the unpacked bundle (deploy/README.md). Run it here.
+# Set up crewwire-server in Docker on this Raspberry Pi from the unpacked bundle (deploy/README.md). Run it here.
 #
 #   ./setup.sh --ip LAN_ADDRESS [--subnet CIDR] [--main NAME] [--dry-run]
 #   ./setup.sh --show-token NAME
@@ -8,14 +8,14 @@
 #
 # - writes config/server.toml (mode 600) with fresh random tokens, only if it does not exist: the main agent
 #   (--main NAME, default linux; role main, admin) and two placeholder workers (ops, spare) that are not meant to be
-#   used: workers join by pairing (`rack link NAME --role worker` on main). The tokens are never printed;
+#   used: workers join by pairing (`crew link NAME --role worker` on main). The tokens are never printed;
 #   --show-token NAME prints one, on request only, for the machine that becomes main
-# - writes .env with RACKING_BIND_IP=LAN_ADDRESS (the only thing that decides who can reach the port)
+# - writes .env with CREWWIRE_BIND_IP=LAN_ADDRESS (the only thing that decides who can reach the port)
 # - docker compose up -d --build from the prebuilt binary, waits for the healthcheck and for GET /help
 # - refuses an address that is not private (10/8, 172.16/12, 192.168/16), checks that Docker published the port on
 #   that address only, and prints the DOCKER-USER rule that limits it to --subnet (default: the /24 of --ip)
 # - --backup DIR: stops the server briefly (the database of a running server is never copied), archives the
-#   racking-data volume to DIR/racking-data-DATE.tgz and DIR/server-DATE.toml, starts it again
+#   racking-data volume (its name from before the rename, kept with the data) to DIR/crewwire-data-DATE.tgz and DIR/server-DATE.toml, starts it again
 # Safe to run again. Update = unpack a newer bundle over this directory and run it again: config, .env, data stay.
 # Nothing is opened to the Internet: do not forward the port.
 set -euo pipefail
@@ -70,30 +70,30 @@ fi
 if [ "$action" = backup ]; then
   stamp=$(date +%Y%m%d-%H%M%S)
   if [ "$dry" = 1 ]; then
-    echo "[dry-run] would stop racking, tar the racking-data volume to $backup/racking-data-$stamp.tgz, copy"
-    echo "[dry-run] config/server.toml to $backup/server-$stamp.toml (mode 600), and start racking again"
+    echo "[dry-run] would stop crewwire, tar the racking-data volume to $backup/crewwire-data-$stamp.tgz, copy"
+    echo "[dry-run] config/server.toml to $backup/server-$stamp.toml (mode 600), and start crewwire again"
     exit 0
   fi
   need_docker
   mkdir -p "$backup"
   backup=$(cd "$backup" && pwd)
   # The restart also happens when the archive fails.
-  trap 'docker compose start racking >/dev/null' EXIT
-  docker compose stop racking
+  trap 'docker compose start crewwire >/dev/null' EXIT
+  docker compose stop crewwire
   docker run --rm -v racking-data:/data:ro -v "$backup":/backup debian:bookworm-slim \
-    tar czf "/backup/racking-data-$stamp.tgz" -C /data .
+    tar czf "/backup/crewwire-data-$stamp.tgz" -C /data .
   if [ -e config/server.toml ]; then
     # config/server.toml belongs to uid 10001 after setup: read it through a throwaway root container.
     docker run --rm --user 0 -v "$PWD/config:/c:ro" -v "$backup":/backup debian:bookworm-slim \
       sh -c "cp /c/server.toml /backup/server-$stamp.toml && chown $(id -u):$(id -g) /backup/server-$stamp.toml && chmod 600 /backup/server-$stamp.toml"
   fi
-  echo "backup in $backup: racking-data-$stamp.tgz, server-$stamp.toml (holds the tokens: keep it private, off the SD card)"
+  echo "backup in $backup: crewwire-data-$stamp.tgz, server-$stamp.toml (holds the tokens: keep it private, off the SD card)"
   exit 0
 fi
 
 if [ "$action" = status ] || [ "$action" = logs ]; then
   need_docker
-  if [ "$action" = status ]; then docker compose ps; else docker compose logs --tail 100 -f racking; fi
+  if [ "$action" = status ]; then docker compose ps; else docker compose logs --tail 100 -f crewwire; fi
   exit 0
 fi
 
@@ -110,11 +110,11 @@ private=0
 [ "$o1" = 10 ] && private=1
 [ "$o1" = 192 ] && [ "$o2" = 168 ] && private=1
 [ "$o1" = 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ] && private=1
-[ "$private" = 1 ] || { echo "--ip must be a private LAN address (10/8, 172.16/12, 192.168/16): Racking is for the local network only" >&2; exit 2; }
+[ "$private" = 1 ] || { echo "--ip must be a private LAN address (10/8, 172.16/12, 192.168/16): Crewwire is for the local network only" >&2; exit 2; }
 [ -z "$subnet" ] || [[ $subnet =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || { echo "--subnet must be a CIDR such as 192.168.1.0/24" >&2; exit 2; }
 [ -n "$subnet" ] || subnet="${ip%.*}.0/24"   # the /24 of the address unless --subnet says otherwise
 
-for f in racking-server Dockerfile compose.yaml; do
+for f in crewwire-server Dockerfile compose.yaml; do
   [ -e "$f" ] || { echo "$f is missing: run this from the unpacked bundle" >&2; exit 1; }
 done
 
@@ -137,7 +137,7 @@ if [ -e config/server.toml ]; then
     echo "  token = \"...\""
     echo "  role = \"main\""
     echo "  admin = true"
-    echo "then restart the server (docker compose restart racking)."
+    echo "then restart the server (docker compose restart crewwire)."
   fi
 elif [ "$dry" = 1 ]; then
   echo "[dry-run] would write config/server.toml (mode 600) with main agent $main (role main, admin) and placeholder workers ops, spare, fresh tokens"
@@ -148,7 +148,7 @@ else
     cat <<'TOML'
 # Written by setup.sh. The main agent is a file agent with admin = true: only file agents are linked with everyone and can
 # be admin. ops and spare satisfy the "at least two agents" rule and give the worker role a home;
-# other machines join with `rack link NAME --role worker` on main and `rack join CODE` on the worker.
+# other machines join with `crew link NAME --role worker` on main and `crew join CODE` on the worker.
 bind = "0.0.0.0:7878"
 allow_public_bind = true
 allow_from = ["0.0.0.0/0", "::/0"]
@@ -166,14 +166,21 @@ TOML
 fi
 
 if [ "$dry" = 1 ]; then
-  echo "[dry-run] would write .env with RACKING_BIND_IP=$ip"
+  echo "[dry-run] would write .env with CREWWIRE_BIND_IP=$ip"
 else
-  ( umask 077; printf 'RACKING_BIND_IP=%s\n' "$ip" >.env )
+  ( umask 077; printf 'CREWWIRE_BIND_IP=%s\n' "$ip" >.env )
 fi
 
 # The container runs as uid 10001 and cannot read a 600 file owned by the host user: build first, then give
 # config/server.toml to that uid with a throwaway root container (no sudo needed), then start.
 run docker compose build
+# A bundle from before the rename to crewwire ran as the compose project `racking`, which holds the port: it is
+# taken down (its containers only; the racking-data volume, which this project uses too, stays).
+if [ "$dry" = 1 ]; then
+  echo "[dry-run] would take down the old compose project racking if it exists (its volume stays)"
+elif [ -n "$(docker compose -p racking ps -aq 2>/dev/null)" ]; then
+  docker compose -p racking down
+fi
 run docker run --rm --user 0 --entrypoint chown -v "$PWD/config:/c" "$(docker compose config --images | head -n1)" 10001:10001 /c/server.toml
 run docker compose up -d
 
@@ -183,10 +190,10 @@ if [ "$dry" = 0 ]; then
     if curl -fsS "http://$ip:7878/help" >/dev/null 2>&1; then
       echo "up: http://$ip:7878"
       docker compose ps
-      published=$(docker compose port racking 7878 2>/dev/null || true)
+      published=$(docker compose port crewwire 7878 2>/dev/null || true)
       case $published in
         "$ip:7878") echo "published only on $published" ;;
-        *) echo "WARNING: Docker published the port on '$published', not on $ip:7878: fix RACKING_BIND_IP in .env and run again" >&2; exit 1 ;;
+        *) echo "WARNING: Docker published the port on '$published', not on $ip:7878: fix CREWWIRE_BIND_IP in .env and run again" >&2; exit 1 ;;
       esac
       break
     fi
@@ -208,12 +215,12 @@ it persistent with your distribution's tool, e.g. iptables-persistent):
 Check from a machine outside $subnet that http://$ip:7878/help does not answer. Never forward the port in the router.
 
 Next:
-  1. On the machine that becomes main ($main), give it its token (it asks on that terminal, or reads RACK_TOKEN):
+  1. On the machine that becomes main ($main), give it its token (it asks on that terminal, or reads CREW_TOKEN):
        on this machine:  ./setup.sh --show-token $main      (prints a secret; copy it to that machine, not to a chat)
        on main:          scripts/lan/client-linux.sh --server http://$ip:7878 --token     (Windows: client-windows.ps1 -Token)
-     This writes rack.conf (url and token, mode 600). Without a checkout, write ~/.config/rack/rack.conf by hand (mode 600):
+     This writes crew.conf (url and token, mode 600). Without a checkout, write ~/.config/crew/crew.conf by hand (mode 600):
        url = "http://$ip:7878"  and  token = "THE-TOKEN"
-  2. For each worker, on main:  rack link NAME --role worker      (prints a code)
-     on that worker:            rack join CODE --server http://$ip:7878
-     (racking-server invite is only the bootstrap of a server whose file has no main agent.)
+  2. For each worker, on main:  crew link NAME --role worker      (prints a code)
+     on that worker:            crew join CODE --server http://$ip:7878
+     (crewwire-server invite is only the bootstrap of a server whose file has no main agent.)
 FW

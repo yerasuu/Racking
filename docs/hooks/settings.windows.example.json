@@ -6,13 +6,13 @@
           {
             "type": "command",
             "shell": "powershell",
-            "command": "rack session register --pid (Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId",
+            "command": "crew session register --pid (Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId",
             "timeout": 10
           },
           {
             "type": "command",
             "shell": "powershell",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$env:APPDATA\\rack\\hooks\\wake.ps1\"",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$env:APPDATA\\crew\\hooks\\wake.ps1\"",
             "asyncRewake": true,
             "timeout": 3600
           }
@@ -25,14 +25,14 @@
           {
             "type": "command",
             "shell": "powershell",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$env:APPDATA\\rack\\hooks\\wake.ps1\"",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$env:APPDATA\\crew\\hooks\\wake.ps1\"",
             "asyncRewake": true,
             "timeout": 3600
           },
           {
             "type": "command",
             "shell": "powershell",
-            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$env:APPDATA\\rack\\hooks\\stop-guard.ps1\"",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File \"$env:APPDATA\\crew\\hooks\\stop-guard.ps1\"",
             "timeout": 30
           }
         ]
@@ -44,7 +44,7 @@
           {
             "type": "command",
             "shell": "powershell",
-            "command": "rack session unregister --pid (Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId",
+            "command": "crew session unregister --pid (Get-CimInstance Win32_Process -Filter \"ProcessId=$PID\").ParentProcessId",
             "timeout": 10
           }
         ]

@@ -1,5 +1,5 @@
-# Racking server configuration. Copy it outside the repository, fill in real
-# tokens and start with: racking-server --config /path/to/racking.toml
+# Crewwire server configuration. Copy it outside the repository, fill in real
+# tokens and start with: crewwire-server --config /path/to/crewwire.toml
 # The server refuses tokens shorter than 24 chars or still containing CHANGE-ME.
 # Generate one with: openssl rand -hex 32
 
@@ -30,10 +30,10 @@ bind = "127.0.0.1:7878"
 # shutdown_grace_secs = 10
 
 # SQLite database and attachment files live here.
-data_dir = "/var/lib/racking"
+data_dir = "/var/lib/crewwire"
 
 # One section per agent; the section name is the agent name ([a-z0-9][a-z0-9-]{0,31}).
-# `admin = true` lets that agent publish rack binaries for `rack update`
+# `admin = true` lets that agent publish crew binaries for `crew update`
 # (PUT /dist/...); it is false when left out. Give it to one agent at most.
 # `role` is "main" (at most one agent: the one the owner talks to; a task it
 # sends carries the owner's delegated authority) or "worker" (the default;
@@ -61,7 +61,7 @@ token = "CHANGE-ME-windows-token"
 #                            # recipients (unread, unfinished, or unanswered); 0 turns it off
 # jobs_per_minute = 60       # jobs of any kind one sender creates per minute
 # Attachment sizes. One plain upload carries 64 MiB; bigger files go in
-# resumable chunks (rack attach does it) up to max_file_bytes (at most 16 GiB).
+# resumable chunks (crew attach does it) up to max_file_bytes (at most 16 GiB).
 # max_file_bytes = 2147483648      # 2 GiB per file
 # max_job_bytes = 4294967296       # 4 GiB of files per job
 # upload_chunk_bytes = 8388608     # 8 MiB per chunk request
@@ -76,15 +76,15 @@ token = "CHANGE-ME-windows-token"
 # per_agent_bytes = 8589934592     # 8 GiB
 # disk_free_min_bytes = 1073741824 # 1 GiB
 
-# rack binaries for `rack update` (docs/updating.md, Signed updates). With
-# signed_only, a publish without a minisign signature (`rack publish --sig`)
+# crew binaries for `crew update` (docs/updating.md, Signed updates). With
+# signed_only, a publish without a minisign signature (`crew publish --sig`)
 # is refused with 400, and the manifest lists only signed binaries. The server
 # checks the signature's shape only; it never verifies it.
 # [updates]
 # signed_only = false
 
 # Deadlines after which a job is marked overdue (defaults shown, 1 to 2592000 s).
-# The sender sees it in GET /overdue (`rack overdue`) and may close it (`rack
+# The sender sees it in GET /overdue (`crew overdue`) and may close it (`crew
 # close JOB`); its outbox wait wakes. Jobs stored before receipts never go overdue.
 # [delivery]
 # read_secs = 900        # a task, notice, message or report still unread

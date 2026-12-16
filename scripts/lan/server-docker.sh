@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Set up racking-server in Docker on one LAN machine (a Raspberry Pi 5, say). Run it there, from a checkout.
+# Set up crewwire-server in Docker on one LAN machine (a Raspberry Pi 5, say). Run it there, from a checkout.
 #
 #   scripts/lan/server-docker.sh --ip LAN_ADDRESS [--subnet CIDR] [--main NAME] [--dry-run]
 #   scripts/lan/server-docker.sh --show-token NAME
 #
 # - writes config/server.toml (mode 600) with fresh random tokens, only if it does not exist: the main agent
 #   (--main NAME, default linux; role main, admin) and two placeholder workers (ops, spare) that are not meant to be
-#   used: workers join by pairing (`rack link NAME --role worker` on main). The tokens are never printed;
+#   used: workers join by pairing (`crew link NAME --role worker` on main). The tokens are never printed;
 #   --show-token NAME prints one, on request only, for the machine that becomes main
-# - writes .env with RACKING_BIND_IP=LAN_ADDRESS (the only thing that decides who can reach the port)
-# - docker compose up -d --build, waits for the healthcheck and for GET /help
+# - writes .env with CREWWIRE_BIND_IP=LAN_ADDRESS (the only thing that decides who can reach the port)
+# - docker compose up -d --build (removing the old `racking` container of the same project), waits for the healthcheck and for GET /help
 # - refuses an address that is not private (10/8, 172.16/12, 192.168/16), then checks that Docker published the
 #   port on that address only, and prints the firewall rules that limit it to --subnet (default: the /24 of --ip)
 # Safe to run again. Nothing is opened to the Internet: do not forward the port (docs/deploy.md).
@@ -64,7 +64,7 @@ private=0
 [ "$o1" = 10 ] && private=1
 [ "$o1" = 192 ] && [ "$o2" = 168 ] && private=1
 [ "$o1" = 172 ] && [ "$o2" -ge 16 ] && [ "$o2" -le 31 ] && private=1
-[ "$private" = 1 ] || { echo "--ip must be a private LAN address (10/8, 172.16/12, 192.168/16): Racking is for the local network only" >&2; exit 2; }
+[ "$private" = 1 ] || { echo "--ip must be a private LAN address (10/8, 172.16/12, 192.168/16): Crewwire is for the local network only" >&2; exit 2; }
 [ -z "$subnet" ] || [[ $subnet =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || { echo "--subnet must be a CIDR such as 192.168.1.0/24" >&2; exit 2; }
 [ -n "$subnet" ] || subnet="${ip%.*}.0/24"   # the /24 of the address unless --subnet says otherwise
 
@@ -80,7 +80,7 @@ if [ -e config/server.toml ]; then
     echo "  token = \"...\""
     echo "  role = \"main\""
     echo "  admin = true"
-    echo "then restart the server (docker compose restart racking)."
+    echo "then restart the server (docker compose restart crewwire)."
   fi
 elif [ "$dry" = 1 ]; then
   echo "[dry-run] would write config/server.toml (mode 600) with main agent $main (role main, admin) and placeholder workers ops, spare, fresh tokens"
@@ -91,7 +91,7 @@ else
     cat <<'TOML'
 # Written by scripts/lan/server-docker.sh. The main agent is a file agent with admin = true: only file agents are linked with everyone and can
 # be admin. ops and spare satisfy the "at least two agents" rule and give the worker role a home;
-# other machines join with `rack link NAME --role worker` on main and `rack join CODE` on the worker.
+# other machines join with `crew link NAME --role worker` on main and `crew join CODE` on the worker.
 bind = "0.0.0.0:7878"
 allow_public_bind = true
 allow_from = ["0.0.0.0/0", "::/0"]
@@ -109,16 +109,17 @@ TOML
 fi
 
 if [ "$dry" = 1 ]; then
-  echo "[dry-run] would write .env with RACKING_BIND_IP=$ip"
+  echo "[dry-run] would write .env with CREWWIRE_BIND_IP=$ip"
 else
-  ( umask 077; printf 'RACKING_BIND_IP=%s\n' "$ip" >.env )
+  ( umask 077; printf 'CREWWIRE_BIND_IP=%s\n' "$ip" >.env )
 fi
 
 # The container runs as uid 10001 and cannot read a 600 file owned by the host user: build first, then give
 # config/server.toml to that uid with a throwaway root container (no sudo needed), then start.
 run docker compose build
 run docker run --rm --user 0 --entrypoint chown -v "$PWD/config:/c" "$(docker compose config --images | head -n1)" 10001:10001 /c/server.toml
-run docker compose up -d
+# --remove-orphans: the service was `racking` before the rename to crewwire; its old container holds the port.
+run docker compose up -d --remove-orphans
 
 if [ "$dry" = 0 ]; then
   echo -n "waiting for the server "
@@ -126,10 +127,10 @@ if [ "$dry" = 0 ]; then
     if curl -fsS "http://$ip:7878/help" >/dev/null 2>&1; then
       echo "up: http://$ip:7878"
       docker compose ps
-      published=$(docker compose port racking 7878 2>/dev/null || true)
+      published=$(docker compose port crewwire 7878 2>/dev/null || true)
       case $published in
         "$ip:7878") echo "published only on $published" ;;
-        *) echo "WARNING: Docker published the port on '$published', not on $ip:7878: fix RACKING_BIND_IP in .env and run again" >&2; exit 1 ;;
+        *) echo "WARNING: Docker published the port on '$published', not on $ip:7878: fix CREWWIRE_BIND_IP in .env and run again" >&2; exit 1 ;;
       esac
       cat <<FW
 
@@ -141,14 +142,14 @@ FW
       cat <<NEXT
 
 Next:
-  1. On the machine that becomes main ($main), give it its token (it asks on that terminal, or reads RACK_TOKEN):
+  1. On the machine that becomes main ($main), give it its token (it asks on that terminal, or reads CREW_TOKEN):
        on this machine:  scripts/lan/server-docker.sh --show-token $main      (prints a secret; copy it to that machine, not to a chat)
        on main:          scripts/lan/client-linux.sh --server http://$ip:7878 --token     (Windows: client-windows.ps1 -Token)
-     This writes rack.conf (url and token, mode 600). Without a checkout, write ~/.config/rack/rack.conf by hand (mode 600):
+     This writes crew.conf (url and token, mode 600). Without a checkout, write ~/.config/crew/crew.conf by hand (mode 600):
        url = "http://$ip:7878"  and  token = "THE-TOKEN"
-  2. For each worker, on main:  rack link NAME --role worker      (prints a code)
-     on that worker:            rack join CODE --server http://$ip:7878
-     (racking-server invite is only the bootstrap of a server whose file has no main agent.)
+  2. For each worker, on main:  crew link NAME --role worker      (prints a code)
+     on that worker:            crew join CODE --server http://$ip:7878
+     (crewwire-server invite is only the bootstrap of a server whose file has no main agent.)
 See docs/setup-lan.md.
 NEXT
       exit 0
@@ -157,6 +158,6 @@ NEXT
     sleep 2
   done
   echo
-  echo "the server did not answer on http://$ip:7878/help; see: docker compose logs racking" >&2
+  echo "the server did not answer on http://$ip:7878/help; see: docker compose logs crewwire" >&2
   exit 1
 fi

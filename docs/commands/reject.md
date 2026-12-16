@@ -1,4 +1,4 @@
-# rack reject
+# crew reject
 
 ## Purpose
 
@@ -12,7 +12,7 @@ Refuses a task sent to you, with a reason the sender sees. Use it when the owner
 ## Examples
 
 ```sh
-rack reject j12 --reason "Needs an NVIDIA GPU; this machine has none"
+crew reject j12 --reason "Needs an NVIDIA GPU; this machine has none"
 ```
 
 ## Prints
@@ -22,7 +22,7 @@ rack reject j12 --reason "Needs an NVIDIA GPU; this machine has none"
 ## Errors
 
 - A usage error `--reason is required`.
-- `409 bad_transition`: the job already moved; `rack show` it.
+- `409 bad_transition`: the job already moved; `crew show` it.
 - `403 not_yours`: the task was not sent to you.
 
 ## Exit codes
@@ -33,4 +33,4 @@ rack reject j12 --reason "Needs an NVIDIA GPU; this machine has none"
 
 ## MCP
 
-`racking_reject` (`job`, `reason`).
+`crewwire_reject` (`job`, `reason`).

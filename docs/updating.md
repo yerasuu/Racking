@@ -1,35 +1,35 @@
-# Updating rack
+# Updating crew
 
-The server doubles as the place `rack` updates itself from, and `racking-mcp` with it. One agent, marked `admin = true` in the server config, publishes a release build per program and platform:
+The server doubles as the place `crew` updates itself from, and `crewwire-mcp` with it. One agent, marked `admin = true` in the server config, publishes a release build per program and platform:
 
 ```sh
-rack publish --target x86_64-unknown-linux-gnu target/release/rack        # version read from `rack --version`
-rack publish --target x86_64-pc-windows-gnu --version 0.2.0 \
-  target/x86_64-pc-windows-gnu/release/rack.exe                           # not runnable here: say the version
-rack publish --target x86_64-unknown-linux-gnu --program racking-mcp target/release/racking-mcp
-rack publish --target x86_64-pc-windows-gnu --program racking-mcp --version 0.2.0 \
-  target/x86_64-pc-windows-gnu/release/racking-mcp.exe
+crew publish --target x86_64-unknown-linux-gnu target/release/crew        # version read from `crew --version`
+crew publish --target x86_64-pc-windows-gnu --version 0.2.0 \
+  target/x86_64-pc-windows-gnu/release/crew.exe                           # not runnable here: say the version
+crew publish --target x86_64-unknown-linux-gnu --program crewwire-mcp target/release/crewwire-mcp
+crew publish --target x86_64-pc-windows-gnu --program crewwire-mcp --version 0.2.0 \
+  target/x86_64-pc-windows-gnu/release/crewwire-mcp.exe
 ```
 
-The two programs are separate artifacts (task #138): each has its own slots, checksum, signature and audit lines, and publishing one never touches the other. `--program` defaults to `rack`; the file name is never used to guess it, only to print a note when it says the other program.
+The two programs are separate artifacts (task #138): each has its own slots, checksum, signature and audit lines, and publishing one never touches the other. `--program` defaults to `crew`; the file name is never used to guess it, only to print a note when it says the other program.
 
 Every machine then runs, with its own token:
 
 ```sh
-rack update --check     # rack 0.1.0 (x86_64-pc-windows-gnu), available 0.2.0: update available, run `rack update`
-rack update             # rack updated 0.1.0 -> 0.2.0, then racking-mcp updated 0.1.0 -> 0.2.0; ...
-rack --version
+crew update --check     # crew 0.1.0 (x86_64-pc-windows-gnu), available 0.2.0: update available, run `crew update`
+crew update             # crew updated 0.1.0 -> 0.2.0, then crewwire-mcp updated 0.1.0 -> 0.2.0; ...
+crew --version
 ```
 
-Versions are `X.Y.Z` for stable releases and `X.Y.Z-N` for test builds of the coming `X.Y.Z`, ordered by [SemVer](https://semver.org/spec/v2.0.0.html) precedence (`0.1.4-1 < 0.1.4-2 < 0.1.4`). The server keeps one of each per platform and `rack publish` puts a binary in the slot its version names, so publishing a test build never replaces the stable release. `rack update` installs stable releases only; `rack update --pre` takes the newer of the two (`rack update --check --pre` prints one line per channel). A machine on `0.1.4-1` moves to `0.1.4` with a plain `rack update` once it is published.
+Versions are `X.Y.Z` for stable releases and `X.Y.Z-N` for test builds of the coming `X.Y.Z`, ordered by [SemVer](https://semver.org/spec/v2.0.0.html) precedence (`0.1.4-1 < 0.1.4-2 < 0.1.4`). The server keeps one of each per platform and `crew publish` puts a binary in the slot its version names, so publishing a test build never replaces the stable release. `crew update` installs stable releases only; `crew update --pre` takes the newer of the two (`crew update --check --pre` prints one line per channel). A machine on `0.1.4-1` moves to `0.1.4` with a plain `crew update` once it is published.
 
-`rack update` installs only a newer version, checks the size and SHA-256 from the server's manifest and, with the owner's key pinned, the owner's signature (below), and runs the new binary with `--version` before it replaces itself; if anything fails it keeps the current binary and says why. On Windows the previous binary is left as `rack.old` next to `rack.exe` and removed by the next update.
+`crew update` installs only a newer version, checks the size and SHA-256 from the server's manifest and, with the owner's key pinned, the owner's signature (below), and runs the new binary with `--version` before it replaces itself; if anything fails it keeps the current binary and says why. On Windows the previous binary is left as `crew.old` next to `crew.exe` and removed by the next update.
 
-Then it does the same for the `racking-mcp` installed next to `rack` (where `rack install` puts it): newer than the version that `racking-mcp --version` reports, size and SHA-256 checked, the new file must print `racking-mcp <version>`, the old one kept on any failure (`racking-mcp.old` on Windows). A failed `rack` update stops before `racking-mcp`; a failed `racking-mcp` update leaves `rack` updated and exits 1. If the server publishes no `racking-mcp` for the platform, or the machine has none next to `rack`, or the installed one does not tell its version, `racking-mcp` is left alone and the output says so. **MCP servers already running keep the old binary** (Unix keeps the replaced file mapped; Windows runs the renamed `racking-mcp.old`) until their client starts them again: restart Claude Code, or reconnect the MCP server, after an update. `rack update --check` adds a `racking-mcp` line only when it differs from `rack` (another installed version, or another version on offer). The SHA-256 guards against a broken transfer, not against a compromised server or admin token; the owner's signature, checked against a key pinned on the machine (below), closes that gap. See [docs/protocol.md](protocol.md#distribution-of-rack).
+Then it does the same for the `crewwire-mcp` installed next to `crew` (where `crew install` puts it): newer than the version that `crewwire-mcp --version` reports, size and SHA-256 checked, the new file must print `crewwire-mcp <version>`, the old one kept on any failure (`crewwire-mcp.old` on Windows). A failed `crew` update stops before `crewwire-mcp`; a failed `crewwire-mcp` update leaves `crew` updated and exits 1. If the server publishes no `crewwire-mcp` for the platform, or the machine has none next to `crew`, or the installed one does not tell its version, `crewwire-mcp` is left alone and the output says so. **MCP servers already running keep the old binary** (Unix keeps the replaced file mapped; Windows runs the renamed `crewwire-mcp.old`) until their client starts them again: restart Claude Code, or reconnect the MCP server, after an update. `crew update --check` adds a `crewwire-mcp` line only when it differs from `crew` (another installed version, or another version on offer). The SHA-256 guards against a broken transfer, not against a compromised server or admin token; the owner's signature, checked against a key pinned on the machine (below), closes that gap. See [docs/protocol.md](protocol.md#distribution-of-crew).
 
 ## Update notice
 
-When the server holds a `rack` newer than the version a client declares in `X-Rack-Version` (the notice is about `rack` only; `racking-mcp` follows it with `rack update`), `GET /whoami`, `GET /inbox/wait` and `GET /deliveries/wait` add `"update": {"version": "0.3.0", "target_known": true}`. The target is the client's `X-Rack-Target` header when it sends one (`rack` and `racking-mcp` send their build's target triple since signed updates, task #130), else `windows` from `X-Rack-Os` (one Windows target); otherwise `target_known` is false and `targets` lists the targets that have a newer build. Only the stable slot counts, plus the test slot for a client that itself runs a test build. It is a notice: no path, hash or signature. The size, SHA-256 and signature come from `GET /dist/manifest`, which needs a token like every route. By default nothing is installed because of it; a user install's `rack daemon` applies it when the owner opted in (below, Automatic updates).
+When the server holds a `crew` newer than the version a client declares in `X-Crew-Version` (the notice is about `crew` only; `crewwire-mcp` follows it with `crew update`), `GET /whoami`, `GET /inbox/wait` and `GET /deliveries/wait` add `"update": {"version": "0.3.0", "target_known": true}`. The target is the client's `X-Crew-Target` header when it sends one (`crew` and `crewwire-mcp` send their build's target triple since signed updates, task #130), else `windows` from `X-Crew-Os` (one Windows target); otherwise `target_known` is false and `targets` lists the targets that have a newer build. Only the stable slot counts, plus the test slot for a client that itself runs a test build. It is a notice: no path, hash or signature. The size, SHA-256 and signature come from `GET /dist/manifest`, which needs a token like every route. By default nothing is installed because of it; a user install's `crew daemon` applies it when the owner opted in (below, Automatic updates).
 
 ## Signed updates
 
@@ -38,27 +38,27 @@ Decision #128: a binary carries a [minisign](https://jedisct1.github.io/minisign
 The flow, on the owner's machine (not the server, and not through an agent's tools):
 
 ```sh
-minisign -G -p racking.pub -s ~/.minisign/racking.key       # once: the key pair; keep the secret key offline, protected by its password
+minisign -G -p crewwire.pub -s ~/.minisign/crewwire.key       # once: the key pair; keep the secret key offline, protected by its password
 cargo build --release
-minisign -Sm target/release/rack -s ~/.minisign/racking.key -t "racking 0.3.0 x86_64-unknown-linux-gnu rack"
-rack publish --target x86_64-unknown-linux-gnu --sig target/release/rack.minisig target/release/rack
+minisign -Sm target/release/crew -s ~/.minisign/crewwire.key -t "crewwire 0.3.0 x86_64-unknown-linux-gnu crew"
+crew publish --target x86_64-unknown-linux-gnu --sig target/release/crew.minisig target/release/crew
 ```
 
-`scripts/sign-release.sh` does the signing for a whole release ([signing.md](signing.md)). `racking-mcp` is signed the same way and published with `--program racking-mcp --sig racking-mcp.minisig`; its signature shows under `programs.racking-mcp` in the manifest. `GET /dist/manifest` shows the `.minisig` text in the target's `signature` field (`null` for an unsigned binary).
+`scripts/sign-release.sh` does the signing for a whole release ([signing.md](signing.md)). `crewwire-mcp` is signed the same way and published with `--program crewwire-mcp --sig crewwire-mcp.minisig`; its signature shows under `programs.crewwire-mcp` in the manifest. `GET /dist/manifest` shows the `.minisig` text in the target's `signature` field (`null` for an unsigned binary).
 
 On every machine, once, with the owner's public key (copied out of band: a USB stick, a password manager; never from the server):
 
 ```sh
-rack update --set-key racking.pub     # writes ~/.config/rack/update.pub, mode 600
-rack update --show-key                # update key 95546C2D8A39262F (...)
+crew update --set-key crewwire.pub     # writes ~/.config/crew/update.pub, mode 600
+crew update --show-key                # update key 95546C2D8A39262F (...)
 ```
 
-In a system install the key is root's `/etc/rack/update.pub`, root:root 644, which `sudo rack install --system --update-key racking.pub` puts there (it checks the file is a minisign public key, and installs the root updater with it: below, [System installs](#system-installs)); `rack update --set-key` refuses to write it there, and `rack update --show-key` shows it.
+In a system install the key is root's `/etc/crew/update.pub`, root:root 644, which `sudo crew install --system --update-key crewwire.pub` puts there (it checks the file is a minisign public key, and installs the root updater with it: below, [System installs](#system-installs)); `crew update --set-key` refuses to write it there, and `crew update --show-key` shows it.
 
 Who checks what:
 
 - **The server** checks only the shape of the signature (at most 1 KiB of text, the four lines `untrusted comment: ...`, the signature in base64, `trusted comment: ...`, the global signature in base64) and stores it in the slot's `meta.json` next to the binary. It never holds the public or the secret key and never verifies anything. Publishing stays admin-only, and a publish replaces the slot as before, signature included: a binary published without `--sig` leaves its slot unsigned.
-- **`rack update`**, with a key pinned, verifies each binary before anything runs it: the signature over the downloaded bytes with the pinned key (legacy, non-prehashed signatures are refused), and the trusted comment, which the signature covers: in the release script's form `racking VERSION TARGET PROGRAM` it must name the version the manifest offers (and this machine's target and the program); a comment in another form binds the bytes only. An unsigned binary is refused, unless rack.conf sets `require_signature = false` under `[update]` (installed with a warning). Anything refused keeps the old binary, says why and exits 1. Without a key it checks the SHA-256 only and prints one warning, unless the server is `signed_only` or rack.conf sets `require_signature = true`: then it refuses until a key is pinned.
+- **`crew update`**, with a key pinned, verifies each binary before anything runs it: the signature over the downloaded bytes with the pinned key (legacy, non-prehashed signatures are refused), and the trusted comment, which the signature covers: in the release script's form `crewwire VERSION TARGET PROGRAM` it must name the version the manifest offers (and this machine's target and the program); a comment in another form binds the bytes only. An unsigned binary is refused, unless crew.conf sets `require_signature = false` under `[update]` (installed with a warning). Anything refused keeps the old binary, says why and exits 1. Without a key it checks the SHA-256 only and prints one warning, unless the server is `signed_only` or crew.conf sets `require_signature = true`: then it refuses until a key is pinned.
 - **The owner** keeps the secret key, is the only one who can sign, and pins the public key on each machine.
 
 What a compromised server, admin token or LAN can and cannot do to a machine that pins the key:
@@ -76,11 +76,11 @@ signed_only = true
 
 Then a publish without `--sig` gets `400`, for both programs, and the manifest lists (and the server serves) only signed binaries, so an unsigned binary published earlier disappears from it until it is published again with a signature. It is off by default so existing setups keep working. Clients see it as `signed_only` in the manifest and refuse to update without a pinned key.
 
-Every publish (with its result, signed or not) and every download (agent, program, target, version) is written to the audit log (`rack admin audit`), e.g. `racking-mcp x86_64-unknown-linux-gnu 0.2.0 signed`.
+Every publish (with its result, signed or not) and every download (agent, program, target, version) is written to the audit log (`crew admin audit`), e.g. `crewwire-mcp x86_64-unknown-linux-gnu 0.2.0 signed`.
 
 ## Automatic updates
 
-The update notice (above) can be applied by `rack daemon` on its own, in a user install, when the owner opts in in rack.conf:
+The update notice (above) can be applied by `crew daemon` on its own, in a user install, when the owner opts in in crew.conf:
 
 ```toml
 [update]
@@ -88,22 +88,54 @@ auto = true    # off by default
 pre = false    # test builds only with true
 ```
 
-It needs the owner's key pinned and installs only what that key signed (`require_signature` cannot loosen it), only a version newer than the running one, never while the daemon's `claude` child runs a turn, and at most once an hour, a failed attempt included. After replacing `rack` (and the `racking-mcp` next to it) it drains as on SIGTERM, without losing spooled jobs or the current turn, and the new binary takes over: systemd restarts it (exit 10 and `Restart=on-failure`), or it replaces itself with `exec` when no service manager runs it. A system install's daemon never replaces root's binaries; it asks root's updater instead (next section). Details: [rack daemon, Updates](commands/daemon.md#updates).
+It needs the owner's key pinned and installs only what that key signed (`require_signature` cannot loosen it), only a version newer than the running one, never while the daemon's `claude` child runs a turn, and at most once an hour, a failed attempt included. After replacing `crew` (and the `crewwire-mcp` next to it) it drains as on SIGTERM, without losing spooled jobs or the current turn, and the new binary takes over: systemd restarts it (exit 10 and `Restart=on-failure`), or it replaces itself with `exec` when no service manager runs it. A system install's daemon never replaces root's binaries; it asks root's updater instead (next section). Details: [crew daemon, Updates](commands/daemon.md#updates).
 
 ## System installs
 
-Task #131 (decision #128, the owner's choice: a root service that applies only what is signed). In a system install the binaries are root's (`/usr/local/bin/rack` and `racking-mcp`) and the daemon runs as the worker `rack-worker`, which can never replace them. A server-requested update still reaches the machine through a small root updater, installed by `sudo rack install --system --update-key racking.pub` and only with a key:
+Task #131 (decision #128, the owner's choice: a root service that applies only what is signed). In a system install the binaries are root's (`/usr/local/bin/crew` and `crewwire-mcp`) and the daemon runs as the worker `crew-worker`, which can never replace them. A server-requested update still reaches the machine through a small root updater, installed by `sudo crew install --system --update-key crewwire.pub` and only with a key:
 
-1. **The worker asks.** The worker's daemon, under the same rules as a user install (`[update] auto = true` in `/etc/rack/rack.conf`, a version strictly newer than its own, never during a turn of its `claude` child, at most once an hour) and only for a stable release, writes `/var/lib/rack/update-request.json` (its own file, mode 600, atomically) holding `{"version": "0.3.0", "requested_at": 1797336000}` and nothing else: no URL, path or hash. Then it **keeps working**.
-2. **systemd starts root's updater.** `rack-update.path` (`PathChanged=/var/lib/rack/update-request.json`) starts `rack-update.service`, a hardened oneshot unit that runs `/usr/local/bin/rack root-update` as root.
-3. **Root decides on its own files.** The request is a hint. Root reads it only through a checked descriptor walk (refused when it is a link, has other hard links, is not `rack-worker`'s or is over 1 KiB, or does not parse as exactly those two fields), and goes on only when the requested version is newer than the installed `rack`, is a stable release, root's `rack.conf` has `[update] auto = true`, and the backoff allows it: at most one update per 10 minutes, nothing for an hour after a failed attempt (root's record `/var/lib/rack-update/state.json`, root:root 644 in a root:root 755 directory the worker cannot write).
-4. **Root checks and installs.** With `rack update`'s own machinery, in its root mode: the manifest from the server in root's `rack.conf` (the same file and agent the daemon uses); the pinned `/etc/rack/update.pub` required (root-owned, not writable by group or others) and a valid signature always, whatever `require_signature` says; size, SHA-256, signature and trusted comment checked; the release must be newer than the installed one and not older than the requested one; the new binary's `--version` runs as `rack-worker` (no supplementary groups, empty environment), never as root; then `rack` and `racking-mcp` are replaced atomically by a rename in `/usr/local/bin` (root:root 755), the previous ones kept as `rack.old` and `racking-mcp.old` until the next update. The new `rack guide --refresh` rewrites `/etc/rack/agent-guide.md`.
-5. **Root restarts the daemon** with `systemctl restart rack-daemon.service`: the daemon drains through its SIGTERM path (the running turn may finish; `KillMode=mixed`, `TimeoutStopSec=120`), spooled jobs stay in the spool, and systemd starts the new binary. Then root removes the request.
+1. **The worker asks.** The worker's daemon, under the same rules as a user install (`[update] auto = true` in `/etc/crew/crew.conf`, a version strictly newer than its own, never during a turn of its `claude` child, at most once an hour) and only for a stable release, writes `/var/lib/crew/update-request.json` (its own file, mode 600, atomically) holding `{"version": "0.3.0", "requested_at": 1797336000}` and nothing else: no URL, path or hash. Then it **keeps working**.
+2. **systemd starts root's updater.** `crew-update.path` (`PathChanged=/var/lib/crew/update-request.json`) starts `crew-update.service`, a hardened oneshot unit that runs `/usr/local/bin/crew root-update` as root.
+3. **Root decides on its own files.** The request is a hint. Root reads it only through a checked descriptor walk (refused when it is a link, has other hard links, is not `crew-worker`'s or is over 1 KiB, or does not parse as exactly those two fields), and goes on only when the requested version is newer than the installed `crew`, is a stable release, root's `crew.conf` has `[update] auto = true`, and the backoff allows it: at most one update per 10 minutes, nothing for an hour after a failed attempt (root's record `/var/lib/crew-update/state.json`, root:root 644 in a root:root 755 directory the worker cannot write).
+4. **Root checks and installs.** With `crew update`'s own machinery, in its root mode: the manifest from the server in root's `crew.conf` (the same file and agent the daemon uses); the pinned `/etc/crew/update.pub` required (root-owned, not writable by group or others) and a valid signature always, whatever `require_signature` says; size, SHA-256, signature and trusted comment checked; the release must be newer than the installed one and not older than the requested one; the new binary's `--version` runs as `crew-worker` (no supplementary groups, empty environment), never as root; then `crew` and `crewwire-mcp` are replaced atomically by a rename in `/usr/local/bin` (root:root 755), the previous ones kept as `crew.old` and `crewwire-mcp.old` until the next update. The new `crew guide --refresh` rewrites `/etc/crew/agent-guide.md`.
+5. **Root restarts the daemon** with `systemctl restart crew-daemon.service`: the daemon drains through its SIGTERM path (the running turn may finish; `KillMode=mixed`, `TimeoutStopSec=120`), spooled jobs stay in the spool, and systemd starts the new binary. Then root removes the request.
 
-The machine is never without a running daemon while it waits, and no job is lost: the worker never stops itself for an update in a system install, and the only stop is the ordinary, draining restart after the new binaries are in place. A failure leaves the old binaries (nothing is renamed until every check passed), writes the reason to the journal (`journalctl -u rack-update.service`) and to root's record, and waits an hour. A request root does not act on now (the backoff) stays where it is; the daemon's next hourly request starts the unit again.
+The machine is never without a running daemon while it waits, and no job is lost: the worker never stops itself for an update in a system install, and the only stop is the ordinary, draining restart after the new binaries are in place. A failure leaves the old binaries (nothing is renamed until every check passed), writes the reason to the journal (`journalctl -u crew-update.service`) and to root's record, and waits an hour. A request root does not act on now (the backoff) stays where it is; the daemon's next hourly request starts the unit again.
 
-Without a key, the units are not installed: the daemon logs that an update is available and the owner installs it by hand (`sudo ./rack install --system` from the new binary). `sudo rack install --system --verify` says so as a note, not as drift; with a key it checks the key, both units, root's directory and that `rack-update.path` is enabled. `--uninstall` disables and removes the units and the `.old` binaries; `--purge` also removes `/var/lib/rack-update`. The key stays with the rest of `/etc/rack`.
+Without a key, the units are not installed: the daemon logs that an update is available and the owner installs it by hand (`sudo ./crew install --system` from the new binary). `sudo crew install --system --verify` says so as a note, not as drift; with a key it checks the key, both units, root's directory and that `crew-update.path` is enabled. `--uninstall` disables and removes the units and the `.old` binaries; `--purge` also removes `/var/lib/crew-update`. The key stays with the rest of `/etc/crew`.
 
-What the worker (or an agent running as it) can do: write a request, which asks root to install a release the owner signed and the server publishes, newer than the installed one, at most once per 10 minutes. It cannot choose the bytes, the server, a downgrade, or anything root runs. It cannot run `rack root-update` (refused for any uid but root, and the hook's protected set refuses `rack root-update` and `systemctl` on `rack*` units), nor write root's record, the key or the units. How the owner checks this on a real machine: [owner-checklist-system.md](owner-checklist-system.md#the-root-updater).
+What the worker (or an agent running as it) can do: write a request, which asks root to install a release the owner signed and the server publishes, newer than the installed one, at most once per 10 minutes. It cannot choose the bytes, the server, a downgrade, or anything root runs. It cannot run `crew root-update` (refused for any uid but root, and the hook's protected set refuses `crew root-update` and `systemctl` on `crew*` units), nor write root's record, the key or the units. How the owner checks this on a real machine: [owner-checklist-system.md](owner-checklist-system.md#the-root-updater).
 
 Signing the binaries you publish (minisign, offline key): see [signing.md](signing.md).
+
+## The rename from rack to crew
+
+Decision #135 renamed the product from Racking to **crewwire** and the command from `rack` to **`crew`** (task #136). This release keeps every machine from before it working and moves it over; the compatibility below lasts **one release** and is removed by the next one.
+
+**Publishing (the release owner).** Clients from before the rename update from the old program slots: their `rack update` reads the manifest's top level (or `programs.rack`), wants a file named `rack` and a signature whose trusted comment is `racking VERSION TARGET rack`. So for this release the owner publishes each new binary **under both program names**: `crew` and `crewwire-mcp` as usual, and the same files again with `--program rack` and `--program racking-mcp`, each with a second signature bearing the old comment. `scripts/sign-release.sh` does both: it signs `FILE.minisig` (`crewwire VERSION TARGET crew`) and `FILE.legacy.minisig` (`racking VERSION TARGET rack`, or `racking-mcp`) and prints or runs the four `crew publish` commands per target. `--program rack|racking-mcp` is accepted by `crew publish` for this transition only and is not listed in its help. Update `crewwire-server` first: a server from before the rename has no `crew` slot. The server keeps the old slot where it always was (`dist/<target>/`, the manifest's top level), so an existing data dir serves its old binaries unchanged.
+
+**The server.** It reads the client headers under their new names (`X-Crew-Version`, `X-Crew-Os`, `X-Crew-Client`, ...) and, for this release, under the old ones (`X-Rack-*`) when the new one is absent. A paused answer carries both `X-Crewwire-Paused` and `X-Racking-Paused`. An update notice to a client that sends only old headers names the old `rack` slot. The JSON field `rack_version` and the database file `racking.db` keep their names; the Docker volume stays `racking-data` ([deploy.md](deploy.md#after-the-rename-from-racking)).
+
+**The alias.** The new binary run under the old name (`rack`, `rack.exe`) behaves as `crew` and prints one line on stderr saying so; `rack --version` prints `rack X.Y.Z`, which is what an old `rack update` checks of the file it downloaded (it runs the staged copy as `.rack-update-PID --version`; that probe never migrates anything). `racking-mcp --version` likewise prints `racking-mcp X.Y.Z`. `crew` reads `RACK_*` variables (and `RACKING_*` for `CREWWIRE_*`) when the new one is unset, with one deprecation line on stderr; test hooks are not aliased.
+
+**A user install.** The first `crew version`, `crew whoami`, `crew daemon` or `crew install --user` (the old `rack` alias included) of a user whose `~/.config/rack/rack.conf` exists and `~/.config/crew` does not **copies** the old directory to the new one (`rack.conf` becomes `crew.conf`; policy, mode, update key, limits, spool and state come along; the old `hooks` directory and lock files do not), never moves or changes the old one, refuses to overwrite anything, and says what it did. Then `crew install --user`:
+
+- rewrites the Claude Code hook entries in `~/.claude/settings.json` that run the old scripts (`~/.config/rack/hooks/...`) into the new ones, keeping everything else (idempotent: old and new entries are both recognised);
+- replaces a CLAUDE.md section between the old markers (`<!-- racking:begin -->`, `<!-- racking:end -->`) with the new one (`<!-- crewwire:begin -->`, `<!-- crewwire:end -->`);
+- turns an old `~/.local/bin/rack` and `racking-mcp` into links to `crew` and `crewwire-mcp` (on Windows the old `%LOCALAPPDATA%\Racking\bin\rack.exe` becomes a copy of `crew.exe`), never deleting them; `--uninstall` removes only the links it made;
+- prints `claude mcp remove --scope user racking` when Claude Code still lists the MCP server under its old name (the tools are now `crewwire_*`).
+
+`install/install.sh` and `install.ps1` alias the old programs the same way.
+
+**A system install.** Until it is migrated, a system install from before the rename (`/etc/rack/install.toml` and no `/etc/crew/install.toml`) is a broken install for the new binary: the worker is never taken for a user of its own. `sudo crew install --system` migrates it in place, through the same plan as any install (`--dry-run` prints it, `--verify` reports each step still to do as drift, and a run cut short is finished by the next one, since every step checks its own precondition):
+
+1. stop and disable `rack-update.path`, `rack-update.service` and `rack-daemon.service`;
+2. remove the old grant `/etc/sudoers.d/50-rack-worker`, before anything is renamed;
+3. set the old record aside as `/etc/rack/install.toml.before-crew` (it ends up in `/etc/crew`);
+4. rename the group `rack` to `crew` (`groupmod --new-name`) and the user `rack-worker` to `crew-worker` (`usermod --login`): same uid and gid, so every file keeps its owner;
+5. rename `/etc/rack`, `/var/lib/rack` and `/var/lib/rack-update` to `/etc/crew`, `/var/lib/crew` and `/var/lib/crew-update` (a rename keeps owners and modes; across file systems the step refuses and says to move it by hand);
+6. set the worker's home to `/var/lib/crew/home` (`usermod --home`);
+7. rename `/etc/crew/rack.conf` to `crew.conf` and remove the old unit files;
+8. then the normal install: the new units, the grant `50-crew-worker`, `install.toml`, the programs; the old `/usr/local/bin/rack` and `racking-mcp` become links to `crew` and `crewwire-mcp` (never deleted); and the daemon (and root updater, with a key) is started again.
+
+The installer refuses (exit 2, nothing changed) when old and new both exist where one must become the other (`/etc/rack` and `/etc/crew`, both users or both groups): merge them by hand first. An old grant of `sudo full` is not carried over silently: the installer says to run it again with `--sudo full`.

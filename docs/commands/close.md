@@ -1,8 +1,8 @@
-# rack close
+# crew close
 
 ## Purpose
 
-Gives up on an overdue job (see `rack overdue`). A task becomes `failed` with reason `abandoned`: it stops counting as open, so the recipient's `max_open_jobs` and the server's `open_tasks_per_pair` free its slot, and a late result is refused. A notice, message or report keeps its state and is marked closed. Either way `delivery.dead_at` is set: the job never goes overdue again and is purged 30 days later like other closed jobs. The server records it in the audit log.
+Gives up on an overdue job (see `crew overdue`). A task becomes `failed` with reason `abandoned`: it stops counting as open, so the recipient's `max_open_jobs` and the server's `open_tasks_per_pair` free its slot, and a late result is refused. A notice, message or report keeps its state and is marked closed. Either way `delivery.dead_at` is set: the job never goes overdue again and is purged 30 days later like other closed jobs. The server records it in the audit log.
 
 Only the sender, an admin agent or the main agent may close a job, and only once it is overdue. Closing it again changes nothing.
 
@@ -13,8 +13,8 @@ None besides `JOB`, a job id such as `j7`.
 ## Examples
 
 ```sh
-rack overdue
-rack close j7
+crew overdue
+crew close j7
 ```
 
 ## Prints
@@ -23,9 +23,9 @@ rack close j7
 
 ## Errors
 
-- 409 `bad_transition`: the job is not overdue (`rack overdue` lists the ones that are). A job still `sent` can be cancelled instead.
+- 409 `bad_transition`: the job is not overdue (`crew overdue` lists the ones that are). A job still `sent` can be cancelled instead.
 - 403 `not_yours`: you are neither its sender nor an admin or main agent.
-- A server before receipts (`GET /whoami` lists no `receipts` feature): rack says so and exits 1.
+- A server before receipts (`GET /whoami` lists no `receipts` feature): crew says so and exits 1.
 
 ## Exit codes
 
@@ -35,4 +35,4 @@ rack close j7
 
 ## MCP
 
-`racking_close` with `job`.
+`crewwire_close` with `job`.

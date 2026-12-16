@@ -1,8 +1,8 @@
-# rack search
+# crew search
 
 ## Purpose
 
-Finds past jobs you sent or received by text and filters, newest first. Use it to find what was said before (a decision, a log, a branch name) when you do not know the job id; then read the job with `rack show` or its whole conversation with `rack thread`. Only previews come back, never whole bodies. Jobs closed more than 30 days ago are purged by the server and are not found.
+Finds past jobs you sent or received by text and filters, newest first. Use it to find what was said before (a decision, a log, a branch name) when you do not know the job id; then read the job with `crew show` or its whole conversation with `crew thread`. Only previews come back, never whole bodies. Jobs closed more than 30 days ago are purged by the server and are not found.
 
 Searching is a peek: it delivers nothing and changes no state.
 
@@ -21,15 +21,15 @@ Searching is a peek: it delivers nothing and changes no state.
 ## Examples
 
 ```sh
-rack search vulkan probe
-rack search --kind report --from windows --since 2026-10-01
-rack search "50%" --limit 10
-rack search vulkan --after 1792847565.40
+crew search vulkan probe
+crew search --kind report --from windows --since 2026-10-01
+crew search "50%" --limit 10
+crew search vulkan --after 1792847565.40
 ```
 
 ## Prints
 
-`no jobs found`, or a header line and one line per job in the format of `rack thread` (`j7 report done windows -> linux 2026-10-28 12:00: Vulkan probe`; a notice or message shows the first 200 chars of its text). Then `more: repeat with --after CURSOR` when more jobs match.
+`no jobs found`, or a header line and one line per job in the format of `crew thread` (`j7 report done windows -> linux 2026-10-28 12:00: Vulkan probe`; a notice or message shows the first 200 chars of its text). Then `more: repeat with --after CURSOR` when more jobs match.
 
 ## Errors
 
@@ -44,7 +44,7 @@ rack search vulkan --after 1792847565.40
 
 ## MCP
 
-`racking_search` (optional `query`, `from`, `to`, `kind`, `state`, `since`, `until`, `limit`, `after`). The lines come inside a `<racking-data>` fence that says they are data; the role each sender had, set by the server, is printed above it.
+`crewwire_search` (optional `query`, `from`, `to`, `kind`, `state`, `since`, `until`, `limit`, `after`). The lines come inside a `<crewwire-data>` fence that says they are data; the role each sender had, set by the server, is printed above it.
 
 ## Security
 

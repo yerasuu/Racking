@@ -1,19 +1,19 @@
-# rack link
+# crew link
 
 ## Purpose
 
-Admin agents only (`admin = true` in the server config): the inviter's side of a pairing. The first connection between two agents is made from the terminals of both: `rack link` here, `rack join` on the other machine. Use it only when the owner asks. The main agent is an agent of the config file with `admin = true` (the Docker scripts write it); a main made by `racking-server invite` is no admin.
+Admin agents only (`admin = true` in the server config): the inviter's side of a pairing. The first connection between two agents is made from the terminals of both: `crew link` here, `crew join` on the other machine. Use it only when the owner asks. The main agent is an agent of the config file with `admin = true` (the Docker scripts write it); a main made by `crewwire-server invite` is no admin.
 
-`rack link [NAME] --role worker` asks the server for an invite and prints a one-time code (`XXXX-XXXX-XXXX-XXXX`), then waits, showing what happens. Give the code to the owner of the other machine by a channel you trust (said aloud, typed from this screen). When they run `rack join CODE --server URL`, this command prints the joiner's name, OS, `rack` version, its address as the server sees it, and a fingerprint of four words. The other screen shows four words too. The command then asks on this terminal: `Does the other screen show the same words? [y/N]`.
+`crew link [NAME] --role worker` asks the server for an invite and prints a one-time code (`XXXX-XXXX-XXXX-XXXX`), then waits, showing what happens. Give the code to the owner of the other machine by a channel you trust (said aloud, typed from this screen). When they run `crew join CODE --server URL`, this command prints the joiner's name, OS, `crew` version, its address as the server sees it, and a fingerprint of four words. The other screen shows four words too. The command then asks on this terminal: `Does the other screen show the same words? [y/N]`.
 
 - `y`: the link is confirmed. The new agent starts working and is linked with you.
 - Anything else, or no answer in 10 minutes: the joiner is denied and its agent and token are deleted at once.
 
 The question is read from the terminal (`/dev/tty`, or the console on Windows), never from stdin, so no script or agent can answer it in the owner's place. Without a terminal the joiner is denied. Never confirm when the words differ: someone else may have used the code.
 
-The code works once, for 10 minutes by default (`--ttl`, at most an hour), and only its salted hash is stored. Five wrong codes sent to the server void every open invite. Ctrl-C stops waiting without harm: the invite stays, and `rack link --resume ID` waits again, until it expires or, once redeemed, until the server denies the joiner 10 minutes after it joined.
+The code works once, for 10 minutes by default (`--ttl`, at most an hour), and only its salted hash is stored. Five wrong codes sent to the server void every open invite. Ctrl-C stops waiting without harm: the invite stays, and `crew link --resume ID` waits again, until it expires or, once redeemed, until the server denies the joiner 10 minutes after it joined.
 
-Without `NAME` the server proposes `agent-` and 4 random characters; the joiner may then pick its own name with `rack join --name`. With `NAME`, the joiner gets that name.
+Without `NAME` the server proposes `agent-` and 4 random characters; the joiner may then pick its own name with `crew join --name`. With `NAME`, the joiner gets that name.
 
 ## Options
 
@@ -30,18 +30,18 @@ Without `NAME` the server proposes `agent-` and 4 random characters; the joiner 
 ## Examples
 
 ```sh
-rack link mac --role worker
-rack link --role worker --ttl 300 --no-wait
-rack link --resume 7
-rack link --list
-rack link --cancel 7
-rack link --pair mac pc
+crew link mac --role worker
+crew link --role worker --ttl 300 --no-wait
+crew link --resume 7
+crew link --list
+crew link --cancel 7
+crew link --pair mac pc
 ```
 
 ## Prints
 
-- The invite: `invite 7 for mac (worker), expires ...`, the code, and the `rack join` line to run on the other machine.
-- Once redeemed: `redeemed by mac (worker): os linux, rack 0.1.3, from 192.168.1.30`, then `fingerprint: ...` and the question.
+- The invite: `invite 7 for mac (worker), expires ...`, the code, and the `crew join` line to run on the other machine.
+- Once redeemed: `redeemed by mac (worker): os linux, crew 0.1.3, from 192.168.1.30`, then `fingerprint: ...` and the question.
 - `confirmed: linked with mac`, or `denied: mac and its token are deleted`.
 - `--list`: one line per invite: id, name, role, state, and when it expires or until when it can be confirmed.
 - `--pair`: `linked A and B`, then on stderr one line per refused direction: `note: A cannot send to B: the role rules allow a worker to write only to main; set send = { A = ["B"] } under [permissions] in the server config`. A server older than this note prints nothing extra.

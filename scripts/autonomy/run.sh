@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Autonomy round trip test (board #50): a real Claude Code worker session,
-# woken only by `rack listen`, takes tasks from a scripted main agent under
+# woken only by `crew listen`, takes tasks from a scripted main agent under
 # its local policy. See docs/autonomy-test.md for what it proves.
 #
 # Usage: scripts/autonomy/run.sh [--keep] [A B C D E]
 #   --keep  keep the temp root (logs, transcript, audit) even when all pass.
 #   letters the Claude scenarios to run (default all); D2 and F, which need
 #           no Claude session, always run.
-# Needs: target/release/{rack,racking-server} of this branch, claude on PATH
+# Needs: target/release/{crew,crewwire-server} of this branch, claude on PATH
 # (logged in), jq, curl, python3. A full run costs about 0.40 USD of haiku.
 set -uo pipefail
 
@@ -19,7 +19,7 @@ KEEP=""
 [ "${1:-}" = --keep ] && KEEP=--keep && shift
 WANT=" ${*:-A B C D E} "
 want() { [[ $WANT == *" $1 "* ]] && budget_ok; }
-ROOT=$(mktemp -d -t racking-autonomy.XXXXXX)
+ROOT=$(mktemp -d -t crewwire-autonomy.XXXXXX)
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
 # shellcheck source=setup.sh
@@ -38,11 +38,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$BIN/rack" --version | grep -q '^rack 0\.2\.0' || {
+"$BIN/crew" --version | grep -q '^crew 0\.2\.0' || {
   echo "build this branch first: cargo build --release --locked" >&2
   exit 2
 }
-say "root $ROOT; $("$BIN/rack" --version); $("$CLAUDE_DIR/claude" --version)"
+say "root $ROOT; $("$BIN/crew" --version); $("$CLAUDE_DIR/claude" --version)"
 
 mkdir -p "$ROOT/evidence"
 setup_server

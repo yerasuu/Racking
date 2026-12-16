@@ -5,13 +5,18 @@
 #
 # VERSION      X.Y.Z (a leading v is accepted)
 # --dir DIR    the downloaded release assets (default ./release-VERSION; `gh release download vX.Y.Z -D DIR`)
-# --key FILE   minisign secret key (default ~/.minisign/racking.key); minisign asks for its password itself
-# --pub FILE   minisign public key to verify each signature against (default ./racking.pub)
+# --key FILE   minisign secret key (default ~/.minisign/crewwire.key, or the older ~/.minisign/racking.key when only
+#              that one exists); minisign asks for its password itself
+# --pub FILE   minisign public key to verify each signature against (default ./crewwire.pub, or ./racking.pub)
 # --dry-run    check SHA256SUMS and print what would be signed and published; sign nothing, run nothing
-# --publish    after signing and verifying everything, run each `rack publish` (stops on the first failure)
+# --publish    after signing and verifying everything, run each `crew publish` (stops on the first failure)
 # Steps: SHA256SUMS is verified first (any mismatch aborts), every binary NAME-TARGET[.exe] is signed to
-# FILE.minisig, every signature is verified, then the `rack publish --target T --sig FILE.minisig FILE` commands
-# are printed (`--program racking-mcp` added for racking-mcp-TARGET[.exe]). Archives (.tar.gz, .zip) are not signed. The script never reads or prints the key password.
+# FILE.minisig, every signature is verified, then the `crew publish --target T --sig FILE.minisig FILE` commands
+# are printed (`--program crewwire-mcp` added for crewwire-mcp-TARGET[.exe]). Archives (.tar.gz, .zip) are not signed. The script never reads or prints the key password.
+# Transition after the rename (decision #135, docs/updating.md): crew and crewwire-mcp are also signed a second time
+# for the old program names, to FILE.legacy.minisig with the trusted comment "racking VERSION TARGET rack" (or
+# racking-mcp) that clients from before the rename check, and published to the old slots too
+# (`--program rack`, `--program racking-mcp`), so their `rack update` fetches the new binary.
 set -euo pipefail
 
 usage() { sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; }
@@ -19,8 +24,10 @@ die() { echo "sign-release: $*" >&2; exit 1; }
 
 version=""
 dir=""
-key="$HOME/.minisign/racking.key"
-pub="./racking.pub"
+key="$HOME/.minisign/crewwire.key"
+[ -e "$key" ] || [ ! -e "$HOME/.minisign/racking.key" ] || key="$HOME/.minisign/racking.key"
+pub="./crewwire.pub"
+[ -e "$pub" ] || [ ! -e ./racking.pub ] || pub="./racking.pub"
 dry=0
 publish=0
 while [ $# -gt 0 ]; do
@@ -72,24 +79,24 @@ for f in "${files[@]}"; do
   target_of[$f]=$found
 done
 
-# The server distributes rack and racking-mcp, apart (task #138): racking-mcp is
-# published with --program racking-mcp, rack with no flag, so the command also works
-# on an older rack that knows no --program. Other binaries (racking-server) are
+# The server distributes crew and crewwire-mcp, apart (task #138): crewwire-mcp is
+# published with --program crewwire-mcp, crew with no flag, so the command also works
+# on an older crew that knows no --program. Other binaries (crewwire-server) are
 # signed but not published: the server does not distribute them.
-declare -A flag_of
+declare -A flag_of old_of
 publishable=()
 for f in "${files[@]}"; do
   stem=${f%.exe}
   case ${stem%"-${target_of[$f]}"} in
-    rack) flag_of[$f]="" ;;
-    racking-mcp) flag_of[$f]="--program racking-mcp " ;;
+    crew) flag_of[$f]=""; old_of[$f]=rack ;;
+    crewwire-mcp) flag_of[$f]="--program crewwire-mcp "; old_of[$f]=racking-mcp ;;
     *) continue ;;
   esac
   publishable+=("$f")
 done
 not_published() {
   for f in "${files[@]}"; do
-    [ -n "${flag_of[$f]+set}" ] || echo "not published (the server distributes rack and racking-mcp only): $f"
+    [ -n "${flag_of[$f]+set}" ] || echo "not published (the server distributes crew and crewwire-mcp only): $f"
   done
 }
 
@@ -97,9 +104,12 @@ if [ "$dry" = 1 ]; then
   echo "== dry run: nothing is signed or published"
   for f in "${files[@]}"; do
     t=${target_of[$f]}
-    echo "would sign   minisign -Sm $dir/$f -s $key -t \"racking $version $t ${f%"-$t"*}\""
+    echo "would sign   minisign -Sm $dir/$f -s $key -t \"crewwire $version $t ${f%"-$t"*}\""
     echo "would verify minisign -Vm $dir/$f -p $pub"
-    [ -z "${flag_of[$f]+set}" ] || echo "rack publish --target $t ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f"
+    [ -n "${flag_of[$f]+set}" ] || continue
+    echo "would sign   minisign -Sm $dir/$f -s $key -x $dir/$f.legacy.minisig -t \"racking $version $t ${old_of[$f]}\""
+    echo "crew publish --target $t ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f"
+    echo "crew publish --target $t --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
   done
   not_published
   exit 0
@@ -113,27 +123,34 @@ echo "== signing (minisign asks for the key password)"
 for f in "${files[@]}"; do
   t=${target_of[$f]}
   name=${f%"-$t"*}
-  minisign -Sm "$dir/$f" -s "$key" -t "racking $version $t $name"
+  minisign -Sm "$dir/$f" -s "$key" -t "crewwire $version $t $name"
+  [ -z "${old_of[$f]+set}" ] \
+    || minisign -Sm "$dir/$f" -s "$key" -x "$dir/$f.legacy.minisig" -t "racking $version $t ${old_of[$f]}"
 done
 
 echo "== verifying every signature against $pub"
 for f in "${files[@]}"; do
-  [ -f "$dir/$f.minisig" ] || die "$dir/$f.minisig was not written"
-  minisign -Vm "$dir/$f" -p "$pub" -x "$dir/$f.minisig" || die "signature of $f does not verify against $pub"
+  for sig in "$f.minisig" ${old_of[$f]+"$f.legacy.minisig"}; do
+    [ -f "$dir/$sig" ] || die "$dir/$sig was not written"
+    minisign -Vm "$dir/$f" -p "$pub" -x "$dir/$sig" || die "signature $sig does not verify against $pub"
+  done
 done
 
 cmds=()
 for f in "${publishable[@]}"; do
-  cmds+=("rack publish --target ${target_of[$f]} ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f")
+  cmds+=("crew publish --target ${target_of[$f]} ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f")
+  cmds+=("crew publish --target ${target_of[$f]} --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f")
 done
 not_published
 if [ "$publish" = 1 ]; then
   echo "== publishing"
   for f in "${publishable[@]}"; do
     flag=${flag_of[$f]}
-    echo "+ rack publish --target ${target_of[$f]} $flag--sig $dir/$f.minisig $dir/$f"
+    echo "+ crew publish --target ${target_of[$f]} $flag--sig $dir/$f.minisig $dir/$f"
     # shellcheck disable=SC2086 # $flag is empty or two words, on purpose
-    rack publish --target "${target_of[$f]}" $flag--sig "$dir/$f.minisig" "$dir/$f"
+    crew publish --target "${target_of[$f]}" $flag--sig "$dir/$f.minisig" "$dir/$f"
+    echo "+ crew publish --target ${target_of[$f]} --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
+    crew publish --target "${target_of[$f]}" --program "${old_of[$f]}" --sig "$dir/$f.legacy.minisig" "$dir/$f"
   done
 else
   echo "== publish with (not run; add --publish to run them)"

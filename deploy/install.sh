@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install racking-server as a systemd user service (see docs/deploy.md).
+# Install crewwire-server as a systemd user service (see docs/deploy.md).
 #
 #   deploy/install.sh [--bin PATH] [--bind ADDR] [--dry-run]
 #   deploy/install.sh --uninstall [--dry-run]
@@ -12,14 +12,14 @@ usage() {
 usage: install.sh [--bin PATH] [--bind ADDR] [--dry-run]
        install.sh --uninstall [--dry-run]
 
-  --bin PATH    racking-server binary to install (default ./racking-server)
+  --bin PATH    crewwire-server binary to install (default ./crewwire-server)
   --bind ADDR   bind address for a NEW server.toml (default 127.0.0.1:7878)
   --uninstall   stop and remove the unit and the binary; config and data stay
   --dry-run     print what would be done and change nothing
 EOF
 }
 
-BIN=./racking-server
+BIN=./crewwire-server
 BIND=127.0.0.1:7878
 UNINSTALL=0
 DRY=0
@@ -38,11 +38,16 @@ done
 : "${HOME:?HOME is not set}"
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 BIN_DIR=$HOME/.local/bin
-CONF_DIR=$HOME/.config/racking
-DATA_DIR=$HOME/.local/share/racking
+CONF_DIR=$HOME/.config/crewwire
+DATA_DIR=$HOME/.local/share/crewwire
 UNIT_DIR=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 CONF=$CONF_DIR/server.toml
-UNIT=racking-server.service
+UNIT=crewwire-server.service
+# Before the rename to crewwire (decision #135) the server was racking-server, with its config in
+# ~/.config/racking and its data in ~/.local/share/racking. Its server.toml is copied, never moved,
+# and keeps its data_dir: the database stays where it is (the unit may write both data dirs).
+OLD_CONF=$HOME/.config/racking/server.toml
+OLD_UNIT=racking-server.service
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -77,9 +82,9 @@ sctl() {
 
 if [ "$UNINSTALL" = 1 ]; then
     sctl disable --now "$UNIT" || warn "could not disable $UNIT (not installed?)"
-    run rm -f "$UNIT_DIR/$UNIT" "$BIN_DIR/racking-server"
+    run rm -f "$UNIT_DIR/$UNIT" "$BIN_DIR/crewwire-server"
     sctl daemon-reload
-    say "Removed the unit and $BIN_DIR/racking-server."
+    say "Removed the unit and $BIN_DIR/crewwire-server."
     say "Config and data were left in place. To delete them by hand:"
     say "  rm -r '$CONF_DIR' '$DATA_DIR'"
     say "To stop starting at boot for all your services: loginctl disable-linger \"\$USER\""
@@ -104,13 +109,21 @@ run chmod 700 "$CONF_DIR" "$DATA_DIR"
 
 # Binary: copy next to the target, then rename, so a running server never
 # sees a half-written file.
-TMP_BIN=$BIN_DIR/.racking-server.new.$$
+TMP_BIN=$BIN_DIR/.crewwire-server.new.$$
 run cp "$BIN" "$TMP_BIN"
 run chmod 755 "$TMP_BIN"
-run mv -f "$TMP_BIN" "$BIN_DIR/racking-server"
-say "Binary: $BIN_DIR/racking-server"
+run mv -f "$TMP_BIN" "$BIN_DIR/crewwire-server"
+say "Binary: $BIN_DIR/crewwire-server"
 
-# Config: only when absent.
+# The old unit holds the port: it is stopped and removed before the new one starts. Its binary,
+# config and data stay.
+if [ -e "$UNIT_DIR/$OLD_UNIT" ]; then
+    sctl disable --now "$OLD_UNIT" || warn "could not disable $OLD_UNIT"
+    run rm -f "$UNIT_DIR/$OLD_UNIT"
+    say "Removed the old unit $OLD_UNIT; $BIN_DIR/racking-server and $HOME/.config/racking are left for you to delete."
+fi
+
+# Config: only when absent; the old server's config when there is one.
 gen_token() {
     if command -v openssl >/dev/null 2>&1; then
         openssl rand -hex 32
@@ -120,6 +133,10 @@ gen_token() {
 }
 if [ -e "$CONF" ]; then
     say "Config exists, left untouched: $CONF"
+elif [ -f "$OLD_CONF" ]; then
+    run cp -p "$OLD_CONF" "$CONF"
+    run chmod 600 "$CONF"
+    say "Config copied from the old $OLD_CONF (left as it was): $CONF; its data_dir is kept"
 elif [ "$DRY" = 1 ]; then
     say "[dry-run] would create $CONF (mode 600) from config.example.toml with fresh tokens, bind $BIND"
 else
@@ -151,7 +168,7 @@ fi
 run cp "$SCRIPT_DIR/$UNIT" "$UNIT_DIR/$UNIT.new.$$"
 run mv -f "$UNIT_DIR/$UNIT.new.$$" "$UNIT_DIR/$UNIT"
 sctl daemon-reload
-sctl enable --now "$UNIT" || warn "could not start $UNIT: see journalctl --user -u racking-server"
+sctl enable --now "$UNIT" || warn "could not start $UNIT: see journalctl --user -u crewwire-server"
 if [ "$WAS_ACTIVE" = 1 ]; then
     sctl restart "$UNIT" || warn "could not restart $UNIT"
 fi
@@ -168,4 +185,4 @@ else
     warn "loginctl not found: the service will only run while you are logged in"
 fi
 
-say "Done. Check: systemctl --user status racking-server"
+say "Done. Check: systemctl --user status crewwire-server"

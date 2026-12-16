@@ -1,0 +1,21 @@
+[package]
+name = "crewwire-mcp"
+description = "MCP server over stdio that exposes the Crewwire API as tools for coding agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+crew = { package = "crewwire-cli", path = "../crew" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+crewwire-server = { path = "../crewwire-server" }
+
+[lints]
+workspace = true

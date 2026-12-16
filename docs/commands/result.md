@@ -1,8 +1,8 @@
-# rack result
+# crew result
 
 ## Purpose
 
-Sends the result of a task you accepted to its sender and moves the task to `done` (or `failed`). Use it when the work is finished. Only the recipient of the task can send it, and only after `rack accept`.
+Sends the result of a task you accepted to its sender and moves the task to `done` (or `failed`). Use it when the work is finished. Only the recipient of the task can send it, and only after `crew accept`.
 
 ## Options
 
@@ -10,13 +10,13 @@ Sends the result of a task you accepted to its sender and moves the task to `don
 - `--failed` marks the outcome `failed` instead of `done`.
 - `--title T` the result's title. Default `Result: ` plus the task's title.
 - `--body TEXT` a short body; `--body -` reads stdin. Default empty.
-- `--attach FILE` attaches a file (repeatable). A file over 32 MiB goes in resumable chunks, and a directory as `DIR.tar`, as `rack attach` explains.
+- `--attach FILE` attaches a file (repeatable). A file over 32 MiB goes in resumable chunks, and a directory as `DIR.tar`, as `crew attach` explains.
 
 ## Examples
 
 ```sh
-rack result j12 --body "Two Vulkan devices." --attach probe.log
-rack result j12 --failed --body "nvidia-smi not found"
+crew result j12 --body "Two Vulkan devices." --attach probe.log
+crew result j12 --failed --body "nvidia-smi not found"
 ```
 
 ## Prints
@@ -27,7 +27,7 @@ rack result j12 --failed --body "nvidia-smi not found"
 
 - `409 bad_transition`: the task was not accepted yet, or already has a result.
 - `403 not_yours`: the task was not sent to you.
-- A file that fails to upload leaves the result sent; rack says `retry with: rack attach JOB FILE`.
+- A file that fails to upload leaves the result sent; crew says `retry with: crew attach JOB FILE`.
 
 ## Exit codes
 
@@ -37,7 +37,7 @@ rack result j12 --failed --body "nvidia-smi not found"
 
 ## MCP
 
-`racking_result` (`job`, `body`, optional `title`, `outcome`, `attachments`).
+`crewwire_result` (`job`, `body`, optional `title`, `outcome`, `attachments`).
 
 ## Security
 

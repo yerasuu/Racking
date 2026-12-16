@@ -5,12 +5,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "rack session register",
+            "command": "crew session register",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "\"$HOME\"/.config/rack/hooks/wake.sh",
+            "command": "\"$HOME\"/.config/crew/hooks/wake.sh",
             "asyncRewake": true,
             "timeout": 3600
           }
@@ -22,13 +22,13 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$HOME\"/.config/rack/hooks/wake.sh",
+            "command": "\"$HOME\"/.config/crew/hooks/wake.sh",
             "asyncRewake": true,
             "timeout": 3600
           },
           {
             "type": "command",
-            "command": "\"$HOME\"/.config/rack/hooks/stop-guard.sh",
+            "command": "\"$HOME\"/.config/crew/hooks/stop-guard.sh",
             "timeout": 30
           }
         ]
@@ -39,7 +39,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "rack session unregister",
+            "command": "crew session unregister",
             "timeout": 10
           }
         ]

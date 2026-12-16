@@ -1,4 +1,4 @@
-# rack admin
+# crew admin
 
 ## Purpose
 
@@ -19,25 +19,25 @@ Agents of the config file (the admin agent among them) are changed by editing th
 ## Options
 
 - `--limit N` (`audit` only) entries per page, 1 to 200; default 50.
-- `--before ID` (`audit` only) entries older than `ID`: the id `rack admin audit` printed in its `more:` line.
+- `--before ID` (`audit` only) entries older than `ID`: the id `crew admin audit` printed in its `more:` line.
 
 ## Examples
 
 ```sh
-rack admin agents
-rack admin add mac worker > mac.token
-rack admin rotate mac
-rack admin remove mac
-rack admin audit --limit 20
-rack admin pause
-rack admin resume
+crew admin agents
+crew admin add mac worker > mac.token
+crew admin rotate mac
+crew admin remove mac
+crew admin audit --limit 20
+crew admin pause
+crew admin resume
 ```
 
 ## Prints
 
 - `agents`: one line per agent, e.g. `mac worker (api), token from 2026-10-28T10:00:00Z, last used 2026-10-28T10:05:00Z`.
 - `add`, `rotate`: the token alone on stdout; on stderr, that it is shown once. Hand it to the owner of that agent at once, and never put it in a job, board entry, log or commit.
-- `audit`: one line per entry, then `more: rack admin audit --before ID`, or `end of the log`.
+- `audit`: one line per entry, then `more: crew admin audit --before ID`, or `end of the log`.
 
 ## Errors
 

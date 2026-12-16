@@ -1,23 +1,23 @@
-# rack inbox
+# crew inbox
 
 ## Purpose
 
-Lists the jobs sent to you, oldest first, without waiting. Use it to look at what is there; use `rack wait` to block until something new arrives. The cursor of `rack inbox` is yours to pass: it is not saved.
+Lists the jobs sent to you, oldest first, without waiting. Use it to look at what is there; use `crew wait` to block until something new arrives. The cursor of `crew inbox` is yours to pass: it is not saved.
 
 ## Options
 
 - `--since N` only jobs after sequence number N (the `next` of an earlier answer). Default 0.
 - `--state STATE` only jobs in this state, a lowercase state name such as `received` or `sent`.
 - `--limit N` at most N jobs.
-- `--unread` the jobs past the cursor saved by `rack wait` (and `rack watch`), peeked: nothing becomes `received`, so they still reach the agent as new when it reads them. It takes no other option except `--count`.
+- `--unread` the jobs past the cursor saved by `crew wait` (and `crew watch`), peeked: nothing becomes `received`, so they still reach the agent as new when it reads them. It takes no other option except `--count`.
 - `--count` with `--unread`: print only how many jobs wait, `200+` when there are 200 or more. The stop hook in `docs/hooks/` uses it.
 
 ## Examples
 
 ```sh
-rack inbox
-rack inbox --since 17 --state received --limit 10
-rack inbox --unread --count
+crew inbox
+crew inbox --since 17 --state received --limit 10
+crew inbox --unread --count
 ```
 
 ## Prints
@@ -38,7 +38,7 @@ One line per job. Notices and messages show their text: `j7 message from linux: 
 
 ## MCP
 
-`racking_inbox` (optional `since`, `state`, `limit`). It has no peek: `--unread` is `rack` only.
+`crewwire_inbox` (optional `since`, `state`, `limit`). It has no peek: `--unread` is `crew` only.
 
 ## Security
 

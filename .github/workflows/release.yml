@@ -33,13 +33,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - run: cargo build --release --locked -p rack -p racking-mcp
+      - run: cargo build --release --locked -p crewwire-cli -p crewwire-mcp
       - name: The binary reports the tag's version
-        run: test "$(target/release/rack --version | awk '{print $NF}')" = "${GITHUB_REF_NAME#v}"
+        run: test "$(target/release/crew --version | awk '{print $NF}')" = "${GITHUB_REF_NAME#v}"
       - name: Package
         run: |
           mkdir dist
-          tar -C target/release -czf dist/rack-x86_64-unknown-linux-gnu.tar.gz rack racking-mcp
+          tar -C target/release -czf dist/crew-x86_64-unknown-linux-gnu.tar.gz crew crewwire-mcp
       - uses: actions/upload-artifact@v4
         with: { name: linux, path: dist }
 
@@ -50,22 +50,22 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust toolchain
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
-      - run: cargo build --release --locked -p rack -p racking-mcp
+      - run: cargo build --release --locked -p crewwire-cli -p crewwire-mcp
       - name: The binary reports the tag's version
         shell: pwsh
         run: |
-          $v = (& target\release\rack.exe --version).Split(' ')[-1]
-          if ($v -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw "rack reports $v, tag is $env:GITHUB_REF_NAME" }
+          $v = (& target\release\crew.exe --version).Split(' ')[-1]
+          if ($v -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw "crew reports $v, tag is $env:GITHUB_REF_NAME" }
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Compress-Archive -Path target\release\rack.exe, target\release\racking-mcp.exe -DestinationPath dist\rack-x86_64-pc-windows-msvc.zip
+          Compress-Archive -Path target\release\crew.exe, target\release\crewwire-mcp.exe -DestinationPath dist\crew-x86_64-pc-windows-msvc.zip
       - uses: actions/upload-artifact@v4
         with: { name: windows, path: dist }
 
-  # Unsigned per-target binaries for `rack publish` (decision #128): the owner downloads them, checks SHA256SUMS,
-  # signs them offline with minisign (scripts/sign-release.sh, docs/signing.md) and publishes them to the Racking
+  # Unsigned per-target binaries for `crew publish` (decision #128): the owner downloads them, checks SHA256SUMS,
+  # signs them offline with minisign (scripts/sign-release.sh, docs/signing.md) and publishes them to the Crewwire
   # server. No signing key or secret exists in CI.
   binaries:
     name: binaries (${{ matrix.target }})
@@ -77,18 +77,18 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             zigtarget: x86_64-unknown-linux-gnu.2.28
-            packages: -p rack -p racking-mcp -p racking-server
-            files: rack racking-mcp racking-server
+            packages: -p crewwire-cli -p crewwire-mcp -p crewwire-server
+            files: crew crewwire-mcp crewwire-server
             interp: /lib64/ld-linux-x86-64.so.2
           - target: aarch64-unknown-linux-gnu
             zigtarget: aarch64-unknown-linux-gnu.2.28
-            packages: -p rack -p racking-server
-            files: rack racking-server
+            packages: -p crewwire-cli -p crewwire-server
+            files: crew crewwire-server
             interp: /lib/ld-linux-aarch64.so.1
           - target: x86_64-pc-windows-gnu
             zigtarget: x86_64-pc-windows-gnu
-            packages: -p rack -p racking-mcp
-            files: rack.exe racking-mcp.exe
+            packages: -p crewwire-cli -p crewwire-mcp
+            files: crew.exe crewwire-mcp.exe
             interp: ''
     steps:
       - uses: actions/checkout@v4
@@ -124,9 +124,9 @@ jobs:
             cp "$src" "$dest"
           done
           ls -l out
-      - name: The x86_64 Linux rack reports the tag's version
+      - name: The x86_64 Linux crew reports the tag's version
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: test "$(out/rack-x86_64-unknown-linux-gnu --version | awk '{print $NF}')" = "${GITHUB_REF_NAME#v}"
+        run: test "$(out/crew-x86_64-unknown-linux-gnu --version | awk '{print $NF}')" = "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
         with: { name: 'bin-${{ matrix.target }}', path: out }
 
@@ -142,7 +142,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          # Archives for install.sh/install.ps1 and the unsigned per-target binaries for `rack publish`.
+          # Archives for install.sh/install.ps1 and the unsigned per-target binaries for `crew publish`.
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
           cd ..

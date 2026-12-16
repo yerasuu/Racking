@@ -17,17 +17,17 @@ Stable releases only: `X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` test buil
 |---|---|---|
 | `ci.yml` | push to `main`/`develop`, pull requests | fmt, clippy, tests, the no-model part of `scripts/modes/run.sh`, shellcheck, the release gate rejecting an unprepared version, `docker build`, and the Windows client build |
 | `audit.yml` | weekly, and when `Cargo.lock` changes | `cargo audit` |
-| `release.yml` | push of a stable tag `vX.Y.Z` | `gate` (`scripts/release-gate.sh` plus fmt, clippy and tests), then the Linux and Windows builds, which check that `rack --version` equals the tag, then a GitHub release with the archives, `SHA256SUMS` and `tag-changelog/vX.Y.Z.md` as notes |
+| `release.yml` | push of a stable tag `vX.Y.Z` | `gate` (`scripts/release-gate.sh` plus fmt, clippy and tests), then the Linux and Windows builds, which check that `crew --version` equals the tag, then a GitHub release with the archives, `SHA256SUMS` and `tag-changelog/vX.Y.Z.md` as notes |
 
-`scripts/release-gate.sh` refuses a tag that is not annotated, does not match the workspace version or the `Cargo.lock` entries of `rack`, `racking-server` and `racking-mcp`, has no `tag-changelog/vX.Y.Z.md` or no `CHANGELOG.md` section, or is not on `origin/main`. A failed gate stops the release before anything is built or published.
+`scripts/release-gate.sh` refuses a tag that is not annotated, does not match the workspace version or the `Cargo.lock` entries of `crew`, `crewwire-server` and `crewwire-mcp`, has no `tag-changelog/vX.Y.Z.md` or no `CHANGELOG.md` section, or is not on `origin/main`. A failed gate stops the release before anything is built or published.
 
 ## Local build
 
-`scripts/build.sh` builds everything a deployment needs into `dist/` (git-ignored): the Linux (built through zig for glibc 2.28 and the system loader, so they run on other distributions; a plain `cargo build` on a Nix toolchain links a `/nix/store` loader) `rack`, `racking-mcp` and `racking-server`, the Windows `rack.exe` and `racking-mcp.exe` (cross-built with zig, see [building-windows.md](building-windows.md); `--no-windows` skips them), the tracked tree at `HEAD` as `racking-deploy-VERSION.tar.gz` (Dockerfile, `compose.yaml`, config example, `scripts/lan`; copy it to the Pi and follow [setup-lan.md](setup-lan.md)), and `SHA256SUMS`. The server image is built on the machine that runs it (`docker compose up -d --build`), so an arm64 Pi builds natively. To install the new clients on this machine: `install/install.sh --from dist/linux`.
+`scripts/build.sh` builds everything a deployment needs into `dist/` (git-ignored): the Linux (built through zig for glibc 2.28 and the system loader, so they run on other distributions; a plain `cargo build` on a Nix toolchain links a `/nix/store` loader) `crew`, `crewwire-mcp` and `crewwire-server`, the Windows `crew.exe` and `crewwire-mcp.exe` (cross-built with zig, see [building-windows.md](building-windows.md); `--no-windows` skips them), the tracked tree at `HEAD` as `crewwire-deploy-VERSION.tar.gz` (Dockerfile, `compose.yaml`, config example, `scripts/lan`; copy it to the Pi and follow [setup-lan.md](setup-lan.md)), and `SHA256SUMS`. The server image is built on the machine that runs it (`docker compose up -d --build`), so an arm64 Pi builds natively. To install the new clients on this machine: `install/install.sh --from dist/linux`.
 
 ## Not automated
 
-- The server image is not published to a registry; `docs/deploy.md` builds it on the host. The server binary reaches clients through `rack publish` (`docs/updating.md`).
+- The server image is not published to a registry; `docs/deploy.md` builds it on the host. The server binary reaches clients through `crew publish` (`docs/updating.md`).
 - Signing: the tag is signed by you; the pipeline checks that it is annotated, not the signature. The binaries CI attaches are unsigned: sign them offline with minisign and publish them as described in [signing.md](signing.md).
 - The live part of the modes harness (real Claude Code sessions) costs money and needs a login, so CI does not run it; run `scripts/modes/run.sh` by hand before a release that touches the policy or the hook.
 - Nothing here was run on GitHub yet: the workflows were validated as YAML and the gate script against local tags only.

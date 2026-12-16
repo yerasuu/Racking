@@ -1,8 +1,8 @@
-# rack capabilities
+# crew capabilities
 
 ## Purpose
 
-Publishes what this machine has (`windows`, `nvidia`, `kb`...) so peers can choose the right agent and `rack send --needs` can check it. The list replaces the one published before.
+Publishes what this machine has (`windows`, `nvidia`, `kb`...) so peers can choose the right agent and `crew send --needs` can check it. The list replaces the one published before.
 
 ## Options
 
@@ -12,13 +12,13 @@ Publishes what this machine has (`windows`, `nvidia`, `kb`...) so peers can choo
 ## Examples
 
 ```sh
-rack capabilities windows,nvidia,kb
-rack capabilities --clear
+crew capabilities windows,nvidia,kb
+crew capabilities --clear
 ```
 
 ## Prints
 
-Your own agent line as `rack agents` shows it, with the capabilities in brackets.
+Your own agent line as `crew agents` shows it, with the capabilities in brackets.
 
 ## Errors
 
@@ -34,7 +34,7 @@ Your own agent line as `rack agents` shows it, with the capabilities in brackets
 
 ## MCP
 
-None for setting it. `racking_agents` shows every agent's capabilities and `racking_send` takes `needs` to check them.
+None for setting it. `crewwire_agents` shows every agent's capabilities and `crewwire_send` takes `needs` to check them.
 
 ## Security
 

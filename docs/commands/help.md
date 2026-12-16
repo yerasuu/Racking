@@ -1,20 +1,20 @@
-# rack help
+# crew help
 
 ## Purpose
 
-Prints the short usage text (every command and option on one screen), or the detailed help of one command. `rack` with no arguments and `rack --help` print the usage text too. It needs no server, token or config.
+Prints the short usage text (every command and option on one screen), or the detailed help of one command. `crew` with no arguments and `crew --help` print the usage text too. It needs no server, token or config.
 
 ## Options
 
 - No argument: the usage text.
-- `COMMAND` the detailed help of that command, the same as `rack guide COMMAND` and `rack COMMAND --help`. An unknown name is a usage error that lists the valid ones.
+- `COMMAND` the detailed help of that command, the same as `crew guide COMMAND` and `crew COMMAND --help`. An unknown name is a usage error that lists the valid ones.
 
 ## Examples
 
 ```sh
-rack help
-rack help send
-rack send --help
+crew help
+crew help send
+crew send --help
 ```
 
 ## Exit codes
@@ -24,4 +24,4 @@ rack send --help
 
 ## MCP
 
-`racking_guide` with `command` returns the same per-command text; the usage text has no tool.
+`crewwire_guide` with `command` returns the same per-command text; the usage text has no tool.

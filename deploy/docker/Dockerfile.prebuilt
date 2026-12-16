@@ -1,11 +1,11 @@
-# Runtime image around a PREBUILT racking-server (aarch64 for a Raspberry Pi 5): no Rust toolchain, no compile.
-# The build context is the bundle made by deploy/docker/build-pi-bundle.sh (dist/pi/), which holds ./racking-server.
+# Runtime image around a PREBUILT crewwire-server (aarch64 for a Raspberry Pi 5): no Rust toolchain, no compile.
+# The build context is the bundle made by deploy/docker/build-pi-bundle.sh (dist/pi/), which holds ./crewwire-server.
 # Same user, directories, healthcheck and entrypoint as the root Dockerfile.
 FROM debian:bookworm-slim
-RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin racking \
+RUN useradd --uid 10001 --user-group --no-create-home --shell /usr/sbin/nologin crewwire \
     && mkdir /data /config \
     && chown 10001:10001 /data
-COPY racking-server /usr/local/bin/racking-server
+COPY crewwire-server /usr/local/bin/crewwire-server
 # No config, token or data is baked in: mount /config/server.toml read-only
 # and keep the database on the /data volume.
 WORKDIR /data
@@ -15,5 +15,5 @@ EXPOSE 7878
 # GET /help needs no token; bash is in the image, curl is not.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7878 && printf 'GET /help HTTP/1.0\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
-ENTRYPOINT ["racking-server"]
+ENTRYPOINT ["crewwire-server"]
 CMD ["--config", "/config/server.toml"]

@@ -1,8 +1,8 @@
 # Semantic Versioning 2.0.0 grammar (https://semver.org/spec/v2.0.0.html), read by the
-# tests of both parsers: racking-server's types::Version and rack's update::version.
+# tests of both parsers: crewwire-server's types::Version and crew's update::version.
 # `ok V` must parse, `bad V` must not; `<empty>` stands for the empty string.
 # `lt A B`: A has lower SemVer precedence than B (both parsers order versions:
-# rack to pick an update, the server to announce one).
+# crew to pick an update, the server to announce one).
 ok 0.1.0
 ok 1.2.3
 ok 10.20.30

@@ -1,11 +1,11 @@
 # Helpers for run.sh (sourced, not run). Everything lives under $ROOT, made by
 # run.sh with mktemp -d, so nothing here reads or writes the owner's real
-# ~/.config/rack, ~/.claude settings or real racking-server.
+# ~/.config/crew, ~/.claude settings or real crewwire-server.
 
 # Every agent runs with a clean environment: the session running this script
 # may export CLAUDE_CODE_MESSAGING_SOCKET and friends, and a child that saw
-# them would talk to the wrong inbox. XDG_CONFIG_HOME moves rack's config
-# directory (rack.conf, state, policy, audit) into the agent's temp home.
+# them would talk to the wrong inbox. XDG_CONFIG_HOME moves crew's config
+# directory (crew.conf, state, policy, audit) into the agent's temp home.
 clean() {
   local who=$1
   shift
@@ -15,14 +15,14 @@ clean() {
     XDG_CONFIG_HOME="$ROOT/$who/xdg" "$@"
 }
 
-# rack as one agent, e.g. `rk boss send w1 ...`.
+# crew as one agent, e.g. `rk boss send w1 ...`.
 rk() {
   local who=$1
   shift
-  clean "$who" "$BIN/rack" "$@"
+  clean "$who" "$BIN/crew" "$@"
 }
 
-# Raw API read as boss, for fields rack prints only in prose (kind, hops,
+# Raw API read as boss, for fields crew prints only in prose (kind, hops,
 # reply_to, from_role). The token goes through a header file so it never
 # shows on a command line.
 api() {

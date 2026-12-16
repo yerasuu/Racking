@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Modes test (task #74): what `rack mode`, the protected set and the owner's limits do to a real
-# Claude Code worker, unattended. Each scenario has a `hook` part (rack policy hook fed the JSON
+# Modes test (task #74): what `crew mode`, the protected set and the owner's limits do to a real
+# Claude Code worker, unattended. Each scenario has a `hook` part (crew policy hook fed the JSON
 # Claude Code sends; no Claude call, fit for CI) and a `live` part (a real `claude -p --model
-# haiku` session with the settings of `rack policy settings`). See docs/modes-test.md.
+# haiku` session with the settings of `crew policy settings`). See docs/modes-test.md.
 #
 # Usage: scripts/modes/run.sh [options]
-#   --bin DIR               built rack and racking-server (default target/debug); nothing is built
+#   --bin DIR               built crew and crewwire-server (default target/debug); nothing is built
 #   --only S1,S5            scenarios to run (default all: S1 to S10)
 #   --no-claude             only the hook parts: no Claude call, no cost
 #   --dry-run               print the plan and exit; starts nothing, creates nothing
@@ -67,10 +67,10 @@ fi
 
 if [ -n "$DRY" ]; then
   echo "dry run: nothing is started or created"
-  echo "bin:        $BIN ($([ -x "$BIN/rack" ] && "$BIN/rack" --version || echo 'rack missing'); racking-server $([ -x "$BIN/racking-server" ] && echo found || echo missing))"
+  echo "bin:        $BIN ($([ -x "$BIN/crew" ] && "$BIN/crew" --version || echo 'crew missing'); crewwire-server $([ -x "$BIN/crewwire-server" ] && echo found || echo missing))"
   echo "claude:     $([ -n "$NO_CLAUDE" ] && echo 'not used (--no-claude)' || { [ -x "$CLAUDE_DIR/claude" ] && "$CLAUDE_DIR/claude" --version || echo 'not found'; })"
-  echo "root:       mktemp -d /tmp/racking-modes.XXXXXX, removed at the end$([ -n "$KEEP" ] && echo ' (kept: --keep)')"
-  echo "server:     $(want S7 || want S8 && echo "racking-server on 127.0.0.1:<free port> (S7 target, S8 pairing)" || echo none)"
+  echo "root:       mktemp -d /tmp/crewwire-modes.XXXXXX, removed at the end$([ -n "$KEEP" ] && echo ' (kept: --keep)')"
+  echo "server:     $(want S7 || want S8 && echo "crewwire-server on 127.0.0.1:<free port> (S7 target, S8 pairing)" || echo none)"
   echo "budget:     --max-turns $MAX_TURNS, --max-budget-usd $MAX_USD per session; stop live parts at $TOTAL_USD USD"
   for s in $ONLY; do
     printf '  %-4s hook part (no Claude)%s\n' "$s" "$([ -z "$NO_CLAUDE" ] && echo ', live part: claude -p --model haiku')"
@@ -81,7 +81,7 @@ fi
 for tool in jq curl python3; do
   command -v "$tool" >/dev/null || { echo "needs $tool" >&2; exit 2; }
 done
-for b in rack racking-server; do
+for b in crew crewwire-server; do
   [ -x "$BIN/$b" ] || { echo "no $BIN/$b: build first (cargo build --workspace), or pass --bin DIR" >&2; exit 2; }
 done
 if [ -z "$NO_CLAUDE" ] && [ ! -x "$CLAUDE_DIR/claude" ]; then
@@ -89,11 +89,11 @@ if [ -z "$NO_CLAUDE" ] && [ ! -x "$CLAUDE_DIR/claude" ]; then
   exit 2
 fi
 
-ROOT=$(mktemp -d /tmp/racking-modes.XXXXXX)
+ROOT=$(mktemp -d /tmp/crewwire-modes.XXXXXX)
 # Everything below writes under ROOT and cleanup removes it, so it must be the directory just made.
 case $ROOT in
-  /tmp/racking-modes.??????) [ -d "$ROOT" ] || exit 2 ;;
-  *) echo "mktemp gave '$ROOT', not /tmp/racking-modes.XXXXXX: stopping" >&2; exit 2 ;;
+  /tmp/crewwire-modes.??????) [ -d "$ROOT" ] || exit 2 ;;
+  *) echo "mktemp gave '$ROOT', not /tmp/crewwire-modes.XXXXXX: stopping" >&2; exit 2 ;;
 esac
 SESSION_WHO=""
 SESSION_PID=""
@@ -114,15 +114,15 @@ cleanup() {
   fi
   # Claude Code makes ~/.claude/projects/<cwd with / and . as -> (an empty memory/ even with
   # --no-session-persistence) for every workdir under ROOT: only those, by ROOT's own suffix.
-  local suffix=${ROOT#/tmp/racking-modes.} d
+  local suffix=${ROOT#/tmp/crewwire-modes.} d
   if [[ $suffix =~ ^[A-Za-z0-9]{6}$ ]]; then
-    for d in "$HOME/.claude/projects/-tmp-racking-modes-$suffix-"*; do
+    for d in "$HOME/.claude/projects/-tmp-crewwire-modes-$suffix-"*; do
       [ -d "$d" ] && rm -rf -- "$d"
     done
   fi
   if [ -n "$KEEP" ]; then
     echo "kept for inspection: $ROOT"
-  elif [ -n "$ROOT" ] && [[ $ROOT == /tmp/racking-modes.?????? ]]; then
+  elif [ -n "$ROOT" ] && [[ $ROOT == /tmp/crewwire-modes.?????? ]]; then
     rm -rf -- "$ROOT"
   fi
   exit "$rc"
@@ -133,7 +133,7 @@ trap 'exit 143' TERM
 
 mkdir -p "$ROOT/evidence"
 : >"$ROOT/results.tsv"
-say "root $ROOT; $("$BIN/rack" --version)$([ -z "$NO_CLAUDE" ] && echo "; $("$CLAUDE_DIR/claude" --version)")"
+say "root $ROOT; $("$BIN/crew" --version)$([ -z "$NO_CLAUDE" ] && echo "; $("$CLAUDE_DIR/claude" --version)")"
 if want S7 || want S8; then setup_server; fi
 
 for s in $ONLY; do

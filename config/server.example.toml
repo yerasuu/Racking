@@ -1,4 +1,4 @@
-# Racking server configuration for the container (compose.yaml).
+# Crewwire server configuration for the container (compose.yaml).
 # Copy to config/server.toml (never commit it), replace every CHANGE-ME with
 # the output of `openssl rand -hex 32`, then chmod 600.
 
@@ -6,7 +6,7 @@
 # port cannot reach it, and it accepts any peer: Docker NATs published ports,
 # so the server sees the bridge address, not the client, and allow_from cannot
 # tell clients apart. Exposure is decided ONLY by where compose.yaml publishes
-# the port (RACKING_BIND_IP, default 127.0.0.1: never 0.0.0.0 or a public
+# the port (CREWWIRE_BIND_IP, default 127.0.0.1: never 0.0.0.0 or a public
 # address) and, for the Internet, by Traefik with TLS. Real access control is
 # the tokens, roles and limits below. Do not copy these three lines to a
 # server that runs outside a container.
@@ -18,7 +18,7 @@ allow_from = ["0.0.0.0/0", "::/0"]
 # port so Traefik is the only peer: trust its X-Forwarded-For, so per-address
 # limits and logs see the real client. Never set it while the port is
 # published (the default compose.yaml), or any client can claim any address.
-# Use the subnet of the compose network (docker network inspect racking_default).
+# Use the subnet of the compose network (docker network inspect crewwire_default).
 # trusted_proxies = ["172.18.0.0/16"]
 
 # Seconds SIGTERM or SIGINT lets requests in flight finish before the server

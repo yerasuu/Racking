@@ -1,10 +1,10 @@
-# rack unlink
+# crew unlink
 
 ## Purpose
 
-Admin agents only: removes a stored link. `rack unlink NAME` removes the link between your agent and `NAME`; `rack unlink A B` the link between two other agents. Use it only when the owner asks; it goes to the audit log.
+Admin agents only: removes a stored link. `crew unlink NAME` removes the link between your agent and `NAME`; `crew unlink A B` the link between two other agents. Use it only when the owner asks; it goes to the audit log.
 
-An agent that joined through an invite of the other agent exists for that link, so it loses its token too; its jobs are kept. A link made with `rack link --pair` only stops the two workers from reaching each other. Agents of the config file are never removed, and their implicit links with every agent cannot be removed.
+An agent that joined through an invite of the other agent exists for that link, so it loses its token too; its jobs are kept. A link made with `crew link --pair` only stops the two workers from reaching each other. Agents of the config file are never removed, and their implicit links with every agent cannot be removed.
 
 ## Options
 
@@ -14,8 +14,8 @@ An agent that joined through an invite of the other agent exists for that link, 
 ## Examples
 
 ```sh
-rack unlink mac
-rack unlink mac pc
+crew unlink mac
+crew unlink mac pc
 ```
 
 ## Prints

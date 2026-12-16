@@ -96,6 +96,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "crewwire-cli"
+version = "0.2.2"
+dependencies = [
+ "crewwire-server",
+ "minisign-verify",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "crewwire-mcp"
+version = "0.2.2"
+dependencies = [
+ "crewwire-cli",
+ "crewwire-server",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "crewwire-server"
+version = "0.2.2"
+dependencies = [
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "signal-hook",
+ "tiny_http",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "ureq",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -481,48 +523,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
-]
-
-[[package]]
-name = "rack"
-version = "0.2.2"
-dependencies = [
- "minisign-verify",
- "racking-server",
- "serde",
- "serde_json",
- "sha2",
- "signal-hook",
- "toml",
- "ureq",
-]
-
-[[package]]
-name = "racking-mcp"
-version = "0.2.2"
-dependencies = [
- "rack",
- "racking-server",
- "serde",
- "serde_json",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "racking-server"
-version = "0.2.2"
-dependencies = [
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "signal-hook",
- "tiny_http",
- "toml",
- "tracing",
- "tracing-subscriber",
- "ureq",
 ]
 
 [[package]]

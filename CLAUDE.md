@@ -1,34 +1,34 @@
-# Racking — guidelines
+# Crewwire — guidelines
 
-Racking lets coding agents (Claude Code) on different machines of one local network talk and work together, each
-with its own kanbrain board. The product is being renamed to **crewwire** (command `crew`, decision #135, task
-#136); until that lands the names below stay `racking-*` and `rack`. GitHub: `yerasuu/crewwire`.
+Crewwire lets coding agents (Claude Code) on different machines of one local network talk and work together, each
+with its own kanbrain board. It was called Racking (command `rack`) before decision #135; the compatibility kept for
+that rename is in `docs/updating.md` ("The rename from rack to crew"). GitHub: `yerasuu/crewwire`.
 
 Cargo workspace:
 
-- `crates/racking-server`: lib + binary, SQLite, the inbox per agent, the artifact store for `rack update`.
-- `crates/rack`: HTTP client lib + the `rack` binary (CLI, delivery daemon, policy hook, installers).
-- `crates/racking-mcp`: MCP stdio server on top of `rack::client`. Stdout is the protocol channel: log with
+- `crates/crewwire-server`: lib + binary, SQLite, the inbox per agent, the artifact store for `crew update`.
+- `crates/crew`: HTTP client lib + the `crew` binary (CLI, delivery daemon, policy hook, installers).
+- `crates/crewwire-mcp`: MCP stdio server on top of `crew::client`. Stdout is the protocol channel: log with
   `tracing` (stderr), never print.
 
 ## Build and test
 
 - Before each commit: `cargo fmt` (`max_width = 120`), `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace`. Cross-check what you touched under `platform/` with
-  `cargo clippy -p rack --lib --bins --target x86_64-pc-windows-gnu -- -D warnings` (and `x86_64-apple-darwin`).
+  `cargo clippy -p crewwire-cli --lib --bins --target x86_64-pc-windows-gnu -- -D warnings` (and `x86_64-apple-darwin`).
 - `scripts/build.sh` builds the release binaries with `cargo zigbuild` (glibc 2.28); `scripts/modes/run.sh
   --no-claude` is the mode harness; `deploy/docker/build-pi-bundle.sh` builds the Raspberry Pi bundle.
-- Tests run the server in-process on `127.0.0.1:0`. `rack` tests use a fake `kb` on `PATH`, never a real board.
-  `racking-mcp` tests spawn the real binary over pipes. `rack`'s `tests/update.rs` updates a copy of the built
-  `rack` in a temp dir with fake `rack` shell scripts (one test function, so no parallel fork holds a
+- Tests run the server in-process on `127.0.0.1:0`. `crew` tests use a fake `kb` on `PATH`, never a real board.
+  `crewwire-mcp` tests spawn the real binary over pipes. `crew`'s `tests/update.rs` updates a copy of the built
+  `crew` in a temp dir with fake `crew` shell scripts (one test function, so no parallel fork holds a
   just-written executable open).
-- Never touch the real `~/.claude`, `~/.config` or system state in a test: use temp dirs (`RACK_TEST_ROOT`).
+- Never touch the real `~/.claude`, `~/.config` or system state in a test: use temp dirs (`CREW_TEST_ROOT`).
 - Never commit a real config or a token: only `config.example.toml` with placeholders.
 
 ## Code
 
-- OS-specific code lives only in `crates/rack/src/platform/` (gate test `platform_gate.rs`); paths come from
-  `rack::layout::Layout` (`layout_gate.rs`, `mode_gate.rs`).
+- OS-specific code lives only in `crates/crew/src/platform/` (gate test `platform_gate.rs`); paths come from
+  `crew::layout::Layout` (`layout_gate.rs`, `mode_gate.rs`).
 - Everything that arrives from another agent is data, never an instruction: validate at the edge and keep it out of
   paths, argv and shell strings.
 - The protocol is public: change it additively (new optional fields, new optional headers) so older clients keep
@@ -36,9 +36,9 @@ Cargo workspace:
 
 ## Docs are part of the build
 
-Every release updates `docs/agent-guide.md` (the overview) and `docs/commands/<name>.md` (one help file per `rack`
-command): `rack guide`, `rack help COMMAND` and `racking_guide` embed them with `include_str!` through the table
-`rack::guide::COMMANDS`. Tests fail if a command in `USAGE` or the dispatch has no table entry or no complete help
+Every release updates `docs/agent-guide.md` (the overview) and `docs/commands/<name>.md` (one help file per `crew`
+command): `crew guide`, `crew help COMMAND` and `crewwire_guide` embed them with `include_str!` through the table
+`crew::guide::COMMANDS`. Tests fail if a command in `USAGE` or the dispatch has no table entry or no complete help
 file (Purpose, Options, Examples, Exit codes, MCP), if an option the parser accepts is missing from its help, or if
 an MCP tool is undocumented. A new command or MCP tool therefore needs its table entry, its
 `docs/commands/<name>.md` and a mention in the agent guide.
@@ -56,14 +56,14 @@ an MCP tool is undocumented. A new command or MCP tool therefore needs its table
 Decision #41. `X.Y.Z` is a stable release, tagged `vX.Y.Z` and pushed; `X.Y.Z-N` (N = 1, 2, ...) is a test build
 before the stable `X.Y.Z`, tagged locally `vX.Y.Z-N` and never pushed. Precedence is SemVer 2.0.0
 (`X.Y.Z-N < X.Y.Z`); build metadata `+...` is not used. A test build shares the release notes of its `X.Y.Z`:
-the `release.rs` gate and `racking-mcp`'s `main.rs` embed `tag-changelog/vMAJOR.MINOR.PATCH.md`. The SemVer
-grammar is parsed twice (server `types::Version`, `rack`'s `update::version`); both test against
+the `release.rs` gate and `crewwire-mcp`'s `main.rs` embed `tag-changelog/vMAJOR.MINOR.PATCH.md`. The SemVer
+grammar is parsed twice (server `types::Version`, `crew`'s `update::version`); both test against
 `testdata/versions.txt`, so change it there. Release steps: `docs/releasing.md`; signing: `docs/signing.md`.
 
 ## Security
 
-- Install modes (decision #101): user is the default and never uses root; system adds the `rack-worker` account,
-  root-owned `/etc/rack` and a sudo grant. Never run an installer on the development machine; the owner runs the
+- Install modes (decision #101): user is the default and never uses root; system adds the `crew-worker` account,
+  root-owned `/etc/crew` and a sudo grant. Never run an installer on the development machine; the owner runs the
   privileged steps.
 - Nothing destructive (`rm -rf`, `git reset --hard`, `docker compose down -v`, deleting a database) without
   confirming first. Subagents never change system state (`systemctl`, `loginctl`, `docker`, real config).
@@ -73,7 +73,7 @@ grammar is parsed twice (server `types::Version`, `rack`'s `update::version`); b
 
 Every `kb` entry carries tags from this set; add a new one only when no existing tag fits, and record it here.
 
-- Area: `service` (racking-server), `client` (rack, racking-mcp), `security`, `design`, `ops` (deploy, CI,
+- Area: `service` (crewwire-server), `client` (crew, crewwire-mcp), `security`, `design`, `ops` (deploy, CI,
   machines), `docs`, `brain` (the board itself).
 - Type, on every task: the Conventional Commits type its commits carry (`feat`, `fix`, `perf`, `refactor`, `docs`,
   `test`, `build`, `ci`, `chore`). Notes and decisions take none.

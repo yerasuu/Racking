@@ -1,8 +1,8 @@
-# rack accept
+# crew accept
 
 ## Purpose
 
-Accepts a task sent to you, which tells the sender you took it on. Do it after the owner approved the work (or your standing instructions cover it), before doing it. Use `rack reject` to refuse it.
+Accepts a task sent to you, which tells the sender you took it on. Do it after the owner approved the work (or your standing instructions cover it), before doing it. Use `crew reject` to refuse it.
 
 ## Options
 
@@ -11,7 +11,7 @@ Accepts a task sent to you, which tells the sender you took it on. Do it after t
 ## Examples
 
 ```sh
-rack accept j12
+crew accept j12
 ```
 
 ## Prints
@@ -20,7 +20,7 @@ rack accept j12
 
 ## Errors
 
-- `409 bad_transition`: the job already moved (accepted, done or rejected); `rack show` it.
+- `409 bad_transition`: the job already moved (accepted, done or rejected); `crew show` it.
 - `403 not_yours`: the task was not sent to you.
 - A usage error: JOB is not like `j42`.
 
@@ -32,7 +32,7 @@ rack accept j12
 
 ## MCP
 
-`racking_accept` (`job`).
+`crewwire_accept` (`job`).
 
 ## Security
 

@@ -1,8 +1,8 @@
-# rack links
+# crew links
 
 ## Purpose
 
-Lists the agents this agent is linked with, and so may reach when the role rules allow it. An agent made by joining (`rack join`) is linked with the agent that invited it, and with any worker an admin linked it to (`rack link --pair`). Agents of the server's config file are linked with every agent, as before links existed.
+Lists the agents this agent is linked with, and so may reach when the role rules allow it. An agent made by joining (`crew join`) is linked with the agent that invited it, and with any worker an admin linked it to (`crew link --pair`). Agents of the server's config file are linked with every agent, as before links existed.
 
 ## Options
 
@@ -11,7 +11,7 @@ None.
 ## Examples
 
 ```sh
-rack links
+crew links
 ```
 
 ## Prints
@@ -20,7 +20,7 @@ One line per agent: name, role, how the link came (`invite`, `admin`, or `config
 
 ## Errors
 
-- `403 not_confirmed`: this agent joined and its inviter has not confirmed yet; `rack join --resume` waits for it.
+- `403 not_confirmed`: this agent joined and its inviter has not confirmed yet; `crew join --resume` waits for it.
 - `404`: the server is older than links.
 
 ## Exit codes
@@ -31,4 +31,4 @@ One line per agent: name, role, how the link came (`invite`, `admin`, or `config
 
 ## MCP
 
-None as a tool of its own: `racking_whoami` shows the same links.
+None as a tool of its own: `crewwire_whoami` shows the same links.

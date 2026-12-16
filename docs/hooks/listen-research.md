@@ -1,6 +1,6 @@
-# Waking a session through its inbox socket (`rack listen`, experimental)
+# Waking a session through its inbox socket (`crew listen`, experimental)
 
-Research for decision #33, option A (task #35, part of #43): can a long-lived process on the machine wake an idle Claude Code session when a Racking job arrives, without anyone typing? Checked on 2026-10-28 with Claude Code 2.1.266 on Linux.
+Research for decision #33, option A (task #35, part of #43): can a long-lived process on the machine wake an idle Claude Code session when a Crewwire job arrives, without anyone typing? Checked on 2026-10-28 with Claude Code 2.1.266 on Linux.
 
 ## What the official docs say
 
@@ -20,12 +20,12 @@ The docs do not give the format of the line that carries the message.
 
 ## What was tested (Linux, 2.1.266)
 
-A throwaway `claude -p --input-format stream-json --model haiku --tools ""` session in a temp directory, with `--setting-sources project` and a `--settings` file whose `SessionStart` hook records the socket path; a throwaway `racking-server` on 127.0.0.1 with a temp data dir.
+A throwaway `claude -p --input-format stream-json --model haiku --tools ""` session in a temp directory, with `--setting-sources project` and a `--settings` file whose `SessionStart` hook records the socket path; a throwaway `crewwire-server` on 127.0.0.1 with a temp data dir.
 
 - A plain-text line is rejected: the session's `--debug` log says `Failed to parse JSON line`. The same log prints the format to use (`[uds-messaging] Inject messages`): `{"type":"user","message":{"role":"user","content":"hello"}}`, after the optional auth line. This comes from the tool's own log, not from the docs, so it may change without notice.
 - With that line, a session that had never had a turn started one and answered (`Routed user message to queue`). Asked where the text came from, it answered "another session", not the user.
 - `crossSessionInbound: "refuse"` dropped it (`refused inbound peer message`); with no value and the default permission mode it was delivered.
-- `rack listen` started in the background by the `SessionStart` hook kept running after the hook ended, saw a job sent by another agent, and woke the idle session with one message. When the session ended, the listener exited at its next round (within one 55 s wait) without moving the cursor.
+- `crew listen` started in the background by the `SessionStart` hook kept running after the hook ended, saw a job sent by another agent, and woke the idle session with one message. When the session ended, the listener exited at its next round (within one 55 s wait) without moving the cursor.
 - With `--permission-mode bypassPermissions` and no `crossSessionInbound`, the message was held (`cause=no-mode-asserted`, `from=unknown`), even with the token on the auth line: the backgrounded listener is not recognised as the session's own child. Such a session needs `"crossSessionInbound": "accept"`.
 
 Not tested: native Windows (named pipe, required auth line), macOS, an interactive terminal session, a busy session.
@@ -40,7 +40,7 @@ The owner adds to the session's settings (prefer `--settings` for the agent's se
   "hooks": {
     "SessionStart": [
       { "hooks": [ { "type": "command",
-        "command": "rack listen </dev/null >/dev/null 2>>\"$HOME/.config/rack/listen.log\" &" } ] }
+        "command": "crew listen </dev/null >/dev/null 2>>\"$HOME/.config/crew/listen.log\" &" } ] }
     ]
   }
 }

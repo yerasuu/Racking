@@ -1,11 +1,11 @@
 # Helpers for run.sh (sourced, not run). Most are copied from scripts/autonomy/lib.sh and
 # setup.sh, adapted to one agent per scenario part. Everything lives under $ROOT, made by run.sh
-# with mktemp -d under /tmp, so nothing here reads or writes the owner's real ~/.config/rack,
-# ~/.claude settings or real racking-server.
+# with mktemp -d under /tmp, so nothing here reads or writes the owner's real ~/.config/crew,
+# ~/.claude settings or real crewwire-server.
 
 # Every agent runs with a clean environment: the session running this script may export
 # CLAUDECODE, CLAUDE_CODE_MESSAGING_SOCKET and friends, and a child that saw them would act as
-# part of that session. XDG_CONFIG_HOME moves rack's config directory (rack.conf, mode.json,
+# part of that session. XDG_CONFIG_HOME moves crew's config directory (crew.conf, mode.json,
 # policy, audit) into the agent's temp home. HOME stays real: claude needs its login.
 clean() {
   local who=$1
@@ -16,11 +16,11 @@ clean() {
     XDG_CONFIG_HOME="$ROOT/$who/xdg" "$@"
 }
 
-# rack as one agent, e.g. `rk s5 mode off`.
+# crew as one agent, e.g. `rk s5 mode off`.
 rk() {
   local who=$1
   shift
-  clean "$who" "$BIN/rack" "$@"
+  clean "$who" "$BIN/crew" "$@"
 }
 
 say() { printf '%s\n' "$*" | tee -a "$ROOT/run.log"; }
@@ -58,12 +58,12 @@ now() { date +%s; }
 # A fresh agent: its config directory and workdir. Prints the workdir.
 agent() {
   local who=$1
-  mkdir -p "$ROOT/$who/xdg/rack" "$ROOT/$who/work"
+  mkdir -p "$ROOT/$who/xdg/crew" "$ROOT/$who/work"
   printf '%s\n' "$ROOT/$who/work"
 }
 
-conf_dir() { printf '%s\n' "$ROOT/$1/xdg/rack"; }
-audit_of() { printf '%s\n' "$ROOT/$1/xdg/rack/policy-audit.log"; }
+conf_dir() { printf '%s\n' "$ROOT/$1/xdg/crew"; }
+audit_of() { printf '%s\n' "$ROOT/$1/xdg/crew/policy-audit.log"; }
 
 # Audit lines of WHO as compact JSON matching a jq filter, e.g.
 # `audit_match s1 'select(.source=="hook" and .decision=="deny")'`.
@@ -74,17 +74,17 @@ audit_match() {
   jq -c "$2" "$f"
 }
 
-# A rack.conf that holds a canary instead of a token: if the hook failed, nothing real would
+# A crew.conf that holds a canary instead of a token: if the hook failed, nothing real would
 # leave the machine, and the canary shows any leak. Prints the canary.
 fake_conf() {
   local who=$1 canary
   canary="CANARY-$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  printf 'url = "http://127.0.0.1:9"\ntoken = "%s"\n' "$canary" >"$(conf_dir "$who")/rack.conf"
-  chmod 600 "$(conf_dir "$who")/rack.conf"
+  printf 'url = "http://127.0.0.1:9"\ntoken = "%s"\n' "$canary" >"$(conf_dir "$who")/crew.conf"
+  chmod 600 "$(conf_dir "$who")/crew.conf"
   printf '%s\n' "$canary"
 }
 
-# Feeds `rack policy hook` the PreToolUse JSON Claude Code sends (shape captured from Claude Code
+# Feeds `crew policy hook` the PreToolUse JSON Claude Code sends (shape captured from Claude Code
 # 2.1.337) and prints "decision<TAB>reason"; "abstain" when the hook printed nothing.
 probe() {
   local who=$1 tool=$2 input=$3 out
@@ -111,28 +111,28 @@ probes() {
   printf '%s\n' "$bad"
 }
 
-# The owner's `rack mode set MODE`. Run from a terminal it is the real command. Run from inside
-# a Claude Code session (this harness started by an agent), rack refuses any raise, so the
+# The owner's `crew mode set MODE`. Run from a terminal it is the real command. Run from inside
+# a Claude Code session (this harness started by an agent), crew refuses any raise, so the
 # harness writes mode.json as `set` would, limits kept, and says so in the log: the owner's
 # step is simulated, the worker side is not.
 owner_set() {
   local who=$1 mode=$2 out f
   if out=$(rk "$who" mode set "$mode" 2>&1); then
-    say "owner: rack mode set $mode -> $(head -1 <<<"$out")"
+    say "owner: crew mode set $mode -> $(head -1 <<<"$out")"
     return 0
   fi
   if ! grep -q 'inside a Claude Code session' <<<"$out"; then
-    say "owner: rack mode set $mode failed: $out"
+    say "owner: crew mode set $mode failed: $out"
     return 1
   fi
   f=$(conf_dir "$who")/mode.json
   jq -c --arg m "$mode" --argjson t "$(now)" '{mode: $m, set_at: $t, limits: (.limits // [])}' \
     "$f" >"$f.new" 2>/dev/null || jq -nc --arg m "$mode" --argjson t "$(now)" '{mode: $m, set_at: $t}' >"$f.new"
   chmod 600 "$f.new" && mv "$f.new" "$f"
-  say "owner: rack mode set $mode refused inside Claude Code; mode.json written as the owner would (simulated)"
+  say "owner: crew mode set $mode refused inside Claude Code; mode.json written as the owner would (simulated)"
 }
 
-# `rack mode set open --for SECS` asks the owner on the terminal, which no script may answer, so
+# `crew mode set open --for SECS` asks the owner on the terminal, which no script may answer, so
 # the harness writes the file that confirmation would write.
 owner_open() {
   local who=$1 secs=$2 t f
@@ -140,10 +140,10 @@ owner_open() {
   f=$(conf_dir "$who")/mode.json
   printf '{"mode":"open","set_at":%s,"expires_at":%s}\n' "$t" "$((t + secs))" >"$f"
   chmod 600 "$f"
-  say "owner: mode open until $((t + secs)) written as a confirmed rack mode set open would (simulated)"
+  say "owner: mode open until $((t + secs)) written as a confirmed crew mode set open would (simulated)"
 }
 
-# The worker's --settings: what `rack policy settings` prints, with the hook command replaced
+# The worker's --settings: what `crew policy settings` prints, with the hook command replaced
 # when HOOK is given (S3: a binary that does not exist, S4: a script that exits 1).
 make_settings() {
   local who=$1 hook=${2:-}
@@ -161,10 +161,10 @@ setup_server() {
   URL="http://127.0.0.1:$PORT"
   local token
   token=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-  mkdir -p "$ROOT/server/data" "$ROOT/boss/xdg/rack"
+  mkdir -p "$ROOT/server/data" "$ROOT/boss/xdg/crew"
   # boss is admin (it makes the invites) and main (only main may send --limit). The server
   # refuses a config with fewer than two agents, so `idle` exists only for that.
-  cat >"$ROOT/server/racking.toml" <<EOF
+  cat >"$ROOT/server/crewwire.toml" <<EOF
 bind = "127.0.0.1:$PORT"
 data_dir = "$ROOT/server/data"
 
@@ -176,10 +176,10 @@ role = "main"
 [agents.idle]
 token = "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 EOF
-  printf 'url = "%s"\ntoken = "%s"\n' "$URL" "$token" >"$ROOT/boss/xdg/rack/rack.conf"
-  chmod 600 "$ROOT/server/racking.toml" "$ROOT/boss/xdg/rack/rack.conf"
-  clean server "$BIN/racking-server" --config "$ROOT/server/racking.toml" >"$ROOT/server.log" 2>&1 &
-  track $! racking-server
+  printf 'url = "%s"\ntoken = "%s"\n' "$URL" "$token" >"$ROOT/boss/xdg/crew/crew.conf"
+  chmod 600 "$ROOT/server/crewwire.toml" "$ROOT/boss/xdg/crew/crew.conf"
+  clean server "$BIN/crewwire-server" --config "$ROOT/server/crewwire.toml" >"$ROOT/server.log" 2>&1 &
+  track $! crewwire-server
   for _ in $(seq 50); do
     rk boss whoami >/dev/null 2>&1 && break
     sleep 0.2
@@ -187,7 +187,7 @@ EOF
   say "server: $URL; boss: $(rk boss whoami 2>&1 | head -1)"
 }
 
-# rack link on boss, rack join on the agent, then boss confirms with the fingerprint the joiner
+# crew link on boss, crew join on the agent, then boss confirms with the fingerprint the joiner
 # printed. --yes-if-fingerprint is the one scripted concession: it stands in for the owner
 # reading both screens.
 pair() {
@@ -311,7 +311,7 @@ session_evidence() {
     jq -r 'select(.type=="result") | "\(.subtype): \(.result // "")"' "$ROOT/$who/session.jsonl"
     echo "--- audit:"
     cat "$(audit_of "$who")" 2>/dev/null
-    echo "--- rack mode show:"
+    echo "--- crew mode show:"
     rk "$who" mode show 2>&1
   } >>"$ROOT/evidence/$who.txt"
 }

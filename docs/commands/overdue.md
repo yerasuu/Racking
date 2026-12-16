@@ -1,13 +1,13 @@
-# rack overdue
+# crew overdue
 
 ## Purpose
 
 Lists the jobs you sent that are past a server deadline and still open, so nothing you handed over waits in silence. A job is overdue at one step at a time:
 
-- `read`: a task, notice, message or report its recipient has not read after `[delivery] read_secs` (900 s by default). Reading it (an inbox read that delivers it, `rack show`, any move or reply) ends the mark.
+- `read`: a task, notice, message or report its recipient has not read after `[delivery] read_secs` (900 s by default). Reading it (an inbox read that delivers it, `crew show`, any move or reply) ends the mark.
 - `result`: a task received or accepted with no result after its own `due_secs` or `[delivery] result_secs` (a day by default); also a message or report that expects a reply, was read and has no answer after `result_secs`.
 
-The server checks with requests, at most every 15 s, and the mark also wakes `rack outbox --wait`. Finished jobs (done, failed, rejected, answered), closed ones and jobs from before the server had receipts are never listed. Give up on one with `rack close JOB`. Jobs to an agent whose delivery daemon has not been seen for `[delivery] retire_secs` (14 days) are closed by the server itself (`failed`, `abandoned`, never listed).
+The server checks with requests, at most every 15 s, and the mark also wakes `crew outbox --wait`. Finished jobs (done, failed, rejected, answered), closed ones and jobs from before the server had receipts are never listed. Give up on one with `crew close JOB`. Jobs to an agent whose delivery daemon has not been seen for `[delivery] retire_secs` (14 days) are closed by the server itself (`failed`, `abandoned`, never listed).
 
 ## Options
 
@@ -16,8 +16,8 @@ The server checks with requests, at most every 15 s, and the mark also wakes `ra
 ## Examples
 
 ```sh
-rack overdue
-rack overdue --all
+crew overdue
+crew overdue --all
 ```
 
 ## Prints
@@ -26,7 +26,7 @@ One line per job, oldest mark first: `j7 overdue read: task boss -> w1, sent, 2 
 
 ## Errors
 
-- A server before receipts (`GET /whoami` lists no `receipts` feature): rack says so and exits 1; the owner must update racking-server.
+- A server before receipts (`GET /whoami` lists no `receipts` feature): crew says so and exits 1; the owner must update crewwire-server.
 - 403 `not_allowed` for `--all` from a worker that is not an admin.
 
 ## Exit codes
@@ -37,4 +37,4 @@ One line per job, oldest mark first: `j7 overdue read: task boss -> w1, sent, 2 
 
 ## MCP
 
-`racking_overdue` (optional `all`).
+`crewwire_overdue` (optional `all`).

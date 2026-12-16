@@ -1,4 +1,4 @@
-# rack pull
+# crew pull
 
 ## Purpose
 
@@ -7,24 +7,24 @@ Turns new inbox jobs into entries on your local kanbrain board, through the `kb`
 ## Options
 
 - `--notes` make a `kb` note of each report instead of only printing it.
-- `--repo NAME` the name of this repository on the board. Default: `RACK_REPO`, else the name of the current folder.
+- `--repo NAME` the name of this repository on the board. Default: `CREW_REPO`, else the name of the current folder.
 - `--dir DIR` where attachments of pulled jobs are downloaded (sha256 verified, never run). Default: a `files` folder next to the state file.
-- `--state FILE` (also `RACK_STATE`) the state file with the pull cursor and the links between jobs and board entries. Default `~/.config/rack/state.json` (`%APPDATA%\rack\state.json` on Windows).
+- `--state FILE` (also `CREW_STATE`) the state file with the pull cursor and the links between jobs and board entries. Default `~/.config/crew/state.json` (`%APPDATA%\crew\state.json` on Windows).
 
 ## Examples
 
 ```sh
-rack pull
-rack pull --notes --repo racking
+crew pull
+crew pull --notes --repo crewwire
 ```
 
 ## Prints
 
-One line per job: `j1 task from linux -> #31: Run psport-probe`, `j2 result from windows -> comment on #873: ...`, `j3 report from linux -> note #5: ...`; printed-only jobs show as in `rack inbox`. `nothing new` when there is nothing. A model hint tags the task `agent-NAME` and adds a `Suggested model` line under the data notice. A job that cannot be pulled prints `jN not pulled: why`; the cursor stops before it and the next pull retries it.
+One line per job: `j1 task from linux -> #31: Run psport-probe`, `j2 result from windows -> comment on #873: ...`, `j3 report from linux -> note #5: ...`; printed-only jobs show as in `crew inbox`. `nothing new` when there is nothing. A model hint tags the task `agent-NAME` and adds a `Suggested model` line under the data notice. A job that cannot be pulled prints `jN not pulled: why`; the cursor stops before it and the next pull retries it.
 
 ## Errors
 
-- `kb` is missing or fails: the job stays `received` and unlinked; fix `kb` and run `rack pull` again. Nothing is lost.
+- `kb` is missing or fails: the job stays `received` and unlinked; fix `kb` and run `crew pull` again. Nothing is lost.
 - A usage error `cannot name this repository; pass --repo NAME`.
 
 ## Exit codes

@@ -1,14 +1,14 @@
-# Override of the root compose.yaml: build the image from a prebuilt racking-server instead of compiling it.
+# Override of the root compose.yaml: build the image from a prebuilt crewwire-server instead of compiling it.
 #
 #   docker compose -f compose.yaml -f deploy/docker/compose.prebuilt.yaml up -d --build
 #
-# Run from the repository root after deploy/docker/build-pi-bundle.sh. RACKING_PREBUILT_DIR is the bundle directory
+# Run from the repository root after deploy/docker/build-pi-bundle.sh. CREWWIRE_PREBUILT_DIR is the bundle directory
 # (default dist/pi, relative to the root compose.yaml). Every other setting (read-only root, cap_drop, user,
-# no-new-privileges, init, port on RACKING_BIND_IP, logging) comes from compose.yaml unchanged.
+# no-new-privileges, init, port on CREWWIRE_BIND_IP, logging) comes from compose.yaml unchanged.
 # On a Pi that only holds the unpacked bundle, use the bundle's own compose.yaml instead (deploy/README.md).
 services:
-  racking:
+  crewwire:
     build:
-      context: ${RACKING_PREBUILT_DIR:-dist/pi}
+      context: ${CREWWIRE_PREBUILT_DIR:-dist/pi}
       dockerfile: Dockerfile
-    image: racking-server:prebuilt
+    image: crewwire-server:prebuilt

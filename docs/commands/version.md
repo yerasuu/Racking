@@ -1,8 +1,8 @@
-# rack version
+# crew version
 
 ## Purpose
 
-Prints the version of this `rack` build. `rack --version` and `rack -V` do the same. It needs no server, token or config.
+Prints the version of this `crew` build. `crew --version` and `crew -V` do the same. It needs no server, token or config.
 
 ## Options
 
@@ -11,12 +11,12 @@ None.
 ## Examples
 
 ```sh
-rack version
+crew version
 ```
 
 ## Prints
 
-`rack 0.1.2`.
+`crew 0.1.2`.
 
 ## Exit codes
 
@@ -24,4 +24,4 @@ rack version
 
 ## MCP
 
-None for `rack`. `racking-mcp --version` prints the version of the MCP server; `racking_agents` shows the version each agent reports.
+None for `crew`. `crewwire-mcp --version` prints the version of the MCP server; `crewwire_agents` shows the version each agent reports.

@@ -28,7 +28,7 @@ cargo_ver=$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\(.*\)"/\1/p
 grep -q "^## $ver\$" CHANGELOG.md || bad "CHANGELOG.md has no '## $ver' section"
 
 # Every crate inherits the workspace version, and Cargo.lock names it for each of them.
-for crate in rack racking-server racking-mcp; do
+for crate in crewwire-cli crewwire-server crewwire-mcp; do
   lock=$(awk -v c="$crate" '$0 == "name = \"" c "\"" {getline; gsub(/[^0-9.]/, "", $0); print; exit}' Cargo.lock)
   [ "$lock" = "$ver" ] || bad "Cargo.lock has $crate at '$lock', not '$ver'"
 done

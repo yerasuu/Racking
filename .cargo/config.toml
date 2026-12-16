@@ -1,12 +1,12 @@
 # Tests (and `cargo run`) of a debug build never see this machine's real system install: the
-# binaries they spawn resolve `/etc/rack/install.toml`, `/etc/machine-id`... under this directory,
-# which does not exist, so they are the user install unless a test sets its own `RACK_TEST_ROOT`.
-# A release build ignores the variable (`rack::layout::SystemRoot::from_env`, docs/layout.md).
+# binaries they spawn resolve `/etc/crew/install.toml`, `/etc/machine-id`... under this directory,
+# which does not exist, so they are the user install unless a test sets its own `CREW_TEST_ROOT`.
+# A release build ignores the variable (`crew::layout::SystemRoot::from_env`, docs/layout.md).
 [env]
-RACK_TEST_ROOT = { value = "target/no-system-install", relative = true }
+CREW_TEST_ROOT = { value = "target/no-system-install", relative = true }
 
 # A debug build proves a root action's program root's by walking its directories only from
-# `RACK_TEST_WALK_TOP` up, for a program under it: the tests name `/usr/bin/true`, and some hosts
+# `CREW_TEST_WALK_TOP` up, for a program under it: the tests name `/usr/bin/true`, and some hosts
 # (a Steam Deck) give `/usr` to another uid, which the real walk to `/` refuses. A release build
-# ignores the variable (`rack::layout::facts::program_walk_root`, docs/layout.md).
-RACK_TEST_WALK_TOP = "/usr/bin"
+# ignores the variable (`crew::layout::facts::program_walk_root`, docs/layout.md).
+CREW_TEST_WALK_TOP = "/usr/bin"

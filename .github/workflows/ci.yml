@@ -30,7 +30,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
       # The worker-mode harness without a model: the hook is fed real PreToolUse JSON (docs/modes-test.md).
-      - run: cargo build --locked -p rack -p racking-server
+      - run: cargo build --locked -p crewwire-cli -p crewwire-server
       - run: scripts/modes/run.sh --no-claude --bin target/debug
 
   scripts:
@@ -47,11 +47,11 @@ jobs:
         run: |
           d=$(mktemp -d)
           mkdir "$d/rel"
-          echo bin > "$d/rel/rack-x86_64-unknown-linux-gnu"
+          echo bin > "$d/rel/crew-x86_64-unknown-linux-gnu"
           (cd "$d/rel" && sha256sum -- * > SHA256SUMS)
           scripts/sign-release.sh 0.0.0 --dir "$d/rel" --dry-run | tee "$d/out"
-          grep -q 'rack publish --target x86_64-unknown-linux-gnu --sig' "$d/out"
-          echo tampered >> "$d/rel/rack-x86_64-unknown-linux-gnu"
+          grep -q 'crew publish --target x86_64-unknown-linux-gnu --sig' "$d/out"
+          echo tampered >> "$d/rel/crew-x86_64-unknown-linux-gnu"
           ! scripts/sign-release.sh 0.0.0 --dir "$d/rel" --dry-run
       # Refuses a tag that does not exist, so it must exit 1 and print each failed check.
       - name: The gate rejects a version that was never prepared
@@ -62,7 +62,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: docker build -t racking-server:ci .
+      - run: docker build -t crewwire-server:ci .
 
   windows:
     name: build the clients (Windows)
@@ -79,4 +79,4 @@ jobs:
             target
           key: windows-${{ hashFiles('Cargo.lock') }}
       # The service and its tests target Unix; only the clients ship for Windows.
-      - run: cargo build --release --locked -p rack -p racking-mcp
+      - run: cargo build --release --locked -p crewwire-cli -p crewwire-mcp

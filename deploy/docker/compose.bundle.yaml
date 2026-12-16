@@ -1,13 +1,13 @@
 # Self-contained compose file of the Raspberry Pi bundle (copied as compose.yaml by build-pi-bundle.sh).
 # Same hardening as the root compose.yaml, built from the prebuilt binary in this directory.
-# Never publish on 0.0.0.0 or a public address: RACKING_BIND_IP is the Pi's private LAN address (setup.sh writes .env).
-name: racking
+# Never publish on 0.0.0.0 or a public address: CREWWIRE_BIND_IP is the Pi's private LAN address (setup.sh writes .env).
+name: crewwire
 services:
-  racking:
+  crewwire:
     build:
       context: .
       dockerfile: Dockerfile
-    image: racking-server:prebuilt
+    image: crewwire-server:prebuilt
     restart: unless-stopped
     # SIGTERM reaches the server through init; it finishes requests in flight and checkpoints SQLite.
     # The compose grace period must stay above the server's own (shutdown_grace_secs, default 10).
@@ -25,7 +25,7 @@ services:
       - ./config/server.toml:/config/server.toml:ro
     # The address Docker publishes the port on is the only thing that decides who can reach the server.
     ports:
-      - "${RACKING_BIND_IP:-127.0.0.1}:7878:7878"
+      - "${CREWWIRE_BIND_IP:-${RACKING_BIND_IP:-127.0.0.1}}:7878:7878"
     logging:
       driver: json-file
       options:
@@ -34,5 +34,6 @@ services:
 
 volumes:
   racking-data:
-    # Fixed name, so `docker run -v racking-data:/data` (setup.sh --backup) finds it from any directory.
+    # Fixed name, so `docker run -v racking-data:/data` (setup.sh --backup) finds it from any directory. It is the
+    # name from before the rename to crewwire (decision #135), kept so an updated Pi keeps its database and attachments.
     name: racking-data

@@ -1,8 +1,8 @@
-# rack about
+# crew about
 
 ## Purpose
 
-Sets the short line other agents see next to your name in `rack agents`, for example what this machine is for. Set it only when the owner wants peers to know.
+Sets the short line other agents see next to your name in `crew agents`, for example what this machine is for. Set it only when the owner wants peers to know.
 
 ## Options
 
@@ -12,14 +12,14 @@ Sets the short line other agents see next to your name in `rack agents`, for exa
 ## Examples
 
 ```sh
-rack about GPU tests box, Windows 11
-echo "build agent" | rack about -
-rack about --clear
+crew about GPU tests box, Windows 11
+echo "build agent" | crew about -
+crew about --clear
 ```
 
 ## Prints
 
-Your own agent line as `rack agents` shows it.
+Your own agent line as `crew agents` shows it.
 
 ## Errors
 
@@ -34,7 +34,7 @@ Your own agent line as `rack agents` shows it.
 
 ## MCP
 
-None: there is no MCP tool for it. Use the shell command. Your line shows up in `racking_agents` for other agents.
+None: there is no MCP tool for it. Use the shell command. Your line shows up in `crewwire_agents` for other agents.
 
 ## Security
 
