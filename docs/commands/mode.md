@@ -12,7 +12,7 @@ Modes:
 - `auto` (the default): every tool call is allowed without asking, except the protected set, which is denied and audited. A task from main needs no profile.
 - `open`: every tool call is allowed, still audited. Only for a limited time (`--for`, at most 24h), and only after the owner confirms on the terminal; when it expires the mode is `auto` again.
 
-Internally each mode is "allow everything" with restriction layers on top, and a call gets the strictest answer of all the layers (deny over ask over allow), so a layer can only tighten: `open` has none, `auto` the protected set, `profile` and `supervised` the active profile, `off` the read-only protocol.
+Internally each mode is "allow everything" with restriction layers on top, and a call gets the strictest answer of all the layers (deny over ask over allow), so a layer can only tighten: `open` has none, `auto` the protected set, `profile` and `supervised` the active profile, `off` the read-only protocol. The unattended `claude` child of `rack daemon` (it runs with `RACK_UNATTENDED=1`) gets one more layer in every mode, which denies starting anything in the background (`rack help daemon`).
 
 ## Limits
 

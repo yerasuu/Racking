@@ -13,8 +13,12 @@
 //!
 //! With `daemon_child` (phase 3, `child`) the jobs go to the daemon's own `claude` child instead,
 //! always or only when no session can take them. A turn written there records `handoff` via
-//! `launch`, and the job is checked again after `ack_secs`: unless the server then says the agent
-//! read it or it is closed, the attempt counts as failed (`unattended`) and it goes again.
+//! `launch`, and the job is checked again after `ack_secs` (at once when its turn ended badly, never
+//! while its turn still runs): unless the server then says the agent accepted, answered or closed
+//! it, the attempt counts as failed with the reason the daemon knows (`turn_timeout`, `turn_error`,
+//! `child_exited`, `budget`...; `unfinished` when the agent only read it, `unattended` when it did
+//! not even read it) and it goes again. Once named in a turn, a job the agent read is no longer
+//! skipped as read: only taken, closed or gone ends its tracking.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -88,7 +92,28 @@ pub struct Attempts {
     /// What became of the job's `limits`: `applied`, `ignored` or `refused`; once only.
     #[serde(default)]
     pub limits: Option<String>,
+    /// Named in a child's turn at least once: from then on only a taken or closed job is done.
+    #[serde(default)]
+    pub launched: bool,
+    /// Why its last turn ended badly (`child::TurnEnd`), for the check that follows.
+    #[serde(default)]
+    pub turn_end: Option<String>,
 }
+
+/// The codes a turn's end may give a job (`child::TurnEnd`), and what a check without one says.
+const TURN_CODES: &[&str] = &[
+    "turn_timeout",
+    "turn_error",
+    "child_exited",
+    "budget",
+    "rate_limited",
+    "mode_off",
+    "instructions_changed",
+    "settings_changed",
+    "layout_broken",
+    "write_error",
+    "stopped",
+];
 
 /// One `POST /jobs/{id}/handoff`.
 #[derive(PartialEq, Debug)]
@@ -153,6 +178,8 @@ impl Attempts {
     pub fn launched(&mut self, check_at: u64) -> Receipt {
         self.attempt += 1;
         self.track = Track::Launched;
+        self.launched = true;
+        self.turn_end = None;
         self.held = None;
         self.next_at = check_at;
         Receipt {
@@ -305,11 +332,19 @@ impl Handoff {
         let hold = ctx.hold();
         if let Some(child) = self.child.as_mut() {
             if hold == Some("mode_off") {
-                child.stop("mode off");
+                child.stop("mode off", "mode_off");
             }
-            for limited in child.poll(now) {
-                rate_limited(ctx, spool, &limited.jobs, limited.until);
-                soon(limited.until);
+            for end in child.poll(now) {
+                match end.until {
+                    Some(until) => {
+                        rate_limited(ctx, spool, &end.jobs, until);
+                        soon(until);
+                    }
+                    None => {
+                        turn_ended(spool, &end.jobs, end.code, now);
+                        soon(now);
+                    }
+                }
             }
             if child.busy() {
                 soon(now + TURN_POLL_SECS);
@@ -320,6 +355,11 @@ impl Handoff {
             let attempts = load(&spool.attempts_path(&id));
             let open = matches!(attempts.track, Track::Pending | Track::Launched);
             if !open || (hold.is_some() && attempts.held.as_deref() == hold) {
+                continue;
+            }
+            // The server cannot say yet whether a turn still running took it.
+            if attempts.track == Track::Launched && self.child.as_ref().is_some_and(|c| c.running_turn_has(&id)) {
+                soon(now + TURN_POLL_SECS);
                 continue;
             }
             let at = if hold.is_some() {
@@ -370,11 +410,14 @@ impl Handoff {
                 attempts.attempt = attempts.attempt.max(u32::try_from(n).unwrap_or(u32::MAX));
             }
             let read = parsed.delivery.as_ref().is_some_and(|d| d.read_at.is_some());
-            if closed(&job) || read {
-                let taken = attempts.track == Track::Launched;
+            // A child reads a job first and may die before it answers: once a turn named it, being
+            // read is not enough, only accepted (or answered and closed) is.
+            let launched = attempts.launched || attempts.track == Track::Launched;
+            let taken = closed(&job) || parsed.state == "accepted";
+            if taken || (read && !launched) {
                 attempts.track = Track::Skipped;
                 save(&path, &attempts);
-                match (taken, read) {
+                match (launched, read) {
                     (true, _) => eprintln!("rack: daemon: {id} taken up after the child's turn"),
                     (false, true) => eprintln!("rack: daemon: {id} not handed off: the agent already read it"),
                     (false, false) => eprintln!("rack: daemon: {id} not handed off: closed"),
@@ -383,18 +426,22 @@ impl Handoff {
             }
             if attempts.track == Track::Launched {
                 // The server, not the turn's `result`, says whether the agent took it: it did not.
-                let receipts = attempts.fail("launch", "unattended", now);
+                let code = untaken_code(attempts.turn_end.take().as_deref(), read);
+                let receipts = attempts.fail("launch", code, now);
                 save(&path, &attempts);
                 for receipt in &receipts {
                     ctx.post(&id, receipt);
                 }
+                let what = if code == "unattended" {
+                    "still unread after the child's turn".to_owned()
+                } else {
+                    format!("not taken after the child's turn: {code}")
+                };
                 if attempts.track == Track::GaveUp {
-                    eprintln!(
-                        "rack: daemon: {id} still unread after the child's turn; gave up after {MAX_FAILURES} attempts"
-                    );
+                    eprintln!("rack: daemon: {id} {what}; gave up after {MAX_FAILURES} attempts");
                 } else {
                     eprintln!(
-                        "rack: daemon: {id} still unread after the child's turn (attempt {}, next try in {} s)",
+                        "rack: daemon: {id} {what} (attempt {}, next try in {} s)",
                         attempts.failures,
                         attempts.next_at.saturating_sub(now)
                     );
@@ -629,12 +676,42 @@ fn rate_limited(ctx: &Ctx, spool: &Spool, jobs: &[String], until: u64) {
             continue;
         }
         attempts.track = Track::Pending;
+        attempts.turn_end = None;
         if let Some(receipt) = attempts.hold("rate_limited") {
             ctx.post(id, &receipt);
         }
         attempts.next_at = until;
         save(&path, &attempts);
         eprintln!("rack: daemon: {id} held: rate_limited");
+    }
+}
+
+/// The jobs of a child's turn that ended badly (not the limit): checked at once, and if the server
+/// says they were not taken, failed with `code`.
+fn turn_ended(spool: &Spool, jobs: &[String], code: &'static str, now: u64) {
+    for id in jobs {
+        if !spool.path(id).exists() {
+            continue;
+        }
+        let path = spool.attempts_path(id);
+        let mut attempts = load(&path);
+        if attempts.track != Track::Launched {
+            continue;
+        }
+        attempts.turn_end = Some(code.to_owned());
+        attempts.next_at = attempts.next_at.min(now);
+        save(&path, &attempts);
+        eprintln!("rack: daemon: {id} its turn ended: {code}");
+    }
+}
+
+/// The failure code of a launched job the server says was not taken: why its turn ended when the
+/// daemon knows (`turn_end`), else `unfinished` when the agent read it, `unattended` when not.
+fn untaken_code(turn_end: Option<&str>, read: bool) -> &'static str {
+    match turn_end.and_then(|end| TURN_CODES.iter().find(|c| **c == end)) {
+        Some(code) => code,
+        None if read => "unfinished",
+        None => "unattended",
     }
 }
 

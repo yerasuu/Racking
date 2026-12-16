@@ -325,14 +325,8 @@ impl Client {
         if !base.starts_with("http://") {
             return Err(RackError::Usage(format!("RACK_URL `{base}` must start with http://")));
         }
-        let http = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .build()
-            .new_agent();
         Ok(Self {
-            http,
+            http: agent(Duration::from_secs(600)),
             base,
             auth: format!("Bearer {token}"),
             version: None,
@@ -345,6 +339,15 @@ impl Client {
     #[must_use]
     pub fn identified(mut self, version: &str) -> Self {
         self.version = Some(version.to_owned());
+        self
+    }
+
+    /// Ends every request after `limit` (connection included) instead of 600 s, for a long-running
+    /// caller whose loop must come round in bounded time (`rack daemon` under a watchdog). A retried
+    /// request may take up to three times as long.
+    #[must_use]
+    pub fn with_timeout(mut self, limit: Duration) -> Self {
+        self.http = agent(limit);
         self
     }
 
@@ -699,6 +702,15 @@ fn older_server(e: RackError, needle: &str, hint: &str) -> RackError {
         },
         other => other,
     }
+}
+
+fn agent(global: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10).min(global)))
+        .timeout_global(Some(global))
+        .build()
+        .new_agent()
 }
 
 fn is_transient(e: &ureq::Error) -> bool {

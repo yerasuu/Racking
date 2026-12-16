@@ -217,6 +217,17 @@ fn sudoers_and_unit_follow_the_grant() {
     assert!(f.unit_text().contains("\nNoNewPrivileges=yes\n"));
     assert!(f.unit_text().contains("\nUser=rack-worker\n"));
     assert!(f.unit_text().contains("\nExecStart=/usr/local/bin/rack daemon\n"));
+    // The daemon sends READY=1 and WATCHDOG=1 (daemon::service), so the unit may wait for them;
+    // exit 1 stays down, a local error (75) is restarted.
+    for line in [
+        "Type=notify",
+        "WatchdogSec=120",
+        "Restart=on-failure",
+        "RestartPreventExitStatus=1",
+    ] {
+        assert!(f.unit_text().contains(&format!("\n{line}\n")), "{line}");
+    }
+    assert!(!f.unit_text().contains("Type=simple"));
     let full = s.facts(Sudo::Full);
     assert!(
         full.sudoers_text()

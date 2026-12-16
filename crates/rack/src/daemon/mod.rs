@@ -33,6 +33,9 @@ use crate::watch::{Backoff, Outage, is_retryable};
 mod child;
 mod handoff;
 mod notify;
+mod service;
+
+pub use service::{EXIT_TEMPFAIL, Failure, HTTP_TIMEOUT};
 
 /// What the server waits at most per call (`limits.wait_max_secs`).
 const WAIT_SECS: u64 = 55;
@@ -129,18 +132,22 @@ fn crash_at(point: Fault, injected: Option<Fault>) {
 }
 
 impl Daemon<'_> {
-    pub fn run(&self) -> Result<()> {
-        refuse_root(effective_uid())?;
+    /// Runs until `--once`, `--timeout` or a failure; the failure carries the exit code the service
+    /// manager sees (`service::Failure`).
+    pub fn run(&self) -> std::result::Result<(), Failure> {
+        refuse_root(effective_uid()).map_err(Failure::fatal)?;
         self.layout.dirs().check(self.config_dir)?;
         // Held until the process ends; the OS releases it even on a kill.
         let _lock = lock(self.config_dir, &self.layout.daemon_lock()?)?;
         if let Some(warning) = self.layout.sudoers_overgrant() {
             eprintln!("rack: daemon: {warning}");
         }
+        let mut service = service::Notify::from_env();
         let mut backoff = Backoff::new();
         let mut outage = Outage::default();
         // A machine often boots before its network or the server: wait for it instead of exiting.
         let me = loop {
+            service.starting();
             match self.whoami() {
                 Ok(me) => break me,
                 Err(e) if is_retryable(&e) => {
@@ -148,15 +155,19 @@ impl Daemon<'_> {
                         return Ok(());
                     }
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         };
+        if let Some(missing) = self.lacks(&me) {
+            return Err(Failure::fatal(missing));
+        }
         let server_id = me
             .server_id
             .clone()
             .ok_or_else(|| RackError::Local(format!("the server at {} sent no server_id", self.client.base())))?;
         let mut spool = Spool::open(self.spool_root, &server_id)?;
         eprintln!("rack: daemon: receiving jobs into {}", spool.dir.display());
+        service.ready();
         let injected = fault();
         let mut pruner = Pruner::default();
         let mut handoff = handoff::Handoff::new(
@@ -173,6 +184,7 @@ impl Daemon<'_> {
         // Jobs a previous run spooled but did not hand off go first, before the first wait.
         let mut next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
         loop {
+            service.alive();
             pruner.maybe_pass(self.client, &spool);
             let Some(timeout) = self.wait_secs(next_due) else {
                 return Ok(());
@@ -193,8 +205,9 @@ impl Daemon<'_> {
                     self.pause(&e, &mut backoff, &mut outage);
                     continue;
                 }
-                // A bad token (401) or a refusal (403) will not heal by waiting: the service manager sees the exit.
-                Err(e) => return Err(e),
+                // A bad token (401) or a refusal (403) will not heal by waiting: the service manager sees
+                // the exit, which restarts only what may heal (`Failure`).
+                Err(e) => return Err(e.into()),
             }
             next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
             if self.mode == Mode::Once {
@@ -287,25 +300,29 @@ impl Daemon<'_> {
         self.deadline.is_none_or(|d| Instant::now() < d)
     }
 
-    /// Who this agent is and the server's id, after checking the server has every route the
-    /// daemon needs.
+    /// Who this agent is and the server's id.
     fn whoami(&self) -> Result<WhoAmI> {
-        let me: WhoAmI = self.client.get("/whoami")?;
+        self.client.get("/whoami")
+    }
+
+    /// Why the server cannot serve the daemon: it lacks a route the daemon needs. Waiting will not
+    /// fix that, so it is fatal.
+    fn lacks(&self, me: &WhoAmI) -> Option<RackError> {
         let missing: Vec<&str> = FEATURES
             .into_iter()
             .filter(|f| !me.features.iter().any(|g| g == f))
             .collect();
-        if !missing.is_empty() {
-            return Err(RackError::Local(format!(
-                "the server at {} (racking-server {}) lacks {} (GET /whoami `features`), so rack daemon cannot \
-                 run; it needs racking-server {} or newer",
-                self.client.base(),
-                me.version.as_deref().unwrap_or("of unknown version"),
-                missing.join(" and "),
-                env!("CARGO_PKG_VERSION")
-            )));
+        if missing.is_empty() {
+            return None;
         }
-        Ok(me)
+        Some(RackError::Local(format!(
+            "the server at {} (racking-server {}) lacks {} (GET /whoami `features`), so rack daemon cannot \
+                 run; it needs racking-server {} or newer",
+            self.client.base(),
+            me.version.as_deref().unwrap_or("of unknown version"),
+            missing.join(" and "),
+            env!("CARGO_PKG_VERSION")
+        )))
     }
 
     /// The server's id, for a spool that may belong to another database.
@@ -463,8 +480,9 @@ fn refuse_root(uid: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// One daemon per config directory: two would confirm the same jobs into one spool.
-fn lock(config_dir: &Path, path: &Path) -> Result<File> {
+/// One daemon per config directory: two would confirm the same jobs into one spool. Another daemon
+/// holding the lock is the owner's to sort out (fatal); a lock that cannot be taken may heal.
+fn lock(config_dir: &Path, path: &Path) -> std::result::Result<File, Failure> {
     create_private_dir(config_dir)?;
     let file = OpenOptions::new()
         .create(true)
@@ -474,12 +492,12 @@ fn lock(config_dir: &Path, path: &Path) -> Result<File> {
         .map_err(|e| local(&format!("open {}", path.display()), e))?;
     match file.try_lock() {
         Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(RackError::Local(format!(
+        Err(TryLockError::WouldBlock) => Err(Failure::fatal(RackError::Local(format!(
             "another rack daemon already runs for {} (it holds {}); stop it first",
             config_dir.display(),
             path.display()
-        ))),
-        Err(TryLockError::Error(e)) => Err(local(&format!("lock {}", path.display()), e)),
+        )))),
+        Err(TryLockError::Error(e)) => Err(local(&format!("lock {}", path.display()), e).into()),
     }
 }
 

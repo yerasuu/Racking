@@ -573,3 +573,53 @@ fn hook_input_shapes() {
     assert_eq!(w.hook(&small).0, "allow");
     assert!(!Path::new(&work.join("big.txt")).exists(), "the hook only decides");
 }
+
+/// `RACK_UNATTENDED=1`, which `rack daemon` sets for its `claude` child, adds the background denies
+/// on top of any mode, `open` included; without it (or with another value) `open` allows them.
+#[test]
+fn the_unattended_child_may_not_start_background_commands_in_any_mode() {
+    let w = Worker::new("unattended");
+    let judge = |mode: &str, var: Option<&str>, command: &str| {
+        // `open` needs an expiry.
+        let t = now();
+        w.write_mode(&format!(
+            r#"{{"mode":"{mode}","set_at":{t},"expires_at":{}}}"#,
+            t + 3600
+        ));
+        let mut cmd = w.command(&["policy", "hook"]);
+        match var {
+            Some(v) => cmd.env("RACK_UNATTENDED", v),
+            None => cmd.env_remove("RACK_UNATTENDED"),
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run rack");
+        let input = w.pre_tool_use("Bash", json!({"command": command}));
+        let _ = child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.to_string().as_bytes());
+        let out = child.wait_with_output().expect("output");
+        let v: Value = serde_json::from_slice(&out.stdout).expect("hook prints JSON");
+        v["hookSpecificOutput"]["permissionDecision"]
+            .as_str()
+            .unwrap_or("?")
+            .to_owned()
+    };
+    assert_eq!(judge("open", None, "sleep 600 &"), "allow");
+    assert_eq!(judge("open", Some("0"), "nohup ./serve"), "allow");
+    for mode in ["open", "auto"] {
+        for command in ["sleep 600 &", "nohup ./serve", "setsid ./serve", "echo x | at now"] {
+            assert_eq!(judge(mode, Some("1"), command), "deny", "{mode}: {command}");
+        }
+        assert_eq!(
+            judge(mode, Some("1"), "ls -la"),
+            "allow",
+            "{mode}: a foreground command"
+        );
+    }
+}

@@ -285,7 +285,9 @@ impl SystemFacts {
              Wants=network-online.target\n\
              \n\
              [Service]\n\
-             Type=simple\n\
+             # rack daemon sends READY=1 once its spool is open and WATCHDOG=1 every loop pass.\n\
+             Type=notify\n\
+             WatchdogSec=120\n\
              User={WORKER_USER}\n\
              Group={WORKER_GROUP}\n\
              Environment=HOME={STATE_DIR}/{WORKER_HOME}\n\
@@ -293,7 +295,8 @@ impl SystemFacts {
              ExecStart={BIN_DIR}/rack daemon\n\
              Restart=on-failure\n\
              RestartSec=10\n\
-             # A 401 or 403 needs the owner, not a restart loop.\n\
+             # Exit 1 (a 401 or 403, a server without receipts) needs the owner, not a restart loop;\n\
+             # a local error that may heal exits 75 and is restarted.\n\
              RestartPreventExitStatus=1\n\
              UMask=0077\n\
              {hardening}\

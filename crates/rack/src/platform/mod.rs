@@ -275,6 +275,48 @@ pub fn terminate(pid: u32) {
     imp::terminate(pid);
 }
 
+/// Makes the process `cmd` starts the leader of a new process group (`setpgid(0, 0)` in the child,
+/// through std), so `signal_group` reaches everything it starts, background jobs included, and the
+/// terminal's SIGINT does not. Nothing on Windows.
+pub fn own_process_group(cmd: &mut Command) -> &mut Command {
+    imp::own_process_group(cmd)
+}
+
+/// Sends SIGTERM, or SIGKILL when `hard`, to every process of the group `pgid` (the system's
+/// `kill -- -PGID`, argv only). Ignores a pgid of 0 or 1. Nothing on Windows.
+pub fn signal_group(pgid: u32, hard: bool) {
+    imp::signal_group(pgid, hard);
+}
+
+/// Whether any process of the group `pgid` still runs (`kill -0 -- -PGID`); always false on
+/// Windows.
+#[must_use]
+pub fn group_alive(pgid: u32) -> bool {
+    imp::group_alive(pgid)
+}
+
+/// A small `/bin/sh` that ends the group `pgid` (5 s of grace, SIGTERM, 5 s, SIGKILL) once its stdin
+/// reaches its end, that is once every holder of the pipe's other end is gone: the caller keeps
+/// the `Child`'s stdin open for as long as the group may run, so a caller killed by any signal
+/// (std cannot catch one without `unsafe`) still takes the group with it. The caller kills the
+/// guard first when it ends the group itself. It ignores SIGINT and SIGHUP, not SIGTERM. `None`
+/// on Windows, or when `/bin/sh` or the system's `kill` cannot be found or started.
+#[must_use]
+pub fn group_guard(pgid: u32) -> Option<std::process::Child> {
+    imp::group_guard(pgid)
+}
+
+/// Sends `message` (`READY=1`, `WATCHDOG=1`...) as one datagram to the service manager's
+/// `NOTIFY_SOCKET` (`sd_notify`, by hand: an absolute path, or `@name` for an abstract socket on
+/// Linux).
+///
+/// # Errors
+///
+/// The socket cannot be reached, or the name is neither form; always `Unsupported` on Windows.
+pub fn notify_service(socket: &std::ffi::OsStr, message: &str) -> io::Result<()> {
+    imp::notify_service(socket, message)
+}
+
 /// The controlling terminal, for reading and writing, so a question is answered by the person at it
 /// and never by stdin (a script or an agent): `/dev/tty`, or `CONIN$` and `CONOUT$` on Windows.
 ///

@@ -285,10 +285,10 @@ fn without_a_session_the_job_goes_to_the_child_as_ids_only_with_a_clean_environm
         !child_env.contains(API_KEY) && !child_env.contains("ANTHROPIC_API_KEY"),
         "{child_env}"
     );
-    assert!(
-        !child_env.contains(WINDOWS) && !child_env.contains("RACK_"),
-        "{child_env}"
-    );
+    assert!(!child_env.contains(WINDOWS), "{child_env}");
+    // The one RACK_ variable is the daemon's own marker for the hook, never one of its own.
+    let rack_vars: Vec<&str> = child_env.lines().filter(|l| l.contains("RACK_")).collect();
+    assert_eq!(rack_vars, ["RACK_UNATTENDED=1"], "{child_env}");
     assert!(
         child_env.contains(&format!("HOME={}\n", env.root.display())),
         "{child_env}"
@@ -353,12 +353,42 @@ fn an_unread_job_goes_again_after_the_ack_deadline_until_the_agent_reads_it() {
     assert!(err.contains(&format!("{id} written to claude child")), "{err}");
     assert_eq!(env.read("stdin").lines().count(), 2, "delivered again");
 
+    // Read but not taken: a child may read a job and die before it answers, so being read no
+    // longer ends the tracking once a turn named the job.
     env.ok(WINDOWS, &["show", &id]);
+    env.due_now(&id);
+    let err = env.once(&[]);
+    assert!(
+        err.contains(&format!("{id} not taken after the child's turn: unfinished")),
+        "{err}"
+    );
+    assert_eq!(env.attempts(&id)["track"], "pending");
+    assert_eq!(env.delivery(&id)["handoff_error"], "unfinished");
+
+    env.ok(WINDOWS, &["accept", &id]);
     env.due_now(&id);
     let err = env.once(&[]);
     assert!(err.contains(&format!("{id} taken up after the child's turn")), "{err}");
     assert_eq!(env.attempts(&id)["track"], "skipped");
     assert_eq!(env.read("stdin").lines().count(), 2);
+}
+
+/// A turn that ends badly gives its jobs the reason the daemon knows, posted as the hand-off's
+/// error instead of a guess, and the job stays tracked.
+#[test]
+fn a_child_that_dies_in_its_turn_posts_child_exited() {
+    let env = Env::new("exit 3", "daemon_child = true\n");
+    env.trust();
+    let id = env.send_task("Crash on it");
+    let err = env.daemon(&["--timeout", "4"]);
+    assert!(err.contains(&format!("{id} written to claude child")), "{err}");
+    assert!(err.contains(&format!("{id} its turn ended: child_exited")), "{err}");
+    assert!(
+        err.contains(&format!("{id} not taken after the child's turn: child_exited")),
+        "{err}"
+    );
+    assert!(!err.contains("unattended"), "{err}");
+    assert_eq!(env.attempts(&id)["error"], "child_exited");
 }
 
 #[test]
@@ -435,9 +465,14 @@ fn the_subscription_limit_holds_the_jobs_and_pauses_launches() {
     assert_eq!(env.launches(), 1, "no launch during the pause, also after a restart");
 }
 
+/// SIGTERM ends the daemon at once (std cannot catch it without `unsafe`); its guard process then
+/// ends the child's process group, background jobs included.
 #[test]
 fn sigterm_to_the_daemon_ends_the_child() {
-    let env = Env::new(OK_TURN, "");
+    let env = Env::new(
+        &format!("sleep 300 </dev/null >/dev/null 2>&1 & echo $! > bg\n  {OK_TURN}"),
+        "",
+    );
     env.trust();
     let mut daemon = env
         .command(WINDOWS, &["daemon", "--child", "--timeout", "60"])
@@ -465,6 +500,15 @@ fn sigterm_to_the_daemon_ends_the_child() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(env.read("exits").lines().count(), 1, "it saw its stdin close");
+    let bg = fs::read_to_string(env.work().join("bg")).expect("the background pid");
+    let start = Instant::now();
+    while !gone(&bg) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the child's background job outlived the daemon"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     assert!(
         env.spool().join(format!("{id}.json")).exists(),
         "the job stays in the spool"

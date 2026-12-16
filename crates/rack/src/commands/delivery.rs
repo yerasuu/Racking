@@ -108,8 +108,10 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
         Some(dir) => PathBuf::from(dir),
         None => layout.spool_dir()?,
     };
-    let client = connect(layout)?.labelled("daemon");
-    crate::daemon::Daemon {
+    let client = connect(layout)?
+        .labelled("daemon")
+        .with_timeout(crate::daemon::HTTP_TIMEOUT);
+    let ran = crate::daemon::Daemon {
         client: &client,
         layout,
         config_dir,
@@ -132,7 +134,17 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
         },
         child_caps: settings.child_caps,
     }
-    .run()
+    .run();
+    match ran {
+        Ok(()) => Ok(()),
+        // Every resource of the run (its child, the lock) is released by now.
+        Err(f) if f.code == crate::daemon::EXIT_TEMPFAIL => {
+            eprintln!("rack: {}", f.error);
+            std::process::exit(i32::from(f.code))
+        }
+        // 1 and 2 are what `main` gives these errors anyway.
+        Err(f) => Err(f.error),
+    }
 }
 
 pub(crate) fn session(layout: &Layout, args: &[String]) -> Result<()> {

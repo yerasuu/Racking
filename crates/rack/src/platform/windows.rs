@@ -136,6 +136,28 @@ pub fn process_alive(_pid: u32, _uid: Option<u32>) -> std::result::Result<(), &'
 
 pub fn terminate(_pid: u32) {}
 
+/// No process groups without a Windows API: the child's own processes are not tracked.
+pub fn own_process_group(cmd: &mut Command) -> &mut Command {
+    cmd
+}
+
+pub fn signal_group(_pgid: u32, _hard: bool) {}
+
+pub fn group_alive(_pgid: u32) -> bool {
+    false
+}
+
+pub fn group_guard(_pgid: u32) -> Option<std::process::Child> {
+    None
+}
+
+pub fn notify_service(_socket: &std::ffi::OsStr, _message: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no service manager notification on Windows",
+    ))
+}
+
 pub fn open_terminal() -> io::Result<(File, File)> {
     Ok((File::open("CONIN$")?, OpenOptions::new().write(true).open("CONOUT$")?))
 }

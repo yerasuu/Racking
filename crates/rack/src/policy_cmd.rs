@@ -12,7 +12,7 @@ use serde_json::Value;
 use rack::client::{Client, Job, Listing, RackError, Result, job_id, local};
 use rack::layout::{Dirs, Layout, Trust};
 use rack::policy::decide::{self, Deny, Grant, JobFacts, Limits};
-use rack::policy::hook::{self, Context, Layers, Verdict};
+use rack::policy::hook::{self, Context, Layers, Restriction, Verdict};
 use rack::policy::journal::{self, Active, Entry};
 use rack::policy::mode::{Effective, Mode};
 use rack::policy::mode_store::ModeStore;
@@ -544,6 +544,12 @@ fn judge_hook(layout: &Layout, stdin: &str) -> Verdict {
                 problem.as_deref(),
             )
             .with_limits(effective.mode, &effective.limits, FLAVOR);
+            // Only ever one more layer: the variable cannot loosen anything.
+            let layers = if hook::unattended(std::env::var_os(hook::UNATTENDED_VAR).as_deref()) {
+                layers.with(Restriction::Unattended)
+            } else {
+                layers
+            };
             let judged = hook::evaluate_layers(stdin, &layers, exe);
             (
                 judged.verdict,

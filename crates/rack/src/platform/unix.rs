@@ -229,16 +229,97 @@ pub fn process_alive(pid: u32, _uid: Option<u32>) -> std::result::Result<(), &'s
     }
 }
 
-pub fn terminate(pid: u32) {
-    if let Some(kill) = ["/usr/bin/kill", "/bin/kill"].iter().find(|p| Path::new(p).is_file()) {
-        let _ = Command::new(kill)
-            .args(["-TERM", "--", &pid.to_string()])
+/// The system's `kill`, by absolute path only: never one found on `PATH`.
+fn kill_program() -> Option<&'static str> {
+    ["/usr/bin/kill", "/bin/kill"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+}
+
+/// Runs `kill SIGNAL -- TARGET`; whether it succeeded (for `-0`: whether the target exists).
+fn kill(signal: &str, target: &str) -> bool {
+    kill_program().is_some_and(|kill| {
+        Command::new(kill)
+            .args([signal, "--", target])
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
+pub fn terminate(pid: u32) {
+    kill("-TERM", &pid.to_string());
+}
+
+pub fn own_process_group(cmd: &mut Command) -> &mut Command {
+    std::os::unix::process::CommandExt::process_group(cmd, 0)
+}
+
+pub fn signal_group(pgid: u32, hard: bool) {
+    // A pgid of 0 or 1 would name the caller's own group or every process.
+    if pgid > 1 {
+        kill(if hard { "-KILL" } else { "-TERM" }, &format!("-{pgid}"));
     }
+}
+
+pub fn group_alive(pgid: u32) -> bool {
+    pgid > 1 && kill("-0", &format!("-{pgid}"))
+}
+
+/// The guard's script: `$1` the group, `$2` the system's `kill`. At its stdin's end it gives the
+/// group 5 s to end by itself (the child sees its own stdin end at the same moment), then SIGTERM,
+/// 5 s more, then SIGKILL. It ignores the terminal's SIGINT and SIGHUP (they reach the daemon's
+/// group, where the guard lives), not SIGTERM, so a service manager's stop never waits for it.
+const GUARD: &str = "trap '' INT HUP; read -r line; sleep 5; \"$2\" -TERM -- \"-$1\" 2>/dev/null || exit 0; \
+                     sleep 5; \"$2\" -KILL -- \"-$1\" 2>/dev/null; exit 0";
+
+pub fn group_guard(pgid: u32) -> Option<std::process::Child> {
+    let kill = kill_program()?;
+    if pgid <= 1 {
+        return None;
+    }
+    Command::new("/bin/sh")
+        .args(["-c", GUARD, "rack-group-guard", &pgid.to_string(), kill])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+pub fn notify_service(socket: &std::ffi::OsStr, message: &str) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixDatagram;
+    let bytes = socket.as_bytes();
+    let sock = UnixDatagram::unbound()?;
+    match bytes.split_first() {
+        Some((b'@', name)) => send_abstract(&sock, name, message),
+        Some((b'/', _)) => sock.send_to(message.as_bytes(), Path::new(socket)).map(|_| ()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NOTIFY_SOCKET is neither an absolute path nor an abstract name",
+        )),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn send_abstract(sock: &std::os::unix::net::UnixDatagram, name: &[u8], message: &str) -> io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+    sock.send_to_addr(message.as_bytes(), &addr).map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn send_abstract(_sock: &std::os::unix::net::UnixDatagram, _name: &[u8], _message: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "abstract socket names are Linux only",
+    ))
 }
 
 pub fn open_terminal() -> io::Result<(File, File)> {

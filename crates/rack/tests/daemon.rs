@@ -424,6 +424,69 @@ fn an_old_server_without_deliveries_is_refused_naming_the_version() {
     );
 }
 
+/// A local error that may heal by itself (here: the spool cannot be created) exits 75, which
+/// `Restart=on-failure` restarts; only what the owner must fix exits 1.
+#[test]
+fn a_local_error_exits_75_for_a_restart() {
+    let env = Env::new();
+    let blocker = env.root.join("not-a-dir");
+    fs::write(&blocker, "x").expect("a file where the spool root would be");
+    let out = env
+        .command(
+            WINDOWS,
+            &[
+                "daemon",
+                "--once",
+                "--timeout",
+                "2",
+                "--spool",
+                blocker.to_str().expect("utf8"),
+            ],
+        )
+        .output()
+        .expect("run rack daemon");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{err}");
+    assert!(err.contains("not-a-dir"), "{err}");
+    let out = env
+        .command("wrong-token-0123456789abcdef", &["daemon", "--once", "--timeout", "2"])
+        .output()
+        .expect("run rack daemon");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a 401 stays 1: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Under `Type=notify` the daemon says `READY=1` once its spool is open and `WATCHDOG=1` every loop
+/// pass, as datagrams to `NOTIFY_SOCKET` (here a fake one).
+#[test]
+fn the_service_manager_hears_ready_and_the_watchdog() {
+    let env = Env::new();
+    let path = env.root.join("notify.sock");
+    let socket = std::os::unix::net::UnixDatagram::bind(&path).expect("bind");
+    socket.set_nonblocking(true).expect("nonblocking");
+    let out = env
+        .command(WINDOWS, &["daemon", "--once", "--timeout", "1"])
+        .env("NOTIFY_SOCKET", &path)
+        .output()
+        .expect("run rack daemon");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let mut got = Vec::new();
+    let mut buf = [0u8; 256];
+    while let Ok(n) = socket.recv(&mut buf) {
+        got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    let ready = got.iter().position(|m| m == "READY=1").expect("READY=1");
+    assert!(
+        got[..ready].iter().all(|m| m.starts_with("EXTEND_TIMEOUT_USEC=")),
+        "{got:?}"
+    );
+    assert!(got[ready..].iter().any(|m| m == "WATCHDOG=1"), "{got:?}");
+}
+
 /// A fake Claude Code session: a Unix socket nobody answers on. The daemon's writes queue in
 /// the backlog, so the test reads them after the daemon has exited.
 struct FakeSession {

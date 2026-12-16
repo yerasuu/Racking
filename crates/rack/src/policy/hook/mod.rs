@@ -22,9 +22,11 @@ use super::paths;
 use super::protected::{Access, Flavor, Protected};
 use super::{NoProfile, Policy, Problems, Profile, shell};
 
+mod background;
 mod settings;
 mod shape;
 
+pub use background::{UNATTENDED_VAR, unattended};
 pub use settings::{settings, settings_for, settings_in};
 pub(super) use shape::{COMMAND_FIELDS, Call, KNOWN_TOOLS, collect_strings, host_port};
 use shape::{call, racking_tool};
@@ -212,6 +214,9 @@ pub enum Restriction<'a> {
     },
     /// An owner's limit (`super::limits`): denies or lets pass, never allows.
     Limit(Layer),
+    /// The daemon's unattended `claude` child (`UNATTENDED_VAR`), in every mode: denies what would
+    /// run in the background and outlive the turn (`background`), lets the rest pass.
+    Unattended,
 }
 
 impl Restriction<'_> {
@@ -223,6 +228,10 @@ impl Restriction<'_> {
             Restriction::Profile { ctx, no_profile } => judge(c, ctx, *no_profile),
             Restriction::Limit(layer) => match layer.deny(c, rack_exe) {
                 Some(why) => Verdict::Deny(format!("limit {}: {why}", layer.limit().kind)),
+                None => Verdict::Abstain,
+            },
+            Restriction::Unattended => match background::refusal(c) {
+                Some(why) => Verdict::Deny(format!("unattended child: {why}; run it in the foreground")),
                 None => Verdict::Abstain,
             },
         }
@@ -1640,5 +1649,31 @@ network = ["example.org:443"]
                 );
             }
         }
+    }
+
+    /// The unattended child's layer denies background forms on top of any mode, open included,
+    /// and lets a foreground command through to what the mode says.
+    #[test]
+    fn the_unattended_layer_denies_background_forms_in_every_mode() {
+        let stdin = |command: &str| {
+            json!({"cwd": "/w", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": command}})
+            .to_string()
+        };
+        for base in [
+            Layers::allow_all("mode open: no restriction"),
+            Layers::allow_all("mode auto").with(Restriction::DenyAll("unusable".to_owned())),
+        ] {
+            let layers = base.with(Restriction::Unattended);
+            let v = evaluate_layers(&stdin("sleep 600 &"), &layers, None).verdict;
+            assert_eq!(v.name(), "deny", "{v:?}");
+        }
+        let open = Layers::allow_all("mode open: no restriction").with(Restriction::Unattended);
+        for command in ["nohup ./serve", "setsid ./serve", "echo x | at now"] {
+            let v = evaluate_layers(&stdin(command), &open, None).verdict;
+            assert!(v.reason().starts_with("unattended child: "), "{command}: {v:?}");
+        }
+        let v = evaluate_layers(&stdin("cargo test && cargo clippy"), &open, None).verdict;
+        assert_eq!(v, Verdict::allow("mode open: no restriction"));
     }
 }

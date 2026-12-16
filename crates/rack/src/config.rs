@@ -100,6 +100,27 @@ pub struct ChildCaps {
     pub max_day_usd: f64,
     /// Seconds after a turn before a job the agent has not read is delivered again.
     pub ack_secs: u64,
+    /// Child launches in a row that end with no `result` before launches pause for an hour.
+    pub failing_launches: u32,
+    /// `unlimited = true`: no USD caps (nor `--max-budget-usd`) and no turns per child; launches
+    /// per hour become `LAUNCHES_MAX`. What stays: the rate-limit pause, one child, the turn cut,
+    /// the failing-launch pause.
+    pub unlimited: bool,
+}
+
+/// The most launches per hour `launches_per_hour` allows, and what `unlimited` uses.
+pub const LAUNCHES_MAX: u32 = 60;
+
+impl ChildCaps {
+    /// Launches allowed in any 60 minutes.
+    #[must_use]
+    pub fn launch_cap(&self) -> u32 {
+        if self.unlimited {
+            LAUNCHES_MAX
+        } else {
+            self.launches_per_hour
+        }
+    }
 }
 
 impl Default for ChildCaps {
@@ -112,6 +133,8 @@ impl Default for ChildCaps {
             max_turn_usd: 0.10,
             max_day_usd: 2.00,
             ack_secs: 300,
+            failing_launches: 3,
+            unlimited: false,
         }
     }
 }
@@ -181,7 +204,11 @@ fn parse_daemon_settings(text: &str) -> std::result::Result<DaemonSettings, Stri
                 caps.model = word(&key, value, 64, |c| c.is_ascii_alphanumeric() || ".-_".contains(c))?
             }
             "daemon.child.tools" => caps.tools = tools(&key, value)?,
-            "daemon.child.launches_per_hour" => caps.launches_per_hour = number(&key, value, 1, 60)?,
+            "daemon.child.launches_per_hour" => {
+                caps.launches_per_hour = number(&key, value, 1, u64::from(LAUNCHES_MAX))?;
+            }
+            "daemon.child.failing_launches" => caps.failing_launches = number(&key, value, 1, 20)?,
+            "daemon.child.unlimited" => caps.unlimited = switch(value)?,
             "daemon.child.turns_per_child" => caps.turns_per_child = number(&key, value, 1, 100)?,
             "daemon.child.ack_secs" => caps.ack_secs = number(&key, value, 30, 86_400)?,
             "daemon.child.max_turn_usd" => caps.max_turn_usd = usd(&key, value)?,
@@ -243,13 +270,20 @@ fn usd(key: &str, value: &str) -> std::result::Result<f64, String> {
 /// The only variables the daemon's `claude` child gets: the environment is cleared (as `env -i`)
 /// and these are copied from the daemon's own, when set. No API key ever reaches it, so the child
 /// runs on the owner's subscription login (in `CLAUDE_CONFIG_DIR`, or `~/.claude`), and no
-/// `RACK_*` variable either: the child's `rack` finds the same `rack.conf` the daemon did.
+/// `RACK_*` variable either: the child's `rack` finds the same `rack.conf` the daemon did. The one
+/// exception is `RACK_UNATTENDED=1` (`hook::UNATTENDED_VAR`), set here, never copied: it reaches
+/// the hook through `claude` and only adds denies (background forms), so a process that sets it
+/// can tighten its own hook, never loosen it.
 #[must_use]
 pub fn child_env() -> Vec<(&'static str, OsString)> {
     [crate::platform::HOME_VAR, "PATH", "USER", "LANG", "CLAUDE_CONFIG_DIR"]
         .into_iter()
         .chain(crate::platform::CHILD_ENV_EXTRA.iter().copied())
         .filter_map(|name| std::env::var_os(name).map(|v| (name, v)))
+        .chain(std::iter::once((
+            crate::policy::hook::UNATTENDED_VAR,
+            OsString::from("1"),
+        )))
         .collect()
 }
 
@@ -406,7 +440,8 @@ mod tests {
         assert_eq!((s.child, s.child_caps), (ChildUse::Fallback, ChildCaps::default()));
         let s = parse_daemon_settings(
             "[daemon]\nchild = true\n[daemon.child]\nmodel = \"sonnet\"\ntools = \"Bash, Read\"\n\
-             launches_per_hour = 2\nturns_per_child = 3\nmax_turn_usd = 0.05\nmax_day_usd = 1\nack_secs = 60\n",
+             launches_per_hour = 2\nturns_per_child = 3\nmax_turn_usd = 0.05\nmax_day_usd = 1\nack_secs = 60\n\
+             failing_launches = 5\nunlimited = true\n",
         )
         .expect("section");
         assert_eq!(s.child, ChildUse::Always);
@@ -420,8 +455,17 @@ mod tests {
                 max_turn_usd: 0.05,
                 max_day_usd: 1.0,
                 ack_secs: 60,
+                failing_launches: 5,
+                unlimited: true,
             }
         );
+        assert_eq!(
+            s.child_caps.launch_cap(),
+            LAUNCHES_MAX,
+            "unlimited lifts launches to the floor of 60"
+        );
+        assert_eq!(ChildCaps::default().launch_cap(), 6);
+        assert!(!ChildCaps::default().unlimited, "off by default");
         for (bad, says) in [
             ("daemon_child = maybe", "true, fallback or false"),
             (
@@ -436,6 +480,8 @@ mod tests {
             ("[daemon.child]\nmax_day_usd = NaN", "USD above 0"),
             ("[daemon.child]\nmax_turn_usd = -1", "USD above 0"),
             ("[daemon.child]\nbudget = 3", "unknown key `budget`"),
+            ("[daemon.child]\nunlimited = yes", "unlimited must be true or false"),
+            ("[daemon.child]\nfailing_launches = 0", "from 1 to 20"),
         ] {
             let err = parse_daemon_settings(bad).expect_err(bad);
             assert!(err.contains(says), "{bad}: {err}");

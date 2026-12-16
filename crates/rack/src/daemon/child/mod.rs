@@ -8,18 +8,26 @@
 //!
 //! A `result` event proves a turn ran, not that a job was handled: a second message written during
 //! a turn merges into it (note #102, E3). So the daemon never writes while a turn runs, and a job
-//! counts as taken only when the server says so (read, accepted, closed...), which `handoff` checks
-//! after `ack_secs`, delivering it again up to the usual attempt limit.
+//! counts as taken only when the server says so (accepted, answered, closed...), which `handoff`
+//! checks after `ack_secs`, delivering it again up to the usual attempt limit. A turn that ends
+//! badly (cut at `TURN_SECS`, an error result, the child exiting, a cap, the subscription's limit)
+//! hands its jobs back with that reason (`TurnEnd`), which the hand-off posts instead of a guess.
+//!
+//! The child leads its own process group, so stopping it ends whatever it started in the
+//! background too; a guard process (`platform::group_guard`) does the same if the daemon dies
+//! without stopping it.
 //!
 //! Caps, all in `[daemon.child]` of rack.conf and kept across restarts in `STATE_FILE`: launches
 //! per hour, turns per child (then it is replaced), USD per turn and per UTC day (from
 //! `total_cost_usd`, when the stream reports it; `--max-budget-usd` gives `claude` the rest of the
-//! child's share). The usage or rate limit of the subscription pauses launches until its reset
-//! (`limit`), and nothing starts unless the instruction files are as the owner trusted (`trust`).
+//! child's share), all but the launches dropped by `unlimited`. The usage or rate limit of the
+//! subscription pauses launches until its reset (`limit`), `failing_launches` launches in a row
+//! that end without a `result` pause them for an hour, and nothing starts unless the instruction
+//! files are as the owner trusted (`trust`).
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -47,11 +55,17 @@ pub const SETTINGS_FILE: &str = rack::layout::CHILD_SETTINGS_FILE;
 pub const RAN_MARKER: &str = rack::layout::CHILD_RAN_MARKER;
 
 /// A turn running longer than this is cut off with its child.
-const TURN_SECS: u64 = 15 * 60;
+pub const TURN_SECS: u64 = 15 * 60;
 /// How long a child gets to exit after its stdin closes, then after SIGTERM.
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long an exited child's stdout may stay open (a straggler holding it) before it counts as gone.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// When a refusal that may heal by itself (instructions, mode) is looked at again.
 const RECHECK_SECS: u64 = 60;
+/// The end of the child's stderr kept for the limit matcher; only a cleaned first line is logged.
+const STDERR_TAIL: usize = 2048;
+/// The longest stderr line written to the journal.
+const STDERR_LINE: usize = 200;
 const HOUR: u64 = 3600;
 const DAY: u64 = 86_400;
 
@@ -85,11 +99,15 @@ pub enum Deliver {
     Failed(&'static str),
 }
 
-/// Jobs whose turn ended in the subscription's limit, and when launches may start again.
+/// The jobs of a turn that ended without the child finishing it normally, and why: `rate_limited`
+/// (held `until` the reset), `turn_timeout`, `turn_error`, `child_exited`, `budget`, or the code
+/// of whatever stopped the child (`mode_off`, `instructions_changed`...). Short snake_case codes
+/// the hand-off posts as is, never text from the child.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Limited {
+pub struct TurnEnd {
     pub jobs: Vec<String>,
-    pub until: u64,
+    pub code: &'static str,
+    pub until: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
@@ -104,12 +122,15 @@ struct Budget {
     day_usd: f64,
     #[serde(default)]
     paused_until: u64,
-    /// `rate_limited` or `budget`.
+    /// `rate_limited`, `child_failing` or `budget`.
     #[serde(default)]
     pause_reason: Option<String>,
     /// The first limit message seen, bounded, for the owner to copy (the matcher is unverified).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     limit_text: Option<String>,
+    /// Launches in a row whose child ended with no `result` at all; one `result` resets it.
+    #[serde(default)]
+    failing: u32,
 }
 
 enum Line {
@@ -121,14 +142,33 @@ struct Running {
     process: Child,
     stdin: Option<ChildStdin>,
     events: Receiver<Line>,
+    /// The last `STDERR_TAIL` bytes of its stderr, sent once at its end.
+    stderr: Receiver<Vec<u8>>,
+    /// Ends the child's process group if the daemon dies first (`platform::group_guard`).
+    guard: Option<Child>,
+    /// Its pid, which is also its process group's id.
     pid: u32,
     /// Turns written to this child.
     turns: u32,
+    /// `result` events it wrote.
+    results: u32,
     /// The jobs of the turn running now; empty while idle.
     in_flight: Vec<String>,
     turn_started: u64,
     /// The last `total_cost_usd`, which counts the whole session.
     cost_seen: f64,
+    /// When the process was first seen gone while its stdout stayed open.
+    exited: Option<Instant>,
+}
+
+/// Why `poll` stops the child.
+struct Stop {
+    why: String,
+    /// The code the jobs of an unfinished turn get.
+    code: &'static str,
+    /// The child ended by itself or hung: it may count towards `failing_launches`, and its stderr
+    /// is looked at.
+    failed: bool,
 }
 
 /// At most one child per daemon, so per worker (the daemon's lock allows one daemon).
@@ -138,6 +178,8 @@ pub struct ChildSlot {
     running: Option<Running>,
     /// The last refusal written to stderr, so a lasting one is not repeated every pass.
     refusal: Option<String>,
+    /// Turns ended badly since the last `poll`.
+    ended: Vec<TurnEnd>,
 }
 
 impl ChildSlot {
@@ -169,6 +211,7 @@ impl ChildSlot {
             budget,
             running: None,
             refusal: None,
+            ended: Vec::new(),
         }
     }
 
@@ -183,19 +226,31 @@ impl ChildSlot {
         self.running.as_ref().is_some_and(|r| !r.in_flight.is_empty())
     }
 
+    /// Whether the turn running now names `id`: the server cannot tell yet whether it was taken.
+    pub fn running_turn_has(&self, id: &str) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.in_flight.iter().any(|j| j == id))
+    }
+
     /// Reads what the child wrote since the last call: counts turns and cost, replaces a child
-    /// that has done its turns, stops one that hit a cap, a limit or the turn deadline. Returns
-    /// the jobs whose turn hit the subscription's limit.
-    pub fn poll(&mut self, now: u64) -> Vec<Limited> {
+    /// that has done its turns, stops one that hit a cap, a limit or the turn deadline, or that
+    /// exited. Returns the turns that ended badly since the last call, this one's and those
+    /// `stop` cut.
+    pub fn poll(&mut self, now: u64) -> Vec<TurnEnd> {
         let Some(mut run) = self.running.take() else {
-            return Vec::new();
+            return std::mem::take(&mut self.ended);
         };
         let caps = self.setup.caps.clone();
-        let mut limited = Vec::new();
-        let mut stop: Option<String> = None;
+        let mut stop: Option<Stop> = None;
         while stop.is_none() {
             match run.events.try_recv() {
                 Ok(Line::Result(event)) => {
+                    run.results += 1;
+                    if self.budget.failing != 0 {
+                        self.budget.failing = 0;
+                        self.save();
+                    }
                     let jobs = std::mem::take(&mut run.in_flight);
                     let turn_usd = event["total_cost_usd"].as_f64().map(|total| {
                         let turn = (total - run.cost_seen).max(0.0);
@@ -203,11 +258,15 @@ impl ChildSlot {
                         turn
                     });
                     let over_day = turn_usd.is_some_and(|usd| self.spend(usd, now));
+                    let of = if caps.unlimited {
+                        String::new()
+                    } else {
+                        format!(" of {}", caps.turns_per_child)
+                    };
                     eprintln!(
-                        "rack: daemon: claude child {} finished turn {} of {}{}{}",
+                        "rack: daemon: claude child {} finished turn {}{of}{}{}",
                         run.pid,
                         run.turns,
-                        caps.turns_per_child,
                         turn_usd.map_or_else(String::new, |u| format!(", {u:.4} USD")),
                         if event["is_error"] == true {
                             ", with an error"
@@ -225,50 +284,71 @@ impl ChildSlot {
                         }
                         let until = limit::reset_at(&event, now);
                         self.pause("rate_limited", until);
-                        limited.push(Limited { jobs, until });
-                        stop = Some("the subscription's usage or rate limit".to_owned());
-                    } else if turn_usd.is_some_and(|usd| usd > caps.max_turn_usd) {
+                        self.end(jobs, "rate_limited", Some(until));
+                        stop = Some(Stop::plain("the subscription's usage or rate limit", "rate_limited"));
+                    } else if !caps.unlimited && turn_usd.is_some_and(|usd| usd > caps.max_turn_usd) {
                         self.pause("budget", now + HOUR);
-                        stop = Some(format!("a turn cost over max_turn_usd {}", caps.max_turn_usd));
-                    } else if over_day {
-                        stop = Some(format!("the day's max_day_usd {} is spent", caps.max_day_usd));
+                        self.end(jobs, "budget", None);
+                        stop = Some(Stop::plain(
+                            &format!("a turn cost over max_turn_usd {}", caps.max_turn_usd),
+                            "budget",
+                        ));
+                    } else if event["is_error"] == true {
+                        self.end(jobs, "turn_error", None);
+                    } else if !caps.unlimited && over_day {
+                        stop = Some(Stop::plain(
+                            &format!("the day's max_day_usd {} is spent", caps.max_day_usd),
+                            "budget",
+                        ));
                     }
                 }
-                Ok(Line::Closed) | Err(TryRecvError::Disconnected) => stop = Some("it exited".to_owned()),
+                Ok(Line::Closed) | Err(TryRecvError::Disconnected) => {
+                    stop = Some(Stop::failed("it exited", "child_exited"))
+                }
                 Err(TryRecvError::Empty) => break,
             }
         }
         if stop.is_none() {
-            if run.in_flight.is_empty() && run.turns >= caps.turns_per_child {
-                stop = Some(format!("replaced after {} turns", run.turns));
+            // A process gone while something it started still holds its stdout: the reader would
+            // never see the end.
+            if run.exited.is_none() && matches!(run.process.try_wait(), Ok(Some(_))) {
+                run.exited = Some(Instant::now());
+            }
+            if run.exited.is_some_and(|t| t.elapsed() >= EXIT_GRACE) {
+                stop = Some(Stop::failed("it exited", "child_exited"));
+            } else if run.in_flight.is_empty() && !caps.unlimited && run.turns >= caps.turns_per_child {
+                stop = Some(Stop::plain(&format!("replaced after {} turns", run.turns), "stopped"));
             } else if !run.in_flight.is_empty() && now >= run.turn_started + TURN_SECS {
-                stop = Some(format!("a turn ran over {} minutes", TURN_SECS / 60));
+                stop = Some(Stop::failed(
+                    &format!("a turn ran over {} minutes", TURN_SECS / 60),
+                    "turn_timeout",
+                ));
             }
         }
         self.running = Some(run);
-        if let Some(why) = stop {
-            self.stop(&why);
+        if let Some(s) = stop {
+            self.halt(&s, now);
         }
-        limited
+        std::mem::take(&mut self.ended)
     }
 
     /// Writes one turn naming `jobs` (`(id, line)`, the line from `handoff::child_line`), starting
     /// a child first if none runs and every check passes.
     pub fn deliver(&mut self, jobs: &[(String, String)], policy: Option<&Policy>, mode_off: bool, now: u64) -> Deliver {
         if self.setup.broken {
-            self.stop("the install is broken");
+            self.stop("the install is broken", "layout_broken");
             self.refuse("the install is broken (rack mode show)");
             return Deliver::Failed("layout_broken");
         }
         if mode_off {
-            self.stop("mode off");
+            self.stop("mode off", "mode_off");
             return Deliver::Held("mode_off", now + RECHECK_SECS);
         }
         self.roll(now);
         if self.budget.paused_until > now {
             return Deliver::Held(self.pause_reason(), self.budget.paused_until);
         }
-        if self.budget.day_usd >= self.setup.caps.max_day_usd {
+        if !self.setup.caps.unlimited && self.budget.day_usd >= self.setup.caps.max_day_usd {
             return Deliver::Held("budget", (now / DAY + 1) * DAY);
         }
         let Some(policy) = policy else {
@@ -277,22 +357,23 @@ impl ChildSlot {
         };
         let workdir = PathBuf::from(policy.workdir.as_str());
         if let Err(why) = trust::check(&self.setup.state_dir.join(TRUST_FILE), &workdir) {
-            self.stop("the instruction files are not as trusted");
+            self.stop("the instruction files are not as trusted", "instructions_changed");
             self.refuse(&why);
             return Deliver::Held("instructions_changed", now + RECHECK_SECS);
         }
         if let Err(why) = self.installed_settings_match(policy) {
-            self.stop("the installed settings are not this policy's");
+            self.stop("the installed settings are not this policy's", "settings_changed");
             self.refuse(&why);
             return Deliver::Held("settings_changed", now + RECHECK_SECS);
         }
+        let caps = &self.setup.caps;
         if let Some(run) = &self.running
-            && (!run.in_flight.is_empty() || run.turns >= self.setup.caps.turns_per_child)
+            && (!run.in_flight.is_empty() || (!caps.unlimited && run.turns >= caps.turns_per_child))
         {
             return Deliver::Busy;
         }
         if self.running.is_none() {
-            let cap = usize::try_from(self.setup.caps.launches_per_hour).unwrap_or(usize::MAX);
+            let cap = usize::try_from(caps.launch_cap()).unwrap_or(usize::MAX);
             if self.budget.launches.len() >= cap {
                 let oldest = self.budget.launches.iter().copied().min().unwrap_or(now);
                 self.refuse(&format!(
@@ -316,7 +397,7 @@ impl ChildSlot {
             .as_mut()
             .map(|stdin| writeln!(stdin, "{message}").and_then(|()| stdin.flush()));
         if !matches!(written, Some(Ok(()))) {
-            self.stop("its stdin is closed");
+            self.stop("its stdin is closed", "write_error");
             return Deliver::Failed("write_error");
         }
         run.turns += 1;
@@ -326,32 +407,67 @@ impl ChildSlot {
         Deliver::Written(run.pid)
     }
 
-    /// Stops the child, if one runs: closes its stdin and waits, then SIGTERM, then kill. The
-    /// jobs of an unfinished turn stay in the spool and go again after `ack_secs`.
-    pub fn stop(&mut self, why: &str) {
-        let Some(mut run) = self.running.take() else {
+    /// Stops the child, if one runs, and everything in its process group: closes its stdin and
+    /// waits, then SIGTERM to the group, then kill. The jobs of an unfinished turn stay in the
+    /// spool, and the next `poll` returns them with `code`.
+    pub fn stop(&mut self, why: &str, code: &'static str) {
+        self.halt(&Stop::plain(why, code), journal::now());
+    }
+
+    fn halt(&mut self, stop: &Stop, now: u64) {
+        let Some(run) = self.running.take() else {
             return;
         };
-        drop(run.stdin.take());
-        let status = wait_for(&mut run.process, STOP_GRACE)
-            .or_else(|| {
-                platform::terminate(run.pid);
-                wait_for(&mut run.process, STOP_GRACE)
-            })
-            .or_else(|| {
-                let _ = run.process.kill();
-                run.process.wait().ok()
-            });
+        let (pid, in_flight, results) = (run.pid, run.in_flight.clone(), run.results);
+        let (status, stderr) = shut_down(run);
         eprintln!(
-            "rack: daemon: claude child {} stopped: {why}{}",
-            run.pid,
+            "rack: daemon: claude child {pid} stopped: {}{}",
+            stop.why,
             status.map_or_else(String::new, |s| format!(" ({s})"))
         );
-        if !run.in_flight.is_empty() {
+        let mut code = stop.code;
+        let mut until = None;
+        if stop.failed {
+            // Its stderr may quote a job: one cleaned, bounded line to the journal, never more,
+            // and never into a receipt; the limit matcher reads the whole tail.
+            let text = String::from_utf8_lossy(&stderr);
+            if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                eprintln!(
+                    "rack: daemon: claude child {pid} stderr: {}",
+                    limit::bounded(line, STDERR_LINE)
+                );
+            }
+            let event = json!({"type": "result", "is_error": true, "result": text});
+            if limit::is_limit(&event) {
+                let reset = limit::reset_at(&event, now);
+                self.pause("rate_limited", reset);
+                code = "rate_limited";
+                until = Some(reset);
+            } else if results == 0 {
+                self.budget.failing += 1;
+                self.save();
+                let most = self.setup.caps.failing_launches;
+                if self.budget.failing >= most {
+                    eprintln!(
+                        "rack: daemon: {} claude child launches in a row ended with no result",
+                        self.budget.failing
+                    );
+                    self.pause("child_failing", now + HOUR);
+                }
+            }
+        }
+        if !in_flight.is_empty() {
             eprintln!(
                 "rack: daemon: {} stay in the spool for another delivery",
-                run.in_flight.join(" ")
+                in_flight.join(" ")
             );
+            self.end(in_flight, code, until);
+        }
+    }
+
+    fn end(&mut self, jobs: Vec<String>, code: &'static str, until: Option<u64>) {
+        if !jobs.is_empty() {
+            self.ended.push(TurnEnd { jobs, code, until });
         }
     }
 
@@ -374,17 +490,20 @@ impl ChildSlot {
             }
         };
         let caps = &self.setup.caps;
-        let share = caps.max_turn_usd * f64::from(caps.turns_per_child);
-        let budget = share.min(caps.max_day_usd - self.budget.day_usd).max(0.0);
+        let budget = (!caps.unlimited).then(|| {
+            let share = caps.max_turn_usd * f64::from(caps.turns_per_child);
+            share.min(caps.max_day_usd - self.budget.day_usd).max(0.0)
+        });
         let mut cmd = platform::low_priority_command(&program);
+        platform::own_process_group(&mut cmd);
         cmd.args(args(caps, &settings_path, budget))
             .current_dir(workdir)
             .env_clear()
             .envs(config::child_env())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            // Its stderr may quote job content: never into the daemon's log.
-            .stderr(Stdio::null());
+            // Read for the limit matcher only: it may quote job content, so never logged whole.
+            .stderr(Stdio::piped());
         let mut process = match cmd.spawn() {
             Ok(p) => p,
             Err(e) => {
@@ -392,11 +511,15 @@ impl ChildSlot {
                 return Err("launch_error");
             }
         };
-        let (Some(stdin), Some(stdout)) = (process.stdin.take(), process.stdout.take()) else {
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (process.stdin.take(), process.stdout.take(), process.stderr.take())
+        else {
             let _ = process.kill();
             let _ = process.wait();
             return Err("launch_error");
         };
+        let pid = process.id();
+        let guard = platform::group_guard(pid);
         let (tx, events) = mpsc::channel();
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -416,29 +539,36 @@ impl ChildSlot {
             }
             let _ = tx.send(Line::Closed);
         });
+        let (etx, stderr_tail) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = etx.send(tail(stderr, STDERR_TAIL));
+        });
         self.budget.launches.push(now);
         self.save();
-        let pid = process.id();
         eprintln!(
-            "rack: daemon: started claude child {pid} in {} (model {}, launch {} of {} this hour)",
+            "rack: daemon: started claude child {pid} in {} (model {}, launch {} of {} this hour{})",
             workdir.display(),
             caps.model,
             self.budget.launches.len(),
-            caps.launches_per_hour
+            caps.launch_cap(),
+            if caps.unlimited { ", unlimited" } else { "" }
         );
         Ok(Running {
             process,
             stdin: Some(stdin),
             events,
+            stderr: stderr_tail,
+            guard,
             pid,
             turns: 0,
+            results: 0,
             in_flight: Vec::new(),
             turn_started: now,
             cost_seen: 0.0,
+            exited: None,
         })
     }
 
-    /// Drops launches older than an hour and starts a new day's spending.
     /// In a system install, whether the installer's root-owned settings are a root file and hold
     /// exactly what `rack policy settings` makes for this policy and grant: the child must run the
     /// owner's hook, never a file the worker could have written, nor one made for another policy.
@@ -461,6 +591,7 @@ impl ChildSlot {
         Ok(())
     }
 
+    /// Drops launches older than an hour and starts a new day's spending.
     fn roll(&mut self, now: u64) {
         let before = (self.budget.launches.len(), self.budget.day);
         self.budget.launches.retain(|t| t + HOUR > now);
@@ -473,12 +604,13 @@ impl ChildSlot {
         }
     }
 
-    /// Adds a turn's cost; `true` once the day's budget is spent, which pauses until tomorrow.
+    /// Adds a turn's cost; `true` once the day's budget is spent, which pauses until tomorrow
+    /// (never under `unlimited`, which still counts the cost).
     fn spend(&mut self, usd: f64, now: u64) -> bool {
         self.roll(now);
         self.budget.day_usd += usd;
         self.save();
-        let over = self.budget.day_usd >= self.setup.caps.max_day_usd;
+        let over = !self.setup.caps.unlimited && self.budget.day_usd >= self.setup.caps.max_day_usd;
         if over {
             self.pause("budget", (now / DAY + 1) * DAY);
         }
@@ -493,10 +625,10 @@ impl ChildSlot {
         }
         eprintln!(
             "rack: daemon: no claude child launches until {until} (unix seconds): {}",
-            if reason == "rate_limited" {
-                "the subscription's usage or rate limit"
-            } else {
-                "a cost cap"
+            match reason {
+                "rate_limited" => "the subscription's usage or rate limit",
+                "child_failing" => "its launches keep ending with no result",
+                _ => "a cost cap",
             }
         );
     }
@@ -504,6 +636,7 @@ impl ChildSlot {
     fn pause_reason(&self) -> &'static str {
         match self.budget.pause_reason.as_deref() {
             Some("rate_limited") => "rate_limited",
+            Some("child_failing") => "child_failing",
             _ => "budget",
         }
     }
@@ -532,15 +665,85 @@ impl ChildSlot {
     }
 }
 
+impl Stop {
+    fn plain(why: &str, code: &'static str) -> Self {
+        Self {
+            why: why.to_owned(),
+            code,
+            failed: false,
+        }
+    }
+
+    fn failed(why: &str, code: &'static str) -> Self {
+        Self {
+            why: why.to_owned(),
+            code,
+            failed: true,
+        }
+    }
+}
+
 impl Drop for ChildSlot {
     fn drop(&mut self) {
-        self.stop("the daemon stops");
+        self.stop("the daemon stops", "stopped");
+    }
+}
+
+/// Ends the child and its process group: the guard first (this does its job now), then the
+/// child's stdin, `STOP_GRACE` for it to exit, SIGTERM to the group (the child, or what it left
+/// running in the background), `STOP_GRACE`, then SIGKILL. Returns the child's exit status and
+/// the tail of its stderr.
+fn shut_down(mut run: Running) -> (Option<ExitStatus>, Vec<u8>) {
+    if let Some(mut guard) = run.guard.take() {
+        let _ = guard.kill();
+        let _ = guard.wait();
+    }
+    drop(run.stdin.take());
+    let mut status = wait_for(&mut run.process, STOP_GRACE);
+    if status.is_none() || platform::group_alive(run.pid) {
+        platform::signal_group(run.pid, false);
+        if status.is_none() {
+            // Only while the child is not reaped, so its pid cannot name another process yet.
+            platform::terminate(run.pid);
+        }
+        status = status.or_else(|| wait_for(&mut run.process, STOP_GRACE));
+        let start = Instant::now();
+        while platform::group_alive(run.pid) && start.elapsed() < STOP_GRACE {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        platform::signal_group(run.pid, true);
+    }
+    let status = status.or_else(|| {
+        let _ = run.process.kill();
+        run.process.wait().ok()
+    });
+    // The group is gone, so the stderr pipe has reached its end; a process that escaped the group
+    // could hold it open, hence the bound.
+    let stderr = run.stderr.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    (status, stderr)
+}
+
+/// The last `max` bytes `from` gives before its end.
+fn tail(mut from: impl Read, max: usize) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(max);
+    let mut buf = [0u8; 1024];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => return kept,
+            Ok(n) => {
+                kept.extend_from_slice(&buf[..n]);
+                if kept.len() > max {
+                    kept.drain(..kept.len() - max);
+                }
+            }
+        }
     }
 }
 
 /// The child's arguments after the program. `--setting-sources project` keeps the owner's user
 /// settings out, `--strict-mcp-config` every MCP server, `--settings` adds the worker's hook.
-fn args(caps: &ChildCaps, settings: &Path, budget_usd: f64) -> Vec<OsString> {
+/// `budget_usd` is `--max-budget-usd`; `None` (`unlimited`) leaves it out.
+fn args(caps: &ChildCaps, settings: &Path, budget_usd: Option<f64>) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "-p",
         "--input-format",
@@ -558,13 +761,15 @@ fn args(caps: &ChildCaps, settings: &Path, budget_usd: f64) -> Vec<OsString> {
         "--permission-prompts",
         "none",
         "--no-session-persistence",
-        "--max-budget-usd",
-        &format!("{budget_usd:.4}"),
-        "--settings",
     ]
     .into_iter()
     .map(OsString::from)
     .collect();
+    if let Some(usd) = budget_usd {
+        args.push("--max-budget-usd".into());
+        args.push(format!("{usd:.4}").into());
+    }
+    args.push("--settings".into());
     args.push(settings.as_os_str().to_owned());
     args
 }
@@ -709,7 +914,7 @@ mod tests {
     }
 
     /// Polls until the turn in flight has its result, and returns what the poll found.
-    fn finish(slot: &mut ChildSlot, now: u64) -> Vec<Limited> {
+    fn finish(slot: &mut ChildSlot, now: u64) -> Vec<TurnEnd> {
         let start = Instant::now();
         let mut found = Vec::new();
         while slot.busy() {
@@ -790,12 +995,17 @@ mod tests {
                     "PWD",
                     "SHLVL",
                     "_",
-                    "OLDPWD"
+                    "OLDPWD",
+                    "RACK_UNATTENDED"
                 ]
                 .contains(&name),
                 "{name} reached the child"
             );
         }
+        assert!(
+            f.read("env").lines().any(|l| l == "RACK_UNATTENDED=1"),
+            "the hook's marker"
+        );
         assert_eq!(slot.pid(), Some(pid));
         drop(slot);
         assert!(gone(pid), "dropping the slot stops the child");
@@ -876,9 +1086,10 @@ mod tests {
         let limited = finish(&mut slot, T0);
         assert_eq!(
             limited,
-            [Limited {
+            [TurnEnd {
                 jobs: vec!["j3".to_owned(), "j4".to_owned()],
-                until: reset
+                code: "rate_limited",
+                until: Some(reset)
             }]
         );
         assert!(gone(pid), "the child is stopped");
@@ -1136,12 +1347,14 @@ mod tests {
             panic!("written");
         };
         let start = Instant::now();
+        let mut ends = Vec::new();
         while slot.pid().is_some() {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(20));
-            assert!(slot.poll(T0).is_empty());
+            ends.extend(slot.poll(T0));
         }
         assert!(gone(pid));
+        assert_eq!(ends, [end(&["j1"], "child_exited")], "its turn's jobs get the reason");
 
         let f = Fake::new("hangs", "sleep 3");
         f.trust();
@@ -1151,9 +1364,227 @@ mod tests {
             slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0),
             Deliver::Written(_)
         ));
-        slot.poll(T0 + 60);
-        assert!(slot.busy());
-        slot.poll(T0 + TURN_SECS);
+        assert!(slot.poll(T0 + 60).is_empty());
+        assert!(slot.busy() && slot.running_turn_has("j1") && !slot.running_turn_has("j2"));
+        assert_eq!(slot.poll(T0 + TURN_SECS), [end(&["j1"], "turn_timeout")]);
         assert!(slot.pid().is_none(), "cut off at the turn deadline");
+    }
+
+    fn end(ids: &[&str], code: &'static str) -> TurnEnd {
+        TurnEnd {
+            jobs: ids.iter().map(|id| (*id).to_owned()).collect(),
+            code,
+            until: None,
+        }
+    }
+
+    /// Polls until the child is gone, and returns what the polls found.
+    fn until_gone(slot: &mut ChildSlot, now: u64) -> Vec<TurnEnd> {
+        let start = Instant::now();
+        let mut found = Vec::new();
+        while slot.pid().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(15), "the fake ends at once");
+            std::thread::sleep(Duration::from_millis(20));
+            found.extend(slot.poll(now));
+        }
+        found
+    }
+
+    /// Waits up to 15 s for `pid` to end.
+    fn ends(pid: u32) -> bool {
+        let start = Instant::now();
+        while !gone(pid) {
+            if start.elapsed() > Duration::from_secs(15) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// The child leads its own process group: stopping it ends what it left in the background, and
+    /// a child that exits while a background job holds its stdout is still seen gone.
+    #[test]
+    fn stopping_the_child_ends_its_background_processes() {
+        let f = Fake::new(
+            "group",
+            &format!(
+                "sleep 300 </dev/null >/dev/null 2>&1 & echo $! > '{}/bg'
+  {OK_TURN}",
+                std::env::temp_dir()
+                    .join(format!("rack-child-group-{}", std::process::id()))
+                    .display()
+            ),
+        );
+        f.trust();
+        let policy = f.policy();
+        let mut slot = f.slot(ChildCaps::default());
+        let Deliver::Written(pid) = slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0) else {
+            panic!("written");
+        };
+        assert!(finish(&mut slot, T0).is_empty());
+        let bg: u32 = f.read("bg").trim().parse().expect("the background pid");
+        assert!(!gone(bg), "it runs after the turn");
+        slot.stop("test", "stopped");
+        assert!(gone(pid));
+        assert!(ends(bg), "the background sleep went with the group");
+        drop(slot);
+
+        // `sleep` keeps the inherited stdout open after the shell exits.
+        let f = Fake::new(
+            "straggler",
+            &format!(
+                "sleep 300 </dev/null 2>/dev/null & echo $! > '{}/bg'
+  exit 0",
+                std::env::temp_dir()
+                    .join(format!("rack-child-straggler-{}", std::process::id()))
+                    .display()
+            ),
+        );
+        f.trust();
+        let mut slot = f.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j2"]), Some(&f.policy()), false, T0),
+            Deliver::Written(_)
+        ));
+        assert_eq!(until_gone(&mut slot, T0), [end(&["j2"], "child_exited")]);
+        let bg: u32 = f.read("bg").trim().parse().expect("the background pid");
+        assert!(ends(bg), "killed with the group although the child had exited");
+    }
+
+    /// `failing_launches` launches in a row that end with no `result` pause launches an hour with
+    /// `child_failing`; a stderr that names the limit pauses as the limit instead, and only a
+    /// cleaned line of it is logged.
+    #[test]
+    fn launches_that_keep_failing_pause_and_a_limit_on_stderr_is_the_limit() {
+        let f = Fake::new("failing", "echo 'boom: cannot start j1' >&2; exit 3");
+        f.trust();
+        let policy = f.policy();
+        let mut slot = f.slot(ChildCaps::default());
+        for n in 1..=3 {
+            assert!(matches!(
+                slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0 + n),
+                Deliver::Written(_)
+            ));
+            assert_eq!(until_gone(&mut slot, T0 + n), [end(&["j1"], "child_exited")]);
+        }
+        assert_eq!(
+            slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0 + 10),
+            Deliver::Held("child_failing", T0 + 3 + HOUR)
+        );
+        drop(slot);
+        let state: Value = serde_json::from_str(&f.read(STATE_FILE)).expect("json");
+        assert_eq!(
+            (state["failing"].as_u64(), state["pause_reason"].as_str()),
+            (Some(3), Some("child_failing"))
+        );
+        assert!(!f.read(STATE_FILE).contains("boom"), "stderr never reaches the state");
+        // Kept across a restart; one result resets the count.
+        let mut slot = f.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0 + 20),
+            Deliver::Held("child_failing", _)
+        ));
+        drop(slot);
+
+        let f = Fake::new(
+            "stderr-limit",
+            "echo 'API Error: rate limit reached, try again in 2 hours' >&2; exit 1",
+        );
+        f.trust();
+        let mut slot = f.slot(ChildCaps::default());
+        assert!(matches!(
+            slot.deliver(&jobs(&["j5"]), Some(&f.policy()), false, T0),
+            Deliver::Written(_)
+        ));
+        assert_eq!(
+            until_gone(&mut slot, T0),
+            [TurnEnd {
+                jobs: vec!["j5".to_owned()],
+                code: "rate_limited",
+                until: Some(T0 + 2 * HOUR)
+            }]
+        );
+        assert_eq!(
+            slot.deliver(&jobs(&["j5"]), Some(&f.policy()), false, T0 + 1),
+            Deliver::Held("rate_limited", T0 + 2 * HOUR)
+        );
+        drop(slot);
+        let state: Value = serde_json::from_str(&f.read(STATE_FILE)).expect("json");
+        assert_eq!(state["failing"].as_u64(), Some(0), "the limit is no failing launch");
+    }
+
+    #[test]
+    fn a_failing_count_is_reset_by_a_result_and_an_error_result_names_its_turn() {
+        let f = Fake::new(
+            "turn-error",
+            r#"printf '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"tool crashed"}
+'"#,
+        );
+        f.trust();
+        fs::write(f.root.join(STATE_FILE), r#"{"failing":2}"#).expect("state");
+        let policy = f.policy();
+        let mut slot = f.slot(ChildCaps::default());
+        let Deliver::Written(pid) = slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0) else {
+            panic!("written");
+        };
+        assert_eq!(finish(&mut slot, T0), [end(&["j1"], "turn_error")]);
+        assert_eq!(slot.pid(), Some(pid), "an error result does not stop the child");
+        let state: Value = serde_json::from_str(&f.read(STATE_FILE)).expect("json");
+        assert_eq!(state["failing"].as_u64(), Some(0));
+    }
+
+    /// `unlimited` drops the USD caps, `--max-budget-usd` and the turns per child, and raises the
+    /// launches to 60 an hour; the turn cut stays.
+    #[test]
+    fn unlimited_drops_the_cost_caps_and_keeps_the_turn_cut() {
+        let f = Fake::new(
+            "unlimited",
+            r#"printf '{"type":"result","is_error":false,"result":"done","total_cost_usd":%s}
+' "$n""#,
+        );
+        f.trust();
+        let policy = f.policy();
+        let caps = ChildCaps {
+            unlimited: true,
+            turns_per_child: 1,
+            launches_per_hour: 1,
+            max_turn_usd: 0.01,
+            max_day_usd: 0.01,
+            ..ChildCaps::default()
+        };
+        let mut slot = f.slot(caps.clone());
+        let mut pids = Vec::new();
+        for n in 0..3 {
+            let got = slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0 + n);
+            let Deliver::Written(pid) = got else {
+                panic!("turn {n}: {got:?}");
+            };
+            assert!(finish(&mut slot, T0 + n).is_empty(), "no budget stop at 1 USD a turn");
+            pids.push(pid);
+        }
+        assert!(pids.iter().all(|p| *p == pids[0]), "never replaced: {pids:?}");
+        let args = f.read("args");
+        assert!(!args.contains("--max-budget-usd"), "{args}");
+        slot.stop("test", "stopped");
+        assert!(
+            matches!(
+                slot.deliver(&jobs(&["j1"]), Some(&policy), false, T0 + 10),
+                Deliver::Written(_)
+            ),
+            "a second launch within the hour"
+        );
+        assert_eq!(f.launches(2), 2);
+        assert!(finish(&mut slot, T0 + 10).is_empty());
+        drop(slot);
+
+        let f = Fake::new("unlimited-hang", "sleep 3");
+        f.trust();
+        let mut slot = f.slot(caps);
+        assert!(matches!(
+            slot.deliver(&jobs(&["j1"]), Some(&f.policy()), false, T0),
+            Deliver::Written(_)
+        ));
+        assert_eq!(slot.poll(T0 + TURN_SECS), [end(&["j1"], "turn_timeout")]);
     }
 }
