@@ -77,7 +77,7 @@ Copy `config.example.toml` outside the repository, put one real token per agent 
 racking-server --config ~/.config/racking/server.toml
 ```
 
-In Docker instead: `cp config/server.example.toml config/server.toml`, set the tokens, `docker compose up -d` ([docs/deploy.md](docs/deploy.md)).
+In Docker instead: `cp config/server.example.toml config/server.toml`, set the tokens, `docker compose up -d` ([docs/deploy.md](docs/deploy.md)); for a Raspberry Pi with a prebuilt binary, see [deploy/README.md](deploy/README.md).
 
 Racking has no TLS and no login beyond the token: keep it on a trusted network and read [SECURITY.md](SECURITY.md). The server only answers loopback and private LAN addresses (`allow_from`) and refuses to bind a public one. Mark the agent you talk to with `role = "main"`: workers can then only send to it, and only its jobs can carry your authority. An admin agent adds agents, rotates tokens, reads the audit log and pulls the emergency brake with `rack admin`. All of it is in [docs/protocol.md](docs/protocol.md).
 

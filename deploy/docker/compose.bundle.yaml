@@ -1,0 +1,38 @@
+# Self-contained compose file of the Raspberry Pi bundle (copied as compose.yaml by build-pi-bundle.sh).
+# Same hardening as the root compose.yaml, built from the prebuilt binary in this directory.
+# Never publish on 0.0.0.0 or a public address: RACKING_BIND_IP is the Pi's private LAN address (setup.sh writes .env).
+name: racking
+services:
+  racking:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: racking-server:prebuilt
+    restart: unless-stopped
+    # SIGTERM reaches the server through init; it finishes requests in flight and checkpoints SQLite.
+    # The compose grace period must stay above the server's own (shutdown_grace_secs, default 10).
+    init: true
+    stop_grace_period: 15s
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - racking-data:/data
+      - ./config/server.toml:/config/server.toml:ro
+    # The address Docker publishes the port on is the only thing that decides who can reach the server.
+    ports:
+      - "${RACKING_BIND_IP:-127.0.0.1}:7878:7878"
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  racking-data:
+    # Fixed name, so `docker run -v racking-data:/data` (setup.sh --backup) finds it from any directory.
+    name: racking-data

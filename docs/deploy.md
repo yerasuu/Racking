@@ -72,6 +72,8 @@ Docker publishes ports with its own iptables rules, which bypass `ufw`'s rules. 
 
 ### Raspberry Pi (aarch64)
 
+Cross-built bundle, no compile on the Pi: [deploy/README.md](../deploy/README.md).
+
 Build on the Pi with the same commands (slow), or for it from a PC:
 
 ```sh

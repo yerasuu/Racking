@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - run: shellcheck -S warning scripts/*.sh scripts/modes/*.sh scripts/autonomy/*.sh install/install.sh deploy/install.sh
+      - run: shellcheck -S warning scripts/*.sh scripts/modes/*.sh scripts/autonomy/*.sh install/install.sh deploy/install.sh deploy/docker/*.sh
       - run: bash -n scripts/release-gate.sh
       # Refuses a tag that does not exist, so it must exit 1 and print each failed check.
       - name: The gate rejects a version that was never prepared
