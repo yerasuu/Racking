@@ -159,6 +159,54 @@ pub fn run_as(cmd: &mut Command, uid: u32, gid: u32) -> io::Result<&mut Command>
     Ok(cmd.uid(uid).gid(gid))
 }
 
+pub fn drop_check(uid: u32, gid: u32) -> String {
+    use std::os::unix::process::CommandExt;
+    let Some(program) = ["/usr/bin/true", "/bin/true"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+    else {
+        return "drop check: no /usr/bin/true to run".to_owned();
+    };
+    // Only the system's `true` runs here, with this process's uid at most: never a downloaded file.
+    let step = |with_uid: bool| {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .gid(gid);
+        if with_uid {
+            cmd.uid(uid);
+        }
+        cmd.status().map(|_| ())
+    };
+    let shown = |r: &io::Result<()>| match r {
+        Ok(()) => "ok".to_owned(),
+        Err(e) => match e.raw_os_error() {
+            Some(n) => format!("errno {n} {:?}", e.kind()),
+            None => format!("{e}"),
+        },
+    };
+    let gid_only = step(false);
+    let both = step(true);
+    let verdict = match (&gid_only, &both) {
+        (Err(_), _) => format!("setgid {gid} is refused here"),
+        (Ok(()), Err(_)) => format!("setuid {uid} is refused here"),
+        (Ok(()), Ok(())) => "the drop works, so the exec of the candidate itself was refused".to_owned(),
+    };
+    format!(
+        "drop check with {program}: gid {gid} alone {}, as {uid}:{gid} {}: {verdict}",
+        shown(&gid_only),
+        shown(&both)
+    )
+}
+
+pub fn spawn_retryable(e: &io::Error) -> bool {
+    // EPERM, EBUSY, ETXTBSY: the same numbers on Linux and macOS.
+    matches!(e.raw_os_error(), Some(1 | 16 | 26))
+}
+
 pub fn effective_uid() -> Option<u32> {
     // The owner of `/proc/self` is the effective uid, so no libc call is needed; where /proc is
     // missing (macOS), a fresh file is owned by the (file-system) uid, the same for a plain process.

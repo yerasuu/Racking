@@ -37,6 +37,13 @@ On stderr, prefixed `crew: root-update: `: `the worker asks for crew X (requeste
 - The request refused: `.../update-request.json: not a regular file (a link?); crew will not touch it as root`, `not the worker's file`, `it has other hard links`, `larger than 1 KiB`, `not an update request (...)`, `the requested version: ...` (exit 1). Such a request is left where it is, for the owner to look at; no attempt is recorded.
 - No key, or no updater directory: `no update key at /etc/crew/update.pub: ...`, `/var/lib/crew-update does not exist: the root updater is not installed ...` (exit 1).
 - The update refused, the old binaries kept: `update failed: crew X is not signed, and this machine pins update key ID ...`, `signature refused: ...`, `the manifest offers A, older than the requested X`, `the new binary reports ...` (exit 1).
+- The new binary could not be started as `crew-worker`: `update failed: the new binary does not run: REASON [FACTS]; crew X left in place (hint: ...)` (exit 1), one line in `journalctl -u crew-update.service`. A spawn refused with EPERM, EBUSY or ETXTBSY is tried once more after 200 ms first. `FACTS`, separated by `;`:
+  - `spawn: errno N KIND` for the first attempt, then `, again after 200 ms: errno N KIND` when it was retried;
+  - `as uid U gid G from euid E`: the worker's ids and the updater's effective uid (0 under the unit);
+  - `candidate PATH: mode M owner U:G size N` (the mode in octal, `100755` for a regular file `rwxr-xr-x`), or `stat failed: ...`;
+  - `drop check with /usr/bin/true: gid G alone R1, as U:G R2: VERDICT`. std's spawn reports one errno for the whole privilege drop and the `execve`, so the updater runs the system's `true` (never the downloaded file) with only the gid changed, then as the worker. The verdict says which step is refused: `setgid G is refused here`, `setuid U is refused here`, or `the drop works, so the exec of the candidate itself was refused` (look at the file, its mount, and the unit's sandbox or a security module). A refused `setgroups` is not an error of std's spawn and never shows here.
+
+  For example: `update failed: the new binary does not run: Operation not permitted (os error 1) [spawn: errno 1 PermissionDenied, again after 200 ms: errno 1 PermissionDenied; as uid 998 gid 998 from euid 0; candidate /usr/local/bin/.crew-update-1234: mode 100755 owner 0:0 size 9437184; drop check with /usr/bin/true: gid 998 alone ok, as 998:998 ok: the drop works, so the exec of the candidate itself was refused]; crew 0.3.0 left in place (hint: ...)`.
 - `the binaries are updated, but systemctl restart crew-daemon.service failed (...)`: restart it by hand (exit 1).
 - `another crew root-update runs; this one stops` (exit 1).
 

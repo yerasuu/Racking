@@ -832,18 +832,7 @@ fn run_briefly(exe: &Path, args: &[&str]) -> std::result::Result<String, String>
 /// rights or context.
 fn run_briefly_as(exe: &Path, args: &[&str], run_as: Option<(u32, u32)>) -> std::result::Result<String, String> {
     let what = args.join(" ");
-    let mut cmd = Command::new(exe);
-    if let Some((uid, gid)) = run_as {
-        cmd.env_clear().env("PATH", "/usr/bin:/bin").current_dir("/");
-        crew::platform::run_as(&mut cmd, uid, gid).map_err(|e| e.to_string())?;
-    }
-    let mut child = cmd
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+    let mut child = spawn_probe(exe, args, run_as)?;
     let deadline = Instant::now() + VERSION_TIMEOUT;
     let status = loop {
         match child.try_wait() {
@@ -868,6 +857,85 @@ fn run_briefly_as(exe: &Path, args: &[&str], run_as: Option<(u32, u32)>) -> std:
             .map_err(|e| format!("{what} output: {e}"))?;
     }
     Ok(out)
+}
+
+/// How long a spawn refused with a retryable error (`platform::spawn_retryable`) waits before its
+/// one retry: a file just written and chmod-ed may briefly refuse an exec.
+const SPAWN_RETRY: Duration = Duration::from_millis(200);
+
+/// Starts `exe ARGS` for `run_briefly_as`, retrying once after `SPAWN_RETRY` when the spawn fails
+/// with EPERM, EBUSY or ETXTBSY. A spawn that still fails says why followed by the facts on one
+/// line (`spawn_facts`), so the journal of `crew root-update` explains it.
+fn spawn_probe(
+    exe: &Path,
+    args: &[&str],
+    run_as: Option<(u32, u32)>,
+) -> std::result::Result<std::process::Child, String> {
+    let spawn = || {
+        let mut cmd = Command::new(exe);
+        if let Some((uid, gid)) = run_as {
+            cmd.env_clear().env("PATH", "/usr/bin:/bin").current_dir("/");
+            crew::platform::run_as(&mut cmd, uid, gid)?;
+        }
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+    };
+    let first = match spawn() {
+        Ok(child) => return Ok(child),
+        Err(e) => e,
+    };
+    if !crew::platform::spawn_retryable(&first) {
+        return Err(format!("{first} [{}]", spawn_facts(exe, run_as, &first, None)));
+    }
+    std::thread::sleep(SPAWN_RETRY);
+    spawn().map_err(|second| format!("{second} [{}]", spawn_facts(exe, run_as, &first, Some(&second))))
+}
+
+/// The facts of a failed spawn, one line: each attempt's errno and kind, who asked to run as
+/// whom, the candidate's mode, owner and size, and with `run_as` which step of the drop fails
+/// (`platform::drop_check`).
+fn spawn_facts(exe: &Path, run_as: Option<(u32, u32)>, first: &io::Error, second: Option<&io::Error>) -> String {
+    let errno = |e: &io::Error| match e.raw_os_error() {
+        Some(n) => format!("errno {n} {:?}", e.kind()),
+        None => format!("no errno, {:?}", e.kind()),
+    };
+    let attempts = match second {
+        None => format!("spawn: {}", errno(first)),
+        Some(second) => format!(
+            "spawn: {}, again after {} ms: {}",
+            errno(first),
+            SPAWN_RETRY.as_millis(),
+            errno(second)
+        ),
+    };
+    let euid = crew::platform::effective_uid().map_or_else(|| "?".to_owned(), |u| u.to_string());
+    let who = match run_as {
+        Some((uid, gid)) => format!("as uid {uid} gid {gid} from euid {euid}"),
+        None => format!("as this process, euid {euid}"),
+    };
+    let file = match fs::metadata(exe) {
+        Ok(meta) => {
+            let id = |v: Option<u32>| v.map_or_else(|| "?".to_owned(), |v| v.to_string());
+            let mode = crew::platform::file_mode(&meta).map_or_else(|| "?".to_owned(), |m| format!("{m:o}"));
+            format!(
+                "candidate {}: mode {mode} owner {}:{} size {}",
+                exe.display(),
+                id(crew::platform::file_uid(&meta)),
+                id(crew::platform::file_gid(&meta)),
+                meta.len()
+            )
+        }
+        Err(e) => format!("candidate {}: stat failed: {}", exe.display(), errno(&e)),
+    };
+    let mut facts = format!("{attempts}; {who}; {file}");
+    if let Some((uid, gid)) = run_as {
+        facts.push_str("; ");
+        facts.push_str(&crew::platform::drop_check(uid, gid));
+    }
+    facts
 }
 
 /// After an update: the new binary rewrites the details file of the global instructions and the
@@ -973,6 +1041,122 @@ mod tests {
         );
         assert!(parse_reported(Program::CrewwireMcp, "crew 1.2.3\n").is_err());
         assert!(parse_reported(Program::CrewwireMcp, "crewwire-mcp1.2.3\n").is_err());
+    }
+
+    fn probe_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("crew-probe-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        dir
+    }
+
+    /// A candidate that is not there: the message keeps std's reason and adds the facts on one
+    /// line; ENOENT is not retried, and with no `run_as` there is no drop to check.
+    #[test]
+    fn a_missing_candidate_says_why_with_the_facts() {
+        let dir = probe_dir("missing");
+        let gone = dir.join("crew-new");
+        let why = reported_version_as(Program::Crew, &gone, None).expect_err("not there");
+        assert!(!why.contains('\n'), "{why}");
+        assert!(
+            why.contains("[spawn: errno 2 NotFound; as this process, euid "),
+            "{why}"
+        );
+        assert!(
+            why.contains(&format!("candidate {}: stat failed: errno 2 NotFound]", gone.display())),
+            "{why}"
+        );
+        assert!(!why.contains("again after"), "ENOENT is not retried: {why}");
+        assert!(!why.contains("drop check"), "{why}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file with no execute bit: EACCES, not retried, and its mode, owner and size are shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_candidate_that_is_not_executable_shows_its_mode_owner_and_size() {
+        let dir = probe_dir("noexec");
+        let file = dir.join("crew-new");
+        fs::write(&file, "#!/bin/sh\necho crew 1.2.3\n").expect("write");
+        crew::platform::set_mode(&file, 0o644).expect("chmod");
+        let meta = fs::metadata(&file).expect("meta");
+        let owner = format!(
+            "{}:{}",
+            crew::platform::file_uid(&meta).expect("uid"),
+            crew::platform::file_gid(&meta).expect("gid")
+        );
+        let why = reported_version_as(Program::Crew, &file, None).expect_err("not executable");
+        assert!(
+            why.contains("[spawn: errno 13 PermissionDenied; as this process"),
+            "{why}"
+        );
+        assert!(
+            why.contains(&format!(
+                "candidate {}: mode 100644 owner {owner} size {}]",
+                file.display(),
+                meta.len()
+            )),
+            "{why}"
+        );
+        assert!(!why.contains("again after"), "EACCES is not retried: {why}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `run_as` this process's own uid and gid needs no root: the drop works, so the facts say the
+    /// exec of the candidate itself was refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_spawn_as_a_user_checks_the_drop() {
+        let dir = probe_dir("as");
+        let me = fs::metadata(&dir).expect("meta");
+        let (uid, gid) = (
+            crew::platform::file_uid(&me).expect("uid"),
+            crew::platform::file_gid(&me).expect("gid"),
+        );
+        let gone = dir.join("crew-new");
+        let why = reported_version_as(Program::Crew, &gone, Some((uid, gid))).expect_err("not there");
+        assert!(!why.contains('\n'), "{why}");
+        assert!(
+            why.contains(&format!("; as uid {uid} gid {gid} from euid {uid}; ")),
+            "{why}"
+        );
+        assert!(why.contains("; drop check with "), "{why}");
+        assert!(
+            why.contains(&format!("gid {gid} alone ok, as {uid}:{gid} ok: the drop works")),
+            "{why}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A candidate still open for writing refuses the exec (ETXTBSY): the probe waits and tries
+    /// once more, which passes once the writer is gone, and otherwise reports both attempts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_candidate_is_tried_once_more() {
+        use std::io::Write as _;
+        let dir = probe_dir("busy");
+        let open = |name: &str| {
+            let path = dir.join(name);
+            let mut file = fs::File::create(&path).expect("create");
+            file.write_all(b"#!/bin/sh\necho crew 1.2.3\n").expect("write");
+            crew::platform::set_mode(&path, 0o755).expect("chmod");
+            (path, file)
+        };
+        let (stuck, _writer) = open("stuck");
+        let why = reported_version_as(Program::Crew, &stuck, None).expect_err("busy");
+        assert!(
+            why.contains("[spawn: errno 26 ExecutableFileBusy, again after 200 ms: errno 26 ExecutableFileBusy;"),
+            "{why}"
+        );
+        let (freed, writer) = open("freed");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        let reported = reported_version_as(Program::Crew, &freed, None);
+        release.join().expect("join");
+        assert_eq!(reported.map(|v| v.to_string()), Ok("1.2.3".to_owned()));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

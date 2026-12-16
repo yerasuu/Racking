@@ -274,6 +274,24 @@ pub fn run_as(cmd: &mut Command, uid: u32, gid: u32) -> io::Result<&mut Command>
     imp::run_as(cmd, uid, gid)
 }
 
+/// Tells which step of `run_as` this process cannot take, for the message of a failed spawn as
+/// `uid`:`gid`. std's spawn reports one errno for the whole of setgid, setgroups, setuid and
+/// execve; this runs the system's `true` (never a downloaded file) twice: with only the gid
+/// changed (still this process's uid), then as `uid`:`gid` the way `run_as` does. One line: each
+/// step's result and what follows from them (`setgid G refused`, `setuid U refused`, or the drop
+/// works and the exec of the program itself was refused). Windows: says there is no uid.
+#[must_use]
+pub fn drop_check(uid: u32, gid: u32) -> String {
+    imp::drop_check(uid, gid)
+}
+
+/// Whether a failed spawn may pass a moment later: EPERM, EBUSY or ETXTBSY on Unix (a file just
+/// written, renamed or chmod-ed may briefly refuse an exec); a busy file on Windows.
+#[must_use]
+pub fn spawn_retryable(e: &io::Error) -> bool {
+    imp::spawn_retryable(e)
+}
+
 /// The process's effective uid: the owner of `/proc/self` on Linux, else of a fresh temp file.
 /// `None` where there is no uid (Windows), or when neither can be read.
 #[must_use]

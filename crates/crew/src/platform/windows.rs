@@ -124,6 +124,18 @@ pub fn run_as(_cmd: &mut Command, _uid: u32, _gid: u32) -> io::Result<&mut Comma
     ))
 }
 
+/// NOTE: no uid on Windows, so no drop to check.
+pub fn drop_check(_uid: u32, _gid: u32) -> String {
+    "no uid to drop to on Windows".to_owned()
+}
+
+pub fn spawn_retryable(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::ResourceBusy | io::ErrorKind::ExecutableFileBusy
+    )
+}
+
 /// NOTE: no uid on Windows; an elevated token cannot be told cheaply either (SECURITY.md).
 pub fn effective_uid() -> Option<u32> {
     None
