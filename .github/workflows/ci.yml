@@ -50,7 +50,7 @@ jobs:
           echo bin > "$d/rel/crew-x86_64-unknown-linux-gnu"
           (cd "$d/rel" && sha256sum -- * > SHA256SUMS)
           scripts/sign-release.sh 0.0.0 --dir "$d/rel" --dry-run | tee "$d/out"
-          grep -q 'crew publish --target x86_64-unknown-linux-gnu --sig' "$d/out"
+          grep -q 'crew publish --target x86_64-unknown-linux-gnu --version 0.0.0 --sig' "$d/out"
           echo tampered >> "$d/rel/crew-x86_64-unknown-linux-gnu"
           ! scripts/sign-release.sh 0.0.0 --dir "$d/rel" --dry-run
       # Refuses a tag that does not exist, so it must exit 1 and print each failed check.
