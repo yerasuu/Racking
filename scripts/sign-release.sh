@@ -11,7 +11,7 @@
 # --publish    after signing and verifying everything, run each `rack publish` (stops on the first failure)
 # Steps: SHA256SUMS is verified first (any mismatch aborts), every binary NAME-TARGET[.exe] is signed to
 # FILE.minisig, every signature is verified, then the `rack publish --target T --sig FILE.minisig FILE` commands
-# are printed. Archives (.tar.gz, .zip) are not signed. The script never reads or prints the key password.
+# are printed (`--program racking-mcp` added for racking-mcp-TARGET[.exe]). Archives (.tar.gz, .zip) are not signed. The script never reads or prints the key password.
 set -euo pipefail
 
 usage() { sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; }
@@ -72,14 +72,36 @@ for f in "${files[@]}"; do
   target_of[$f]=$found
 done
 
+# The server distributes rack and racking-mcp, apart (task #138): racking-mcp is
+# published with --program racking-mcp, rack with no flag, so the command also works
+# on an older rack that knows no --program. Other binaries (racking-server) are
+# signed but not published: the server does not distribute them.
+declare -A flag_of
+publishable=()
+for f in "${files[@]}"; do
+  stem=${f%.exe}
+  case ${stem%"-${target_of[$f]}"} in
+    rack) flag_of[$f]="" ;;
+    racking-mcp) flag_of[$f]="--program racking-mcp " ;;
+    *) continue ;;
+  esac
+  publishable+=("$f")
+done
+not_published() {
+  for f in "${files[@]}"; do
+    [ -n "${flag_of[$f]+set}" ] || echo "not published (the server distributes rack and racking-mcp only): $f"
+  done
+}
+
 if [ "$dry" = 1 ]; then
   echo "== dry run: nothing is signed or published"
   for f in "${files[@]}"; do
     t=${target_of[$f]}
     echo "would sign   minisign -Sm $dir/$f -s $key -t \"racking $version $t ${f%"-$t"*}\""
     echo "would verify minisign -Vm $dir/$f -p $pub"
-    echo "rack publish --target $t --sig $dir/$f.minisig $dir/$f"
+    [ -z "${flag_of[$f]+set}" ] || echo "rack publish --target $t ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f"
   done
+  not_published
   exit 0
 fi
 
@@ -101,14 +123,17 @@ for f in "${files[@]}"; do
 done
 
 cmds=()
-for f in "${files[@]}"; do
-  cmds+=("rack publish --target ${target_of[$f]} --sig $dir/$f.minisig $dir/$f")
+for f in "${publishable[@]}"; do
+  cmds+=("rack publish --target ${target_of[$f]} ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f")
 done
+not_published
 if [ "$publish" = 1 ]; then
   echo "== publishing"
-  for f in "${files[@]}"; do
-    echo "+ rack publish --target ${target_of[$f]} --sig $dir/$f.minisig $dir/$f"
-    rack publish --target "${target_of[$f]}" --sig "$dir/$f.minisig" "$dir/$f"
+  for f in "${publishable[@]}"; do
+    flag=${flag_of[$f]}
+    echo "+ rack publish --target ${target_of[$f]} $flag--sig $dir/$f.minisig $dir/$f"
+    # shellcheck disable=SC2086 # $flag is empty or two words, on purpose
+    rack publish --target "${target_of[$f]}" $flag--sig "$dir/$f.minisig" "$dir/$f"
   done
 else
   echo "== publish with (not run; add --publish to run them)"

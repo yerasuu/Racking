@@ -338,11 +338,15 @@ fn dist_publish_and_download() {
 
     let (status, m) = s.call("GET", "/dist/manifest", Some(WINDOWS), None);
     let empty = json!({"version": null, "targets": {}});
+    let program = json!({"version": null, "targets": {}, "prerelease": empty});
     assert_eq!(
         (status, m),
         (
             200,
-            json!({"version": null, "targets": {}, "prerelease": empty, "signed_only": false})
+            json!({
+                "version": null, "targets": {}, "prerelease": empty, "signed_only": false,
+                "programs": {"rack": program, "racking-mcp": program},
+            })
         )
     );
     let (status, err) = s.call("GET", "/dist/manifest", None, None);

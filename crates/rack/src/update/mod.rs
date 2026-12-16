@@ -1,5 +1,6 @@
 //! `rack update` (and `--check`) installs the newest `rack` the origin
-//! publishes for this build's target; `rack publish` puts one there.
+//! publishes for this build's target, then the newest `racking-mcp` when one is
+//! installed next to `rack` (task #138); `rack publish` puts either there.
 //!
 //! Integrity rests on the SHA-256 in the origin's manifest (decision #21,
 //! option B): whoever controls the origin controls the binary. `rack publish
@@ -8,6 +9,9 @@
 //! What this module does guarantee is that a failed update never leaves the
 //! machine without a working `rack`: the new file is checked (size, hash, and
 //! that it runs and reports the expected version) before it replaces anything.
+//! `racking-mcp` gets the same checks, and is never replaced when its own version
+//! cannot be read. An MCP server already running keeps the old binary (mapped on
+//! Unix, renamed aside on Windows) until its client starts it again.
 
 mod origin;
 mod replace;
@@ -22,8 +26,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::client::{self, Client, RackError, Result};
-pub use origin::Channel;
 use origin::{Available, Release};
+pub use origin::{Channel, Program};
 use version::Version;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -42,9 +46,87 @@ struct Failure {
 
 pub fn check(c: &Client, channel: Channel) -> Result<()> {
     let current = current()?;
-    let available = origin::latest(c, TARGET, channel)?;
-    rack::out!("{}", check_lines(&current, &available, channel));
+    let manifest = origin::manifest(c)?;
+    let available = origin::available(&manifest, Program::Rack, TARGET, channel)?;
+    let mut lines = check_lines(&current, &available, channel);
+    // Without the running rack's directory there is no installed racking-mcp to compare.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let installed = installed_mcp(dir);
+        let mcp = origin::available(&manifest, Program::RackingMcp, TARGET, channel);
+        if let Some(line) = mcp_check_line(&current, &available, channel, &installed, &mcp) {
+            lines.push_str(&line);
+        }
+    }
+    rack::out!("{lines}");
     Ok(())
+}
+
+/// What is next to the running `rack` under the name `racking-mcp`.
+enum Installed {
+    Missing,
+    /// It is there but does not tell its version; `rack update` leaves it alone.
+    Unreadable(String),
+    At(Version),
+}
+
+fn installed_mcp(dir: &Path) -> Installed {
+    let exe = dir.join(Program::RackingMcp.exe_name());
+    if !exe.is_file() {
+        return Installed::Missing;
+    }
+    match reported_version(Program::RackingMcp, &exe) {
+        Ok(v) => Installed::At(v),
+        Err(why) => Installed::Unreadable(why),
+    }
+}
+
+/// The `racking-mcp` line of `rack update --check`, only when it says something the `rack`
+/// lines do not: absent when racking-mcp runs the same version as rack and the server
+/// offers both the same one, so the output of a machine in step is the one before #138.
+fn mcp_check_line(
+    current: &Version,
+    rack: &Available,
+    channel: Channel,
+    installed: &Installed,
+    mcp: &Result<Available>,
+) -> Option<String> {
+    let head = format!("racking-mcp ({TARGET})");
+    let mcp = match mcp {
+        Ok(mcp) => mcp,
+        Err(e) => return Some(format!("{head}: {}; rack update leaves it alone\n", one_line(e))),
+    };
+    let offered = pick(mcp, channel);
+    let run = match channel {
+        Channel::Stable => "rack update",
+        Channel::Pre => "rack update --pre",
+    };
+    match installed {
+        Installed::Missing => offered.map(|r| {
+            format!(
+                "{head}, available {}: not installed next to rack, rack update leaves it alone\n",
+                r.version
+            )
+        }),
+        Installed::Unreadable(why) => Some(format!(
+            "{head}: cannot tell its version ({why}); rack update leaves it alone\n"
+        )),
+        Installed::At(v) => {
+            let in_step = *v == *current && offered.map(|r| &r.version) == pick(rack, channel).map(|r| &r.version);
+            if in_step {
+                return None;
+            }
+            let head = format!("racking-mcp {v} ({TARGET})");
+            Some(match offered {
+                None => format!("{head}, available: none published, no update\n"),
+                Some(r) if r.version > *v => {
+                    format!("{head}, available {}: update available, run `{run}`\n", r.version)
+                }
+                Some(r) => format!("{head}, available {}: up to date\n", r.version),
+            })
+        }
+    }
 }
 
 /// One line on the stable channel; with `--pre`, one per slot, so the test
@@ -93,19 +175,27 @@ fn pick(available: &Available, channel: Channel) -> Option<&Release> {
     }
 }
 
+/// Updates `rack`, then `racking-mcp` next to it (task #138). A failed `rack` update
+/// stops there, before `racking-mcp`; a failed `racking-mcp` update leaves `rack`
+/// updated and says so.
 pub fn update(c: &Client, channel: Channel) -> Result<()> {
     let current = current()?;
-    let available = origin::latest(c, TARGET, channel).map_err(|e| {
+    let rack = Program::Rack;
+    let read_failure = |e: RackError| {
         failed(
+            rack,
             &current,
             Failure {
                 why: format!("cannot read the manifest: {}", one_line(&e)),
                 hint: "check RACK_URL and RACK_TOKEN with `rack whoami`, then retry",
             },
         )
-    })?;
+    };
+    let manifest = origin::manifest(c).map_err(read_failure)?;
+    let available = origin::available(&manifest, rack, TARGET, channel).map_err(read_failure)?;
     let release = pick(&available, channel).ok_or_else(|| {
         failed(
+            rack,
             &current,
             Failure {
                 why: format!("no rack published for {TARGET}"),
@@ -113,12 +203,9 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
             },
         )
     })?;
-    if release.version <= current {
-        rack::outln!("rack {current} is up to date (available {})", release.version);
-        return Ok(());
-    }
     let exe = std::env::current_exe().map_err(|e| {
         failed(
+            rack,
             &current,
             Failure {
                 why: format!("cannot locate the running rack: {e}"),
@@ -128,6 +215,7 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
     })?;
     let Some(dir) = exe.parent() else {
         return Err(failed(
+            rack,
             &current,
             Failure {
                 why: format!("{} has no directory", exe.display()),
@@ -135,26 +223,93 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
             },
         ));
     };
+    if release.version <= current {
+        rack::outln!("rack {current} is up to date (available {})", release.version);
+    } else {
+        install_checked(c, rack, release, &exe).map_err(|f| failed(rack, &current, f))?;
+        rack::outln!("rack updated {current} -> {}", release.version);
+        refresh_details(&exe);
+    }
+    update_mcp(c, &manifest, channel, dir)
+}
+
+/// The `racking-mcp` half of `rack update`: only one installed next to `rack`, only
+/// to a newer version than the one it reports, with the checks `rack` gets.
+fn update_mcp(c: &Client, manifest: &serde_json::Value, channel: Channel, dir: &Path) -> Result<()> {
+    let mcp = Program::RackingMcp;
+    let available = origin::available(manifest, mcp, TARGET, channel).map_err(|e| {
+        RackError::Local(format!(
+            "racking-mcp update failed: {}; racking-mcp left in place (hint: ask the owner to publish it again)",
+            one_line(&e)
+        ))
+    })?;
+    let Some(release) = pick(&available, channel) else {
+        rack::outln!("racking-mcp: none published for {TARGET}, only rack was updated");
+        return Ok(());
+    };
+    let exe = dir.join(mcp.exe_name());
+    let installed = match installed_mcp(dir) {
+        Installed::Missing => {
+            rack::outln!(
+                "racking-mcp: not installed next to rack ({}), not updated; `rack install` puts it there",
+                dir.display()
+            );
+            return Ok(());
+        }
+        Installed::Unreadable(why) => {
+            return Err(RackError::Local(format!(
+                "racking-mcp update failed: {} does not tell its version ({why}); left in place (hint: reinstall \
+                 it with `rack install` from a new release)",
+                exe.display()
+            )));
+        }
+        Installed::At(v) => v,
+    };
+    if release.version <= installed {
+        rack::outln!("racking-mcp {installed} is up to date (available {})", release.version);
+        return Ok(());
+    }
+    install_checked(c, mcp, release, &exe).map_err(|f| failed(mcp, &installed, f))?;
+    rack::outln!(
+        "racking-mcp updated {installed} -> {}; MCP servers already running keep the old one until their client \
+         restarts them",
+        release.version
+    );
+    Ok(())
+}
+
+/// Downloads `release` of `program` next to `exe`, checks it and puts it in place of `exe`;
+/// removes the download when anything fails, so the old binary stays as it was.
+fn install_checked(c: &Client, program: Program, release: &Release, exe: &Path) -> std::result::Result<(), Failure> {
+    let Some(dir) = exe.parent() else {
+        return Err(Failure {
+            why: format!("{} has no directory", exe.display()),
+            hint: "run rack from its install path",
+        });
+    };
     // Same directory as the executable, so the final rename never crosses file systems.
     let tmp = dir.join(format!(
-        ".rack-update-{}{}",
+        ".{program}-update-{}{}",
         std::process::id(),
         std::env::consts::EXE_SUFFIX
     ));
-    let result = install(c, release, &exe, &tmp);
+    let result = install(c, program, release, exe, &tmp);
     if result.is_err()
         && let Err(e) = fs::remove_file(&tmp)
         && e.kind() != io::ErrorKind::NotFound
     {
         eprintln!("rack: could not remove {}: {e}", tmp.display());
     }
-    result.map_err(|f| failed(&current, f))?;
-    rack::outln!("rack updated {current} -> {}", release.version);
-    refresh_details(&exe);
-    Ok(())
+    result
 }
 
-fn install(c: &Client, release: &Release, exe: &Path, tmp: &Path) -> std::result::Result<(), Failure> {
+fn install(
+    c: &Client,
+    program: Program,
+    release: &Release,
+    exe: &Path,
+    tmp: &Path,
+) -> std::result::Result<(), Failure> {
     const REPUBLISH: &str = "retry; if it repeats, ask the owner to publish the binary again";
     origin::fetch(c, TARGET, release, tmp).map_err(|e| Failure {
         why: format!("download: {}", one_line(&e)),
@@ -189,7 +344,7 @@ fn install(c: &Client, release: &Release, exe: &Path, tmp: &Path) -> std::result
         why: format!("cannot make {} executable: {e}", tmp.display()),
         hint: "check the permissions of the install directory",
     })?;
-    let reported = reported_version(tmp).map_err(|why| Failure {
+    let reported = reported_version(program, tmp).map_err(|why| Failure {
         why: format!("the new binary does not run: {why}"),
         hint: "it may be built for another platform; ask the owner to publish the right target",
     })?;
@@ -203,7 +358,7 @@ fn install(c: &Client, release: &Release, exe: &Path, tmp: &Path) -> std::result
         });
     }
     let replaced = if rack::platform::RUNNING_EXE_LOCKED {
-        let old = exe.with_file_name("rack.old");
+        let old = exe.with_file_name(format!("{program}.old"));
         replace::replace_windows(tmp, exe, &old)
     } else {
         replace::replace_unix(tmp, exe)
@@ -214,10 +369,24 @@ fn install(c: &Client, release: &Release, exe: &Path, tmp: &Path) -> std::result
     })
 }
 
-/// `rack publish`: uploads `file` as the release for `target`. Without
-/// `version`, the file's own `--version` output names it. `sig` is the
-/// `.minisig` file `minisign -Sm FILE` wrote; the server stores and shows it.
-pub fn publish(c: &Client, target: &str, version: Option<&str>, sig: Option<&Path>, file: &Path) -> Result<()> {
+/// What `rack publish` sends besides the file.
+pub struct Publish<'a> {
+    pub program: Program,
+    pub target: &'a str,
+    pub version: Option<&'a str>,
+    /// The `.minisig` file `minisign -Sm FILE` wrote; the server stores and shows it.
+    pub sig: Option<&'a Path>,
+}
+
+/// `rack publish`: uploads `file` as the release of `program` for `target`. Without
+/// `version`, the file's own `--version` output names it.
+pub fn publish(c: &Client, p: &Publish<'_>, file: &Path) -> Result<()> {
+    let Publish {
+        program,
+        target,
+        version,
+        sig,
+    } = *p;
     // The target goes into the URL path; the service checks it against its list of targets.
     if target.is_empty()
         || !target
@@ -228,7 +397,7 @@ pub fn publish(c: &Client, target: &str, version: Option<&str>, sig: Option<&Pat
     }
     let version: Version = match version {
         Some(v) => v.parse().map_err(|e| RackError::Usage(format!("--version: {e}")))?,
-        None => reported_version(file).map_err(|why| {
+        None => reported_version(program, file).map_err(|why| {
             RackError::Usage(format!(
                 "pass --version: {} does not run here to tell its own ({why})",
                 file.display()
@@ -236,8 +405,14 @@ pub fn publish(c: &Client, target: &str, version: Option<&str>, sig: Option<&Pat
         })?,
     };
     let sig_hex = sig.map(read_signature).transpose()?.map(|text| hex(text.as_bytes()));
-    if version.is_prerelease() || sig_hex.is_some() {
+    if version.is_prerelease() || sig_hex.is_some() || program != Program::Rack {
         let support = origin::support(c)?;
+        // A service from before programs knows no racking-mcp path; say why before the upload.
+        if program != Program::Rack && !support.programs {
+            return Err(RackError::Local(format!(
+                "the server distributes rack only and has no place for {program}; update racking-server first"
+            )));
+        }
         // A service from before the test slot stores every upload as the release, so a
         // test build sent there would reach everyone running a plain `rack update`.
         if version.is_prerelease() && !support.test_slot {
@@ -259,16 +434,18 @@ pub fn publish(c: &Client, target: &str, version: Option<&str>, sig: Option<&Pat
     if let Some(sig) = &sig_hex {
         headers.push(("X-Minisig", sig));
     }
-    let published: Value = c.put_file(&format!("/dist/{target}/rack"), file, &headers)?;
+    // The program is the file segment, which a server from before programs refuses for
+    // anything but rack, rather than a query parameter it would ignore.
+    let published: Value = c.put_file(&format!("/dist/{target}/{program}"), file, &headers)?;
     let signed = !published["signature"].is_null();
     if sig_hex.is_some() && !signed {
         return Err(RackError::Local(format!(
-            "the server published rack {v} for {target} without the signature; publish it again \
+            "the server published {program} {v} for {target} without the signature; publish it again \
              with a racking-server that stores signatures"
         )));
     }
     rack::outln!(
-        "published rack {v} for {target} in the {} slot: {} bytes, sha256 {}, {}",
+        "published {program} {v} for {target} in the {} slot: {} bytes, sha256 {}, {}",
         published["slot"].as_str().unwrap_or("stable"),
         published["size"],
         published["sha256"].as_str().unwrap_or("?"),
@@ -318,9 +495,9 @@ fn version_line(version: &str) -> String {
     format!("rack {version}")
 }
 
-/// Runs `exe --version` with a deadline and reads the `rack X.Y.Z` it prints.
-fn reported_version(exe: &Path) -> std::result::Result<Version, String> {
-    parse_reported(&run_briefly(exe, &["--version"])?)
+/// Runs `exe --version` with a deadline and reads the `PROGRAM X.Y.Z` it prints.
+fn reported_version(program: Program, exe: &Path) -> std::result::Result<Version, String> {
+    parse_reported(program, &run_briefly(exe, &["--version"])?)
 }
 
 /// Runs `exe ARGS` with a deadline (`VERSION_TIMEOUT`) and returns the start of what it printed.
@@ -373,12 +550,13 @@ fn refresh_details(exe: &Path) {
     }
 }
 
-fn parse_reported(out: &str) -> std::result::Result<Version, String> {
+fn parse_reported(program: Program, out: &str) -> std::result::Result<Version, String> {
     let line = out.lines().next().unwrap_or_default().trim();
-    line.strip_prefix("rack ")
+    line.strip_prefix(program.name())
+        .and_then(|rest| rest.strip_prefix(' '))
         .ok_or_else(|| {
             format!(
-                "--version printed `{}`, not `rack X.Y.Z`",
+                "--version printed `{}`, not `{program} X.Y.Z`",
                 line.chars().take(60).collect::<String>()
             )
         })?
@@ -391,9 +569,13 @@ fn current() -> Result<Version> {
         .map_err(|e| RackError::Local(format!("this build's own version: {e}")))
 }
 
-fn failed(current: &Version, f: Failure) -> RackError {
+fn failed(program: Program, current: &Version, f: Failure) -> RackError {
+    let what = match program {
+        Program::Rack => "update failed",
+        Program::RackingMcp => "racking-mcp update failed",
+    };
     RackError::Local(format!(
-        "update failed: {}; rack {current} left in place (hint: {})",
+        "{what}: {}; {program} {current} left in place (hint: {})",
         f.why, f.hint
     ))
 }
@@ -441,12 +623,19 @@ mod tests {
     #[test]
     fn reported_version_lines() {
         assert_eq!(
-            parse_reported("rack 1.2.3\n").map(|v| v.to_string()),
+            parse_reported(Program::Rack, "rack 1.2.3\n").map(|v| v.to_string()),
             Ok("1.2.3".to_owned())
         );
-        assert!(parse_reported("racking-server 1.2.3\n").is_err());
-        assert!(parse_reported("").is_err());
-        assert!(parse_reported("rack latest").is_err());
+        assert!(parse_reported(Program::Rack, "racking-server 1.2.3\n").is_err());
+        assert!(parse_reported(Program::Rack, "racking-mcp 1.2.3\n").is_err());
+        assert!(parse_reported(Program::Rack, "").is_err());
+        assert!(parse_reported(Program::Rack, "rack latest").is_err());
+        assert_eq!(
+            parse_reported(Program::RackingMcp, "racking-mcp 1.2.3-1\n").map(|v| v.to_string()),
+            Ok("1.2.3-1".to_owned())
+        );
+        assert!(parse_reported(Program::RackingMcp, "rack 1.2.3\n").is_err());
+        assert!(parse_reported(Program::RackingMcp, "racking-mcp1.2.3\n").is_err());
     }
 
     #[test]
@@ -460,7 +649,7 @@ mod tests {
         // What a binary built with `version = "0.1.4-1"` prints, and reads back when it is the new one.
         assert_eq!(version_line("0.1.4-1"), "rack 0.1.4-1");
         assert_eq!(
-            parse_reported(&format!("{}\n", version_line("0.1.4-1"))).map(|v| v.to_string()),
+            parse_reported(Program::Rack, &format!("{}\n", version_line("0.1.4-1"))).map(|v| v.to_string()),
             Ok("0.1.4-1".to_owned())
         );
         assert_eq!(version_line(CURRENT), format!("rack {}", env!("CARGO_PKG_VERSION")));
@@ -551,6 +740,48 @@ mod tests {
         assert_eq!(
             check_lines(&v("0.1.3"), &offer(None, None), Channel::Pre),
             format!("{head}, stable: none published\n{head}, pre: none published\n")
+        );
+    }
+
+    #[test]
+    fn the_mcp_check_line_shows_only_when_it_differs() {
+        let rack = offer(Some("0.2.0"), None);
+        let at = |s: &str| Installed::At(v(s));
+        let mcp = |stable: Option<&str>| -> Result<Available> { Ok(offer(stable, None)) };
+        let line = |installed: &Installed, offered: &Result<Available>| {
+            mcp_check_line(&v("0.1.0"), &rack, Channel::Stable, installed, offered)
+        };
+        // In step with rack: nothing added, the output is the one before racking-mcp updates.
+        assert_eq!(line(&at("0.1.0"), &mcp(Some("0.2.0"))), None);
+        assert_eq!(line(&Installed::Missing, &mcp(None)), None);
+        assert_eq!(
+            line(&at("0.1.0"), &mcp(None)),
+            Some(format!(
+                "racking-mcp 0.1.0 ({TARGET}), available: none published, no update\n"
+            ))
+        );
+        assert_eq!(
+            line(&at("0.0.9"), &mcp(Some("0.2.0"))),
+            Some(format!(
+                "racking-mcp 0.0.9 ({TARGET}), available 0.2.0: update available, run `rack update`\n"
+            ))
+        );
+        assert_eq!(
+            line(&at("0.2.0"), &mcp(Some("0.2.0"))),
+            Some(format!("racking-mcp 0.2.0 ({TARGET}), available 0.2.0: up to date\n"))
+        );
+        assert!(
+            line(&Installed::Missing, &mcp(Some("0.2.0"))).is_some_and(|l| l.contains("not installed next to rack"))
+        );
+        assert!(
+            line(&Installed::Unreadable("exit 1".to_owned()), &mcp(Some("0.2.0")))
+                .is_some_and(|l| l.contains("cannot tell its version (exit 1)"))
+        );
+        let broken = Err(RackError::Transport("the update manifest is invalid: x".to_owned()));
+        assert!(line(&at("0.1.0"), &broken).is_some_and(|l| l.contains("leaves it alone")));
+        assert!(
+            mcp_check_line(&v("0.1.0"), &rack, Channel::Pre, &at("0.0.9"), &mcp(Some("0.2.0")))
+                .is_some_and(|l| l.ends_with("run `rack update --pre`\n"))
         );
     }
 }

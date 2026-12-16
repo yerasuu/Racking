@@ -52,11 +52,14 @@ Note what the checksum step proves: that the files you downloaded are the ones t
 
 ## 6. Publish to the server
 
-The script prints, one per artifact:
+The script prints one command per `rack` and `racking-mcp` binary; the server distributes both, each on its own (task #138), so `racking-mcp` goes with `--program racking-mcp`:
 
 ```sh
 rack publish --target x86_64-unknown-linux-gnu --sig release-X.Y.Z/rack-x86_64-unknown-linux-gnu.minisig release-X.Y.Z/rack-x86_64-unknown-linux-gnu
+rack publish --target x86_64-unknown-linux-gnu --program racking-mcp --sig release-X.Y.Z/racking-mcp-x86_64-unknown-linux-gnu.minisig release-X.Y.Z/racking-mcp-x86_64-unknown-linux-gnu
 ```
+
+`racking-server` binaries are signed but not published: the server does not distribute itself, and the script says so (`not published ...`). `--program` needs a `rack` and a `racking-server` from the same release or later; an older server refuses it before the upload.
 
 Run them yourself, or add `--publish` to the script to run them in order, stopping at the first failure. Publishing needs your admin token as before ([updating.md](updating.md)). The `--sig` option may not exist in your `rack` yet; until it does, publish without it and keep the `.minisig` files with the release.
 

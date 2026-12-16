@@ -135,6 +135,11 @@ fn publish_then_update_replaces_and_failures_keep_the_old_binary() {
 
     let out = env.run(&installed, WINDOWS, &["update"]);
     assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("racking-mcp: none published for"),
+        "rack is updated alone, and says so: {}",
+        text(&out)
+    );
     assert_eq!(fs::read(&installed).expect("read"), fs::read(&newer).expect("read new"));
     let out = Command::new(&installed).arg("--version").output().expect("run new");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "rack 99.0.0\n");
@@ -340,4 +345,150 @@ fn publish_then_update_replaces_and_failures_keep_the_old_binary() {
         "the signed release is listed like any other: {}",
         text(&out)
     );
+
+    // racking-mcp (task #138): published with --program, updated by the same `rack update`.
+    fs::copy(real, &installed).expect("reinstall rack");
+    let mcp = env.root.join("bin/racking-mcp");
+    fs::write(&mcp, "#!/bin/sh\necho racking-mcp 0.0.1\n").expect("mcp");
+    fs::set_permissions(&mcp, fs::Permissions::from_mode(0o755)).expect("chmod");
+    fs::create_dir_all(env.root.join("pub")).expect("pub dir");
+    let mcp_new = env.root.join("pub/racking-mcp");
+    fs::write(&mcp_new, "#!/bin/sh\necho racking-mcp 99.4.0\n").expect("mcp new");
+    fs::set_permissions(&mcp_new, fs::Permissions::from_mode(0o755)).expect("chmod");
+    // Without --program the name is only a hint: it goes as rack, and its --version is not rack's.
+    let out = env.run(
+        real,
+        LINUX,
+        &["publish", "--target", TARGET, &mcp_new.display().to_string()],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("pass --program racking-mcp"),
+        "{}",
+        text(&out)
+    );
+    let out = env.run(
+        real,
+        LINUX,
+        &[
+            "publish",
+            "--target",
+            TARGET,
+            "--program",
+            "racking-server",
+            &mcp_new.display().to_string(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out));
+    let out = env.run(
+        real,
+        LINUX,
+        &[
+            "publish",
+            "--target",
+            TARGET,
+            "--program",
+            "racking-mcp",
+            "--sig",
+            &sig.display().to_string(),
+            &mcp_new.display().to_string(),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .starts_with(&format!("published racking-mcp 99.4.0 for {TARGET} in the stable slot")),
+        "{}",
+        text(&out)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).trim_end().ends_with(", signed"));
+
+    // rack itself is 99.2.0 on the server; --check adds a racking-mcp line, since it differs.
+    let out = env.run(&installed, WINDOWS, &["update", "--check"]);
+    let lines = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(lines.lines().count(), 2, "{lines}");
+    assert!(lines.contains("available 99.2.0: update available"), "{lines}");
+    assert!(
+        lines.contains("racking-mcp 0.0.1 (") && lines.contains("available 99.4.0: update available"),
+        "{lines}"
+    );
+
+    // A good rack and a good racking-mcp: both replaced by one update.
+    let rack_new = env.script("rack-99.5", "echo rack 99.5.0");
+    let out = env.run(
+        real,
+        LINUX,
+        &["publish", "--target", TARGET, &rack_new.display().to_string()],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let out = env.run(&installed, WINDOWS, &["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(said.contains("-> 99.5.0"), "{said}");
+    assert!(
+        said.contains("racking-mcp updated 0.0.1 -> 99.4.0; MCP servers already running keep the old one"),
+        "{said}"
+    );
+    assert_eq!(fs::read(&installed).expect("read"), fs::read(&rack_new).expect("read"));
+    assert_eq!(fs::read(&mcp).expect("read"), fs::read(&mcp_new).expect("read"));
+    assert_eq!(
+        files_in(&env.root.join("bin")),
+        ["rack", "racking-mcp"],
+        "no temp file left"
+    );
+
+    // A racking-mcp that does not run: rack is updated, racking-mcp is kept, exit 1.
+    fs::copy(real, &installed).expect("reinstall rack");
+    let mcp_before = fs::read(&mcp).expect("read");
+    let mcp_broken = env.root.join("pub/racking-mcp.exe");
+    fs::write(&mcp_broken, "#!/bin/sh\nexit 1\n").expect("broken");
+    fs::set_permissions(&mcp_broken, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let out = env.run(
+        real,
+        LINUX,
+        &[
+            "publish",
+            "--target",
+            TARGET,
+            "--program",
+            "racking-mcp",
+            "--version",
+            "99.6.0",
+            &mcp_broken.display().to_string(),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out));
+    let out = env.run(&installed, WINDOWS, &["update"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("-> 99.5.0"),
+        "{}",
+        text(&out)
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("racking-mcp update failed") && err.contains("racking-mcp 99.4.0 left in place"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&mcp).expect("read"), mcp_before, "old racking-mcp kept");
+    assert_eq!(fs::read(&installed).expect("read"), fs::read(&rack_new).expect("read"));
+    assert_eq!(
+        files_in(&env.root.join("bin")),
+        ["rack", "racking-mcp"],
+        "no temp file left"
+    );
+
+    // An installed racking-mcp that does not tell its version is never replaced.
+    fs::copy(real, &installed).expect("reinstall rack");
+    fs::write(&mcp, "#!/bin/sh\necho something else\n").expect("mute mcp");
+    let mute = fs::read(&mcp).expect("read");
+    let out = env.run(&installed, WINDOWS, &["update"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("does not tell its version"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(fs::read(&mcp).expect("read"), mute);
 }

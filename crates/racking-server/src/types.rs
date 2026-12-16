@@ -285,6 +285,59 @@ impl fmt::Display for Target {
     }
 }
 
+/// A program the service distributes (task #138). The list is closed like the
+/// targets', so a program is safe to use as a directory name; `rack` is the one
+/// every route and manifest field meant before programs existed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Program {
+    Rack,
+    RackingMcp,
+}
+
+impl Program {
+    pub const ALL: [Program; 2] = [Program::Rack, Program::RackingMcp];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Program::Rack => "rack",
+            Program::RackingMcp => "racking-mcp",
+        }
+    }
+
+    /// The executable's file name on `target`: the program's name, plus `.exe` on Windows.
+    pub fn file_name(self, target: Target) -> &'static str {
+        match (self, target) {
+            (Program::Rack, _) => target.exe_name(),
+            (Program::RackingMcp, Target::WindowsX86_64) => "racking-mcp.exe",
+            (Program::RackingMcp, Target::LinuxX86_64 | Target::LinuxAarch64) => "racking-mcp",
+        }
+    }
+
+    /// The program whose file `file` is on `target`: its bare name or its file name there.
+    pub fn of_file(file: &str, target: Target) -> Option<Self> {
+        Program::ALL
+            .into_iter()
+            .find(|p| file == p.as_str() || file == p.file_name(target))
+    }
+}
+
+impl FromStr for Program {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Program::ALL.into_iter().find(|p| p.as_str() == s).ok_or_else(|| {
+            let known = Program::ALL.map(Program::as_str).join(", ");
+            format!("program `{}` is not one of {known}", truncate(s, 60))
+        })
+    }
+}
+
+impl fmt::Display for Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// A version that follows the grammar of [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html):
 /// `MAJOR.MINOR.PATCH`, an optional `-pre.release` and `+build` metadata. The
 /// service only stores and shows it; clients do the ordering.
@@ -743,6 +796,25 @@ mod tests {
         );
         assert!("x86_64-apple-darwin".parse::<Target>().is_err());
         assert!("../etc".parse::<Target>().is_err());
+    }
+
+    #[test]
+    fn programs() {
+        for p in Program::ALL {
+            assert_eq!(p.as_str().parse::<Program>(), Ok(p));
+        }
+        let (linux, windows) = (Target::LinuxX86_64, Target::WindowsX86_64);
+        assert_eq!(Program::RackingMcp.file_name(windows), "racking-mcp.exe");
+        assert_eq!(Program::RackingMcp.file_name(linux), "racking-mcp");
+        assert_eq!(Program::Rack.file_name(windows), "rack.exe");
+        assert_eq!(Program::of_file("rack", windows), Some(Program::Rack));
+        assert_eq!(Program::of_file("racking-mcp.exe", windows), Some(Program::RackingMcp));
+        assert_eq!(Program::of_file("racking-mcp", windows), Some(Program::RackingMcp));
+        assert_eq!(Program::of_file("racking-mcp.exe", linux), None);
+        assert_eq!(Program::of_file("racking-server", linux), None);
+        for bad in ["", "RACK", "../rack", "racking_mcp", "racking-server"] {
+            assert!(bad.parse::<Program>().is_err(), "{bad}");
+        }
     }
 
     #[test]

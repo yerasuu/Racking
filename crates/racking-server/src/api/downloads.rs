@@ -1,26 +1,41 @@
-//! The distribution routes: manifest, download and upload of `rack` builds,
-//! and the update notice other answers carry.
+//! The distribution routes: manifest, download and upload of the `rack` and
+//! `racking-mcp` builds, and the update notice other answers carry.
 
 use super::*;
-use crate::types::Minisig;
+use crate::types::{Minisig, Program};
 
 pub(super) fn dist_manifest(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
     call.me()?;
     ok(app.dist.manifest()?)
 }
 
-/// The target of a `/dist/{target}/{file}` path; `file` may be `rack` or the target's own file name.
-pub(super) fn dist_target(call: &Call<'_>) -> ApiResult<Target> {
+/// The program and target of a `/dist/{target}/{file}` path (task #138). `file` names the
+/// program: its bare name (`rack`, `racking-mcp`) or its file name on the target
+/// (`rack.exe`), so the paths clients used before programs still mean `rack`. The optional
+/// query `program` must name a known program (else 400) and agree with `file` (else 400).
+/// The program comes from the closed list, never from the path text, before it reaches the disk.
+pub(super) fn dist_file(call: &Call<'_>) -> ApiResult<(Program, Target)> {
+    let asked: Option<Program> = call.query("program")?;
     let target: Target = call.param(0)?;
     let file = call.params.get(1).copied().unwrap_or_default();
-    if file == "rack" || file == target.exe_name() {
-        Ok(target)
-    } else {
-        Err(ApiError::new(
+    let Some(program) = Program::of_file(file, target) else {
+        let program = asked.unwrap_or(Program::Rack);
+        return Err(ApiError::new(
             Code::NotFound,
             format!("no file {} for {target}", truncate(file, 40)),
-            format!("Use /dist/{target}/{}.", target.exe_name()),
-        ))
+            format!("Use /dist/{target}/{}.", program.file_name(target)),
+        ));
+    };
+    match asked {
+        Some(asked) if asked != program => Err(ApiError::new(
+            Code::BadRequest,
+            format!("program={asked} does not match the file {file}"),
+            format!(
+                "Use /dist/{target}/{}, or leave out the query parameter.",
+                asked.file_name(target)
+            ),
+        )),
+        _ => Ok((program, target)),
     }
 }
 
@@ -35,13 +50,13 @@ pub(super) fn get_dist_pre_file(app: &App, call: &mut Call<'_>) -> ApiResult<Rep
 /// Serves a binary and audits who took which version; a binary not found is not audited.
 fn download(app: &App, call: &Call<'_>, slot: Slot) -> ApiResult<Reply> {
     let me = call.me()?;
-    let target = dist_target(call)?;
-    let (file, version) = app.dist.download(slot, target)?;
+    let (program, target) = dist_file(call)?;
+    let (file, version) = app.dist.download(program, slot, target)?;
     admin::record(
         app,
         me.as_str(),
         "dist.download",
-        Some(&format!("{target} {version}")),
+        Some(&format!("{program} {target} {version}")),
         "ok",
     );
     Ok(Reply::File(file))
@@ -118,11 +133,11 @@ pub(super) fn put_dist_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> 
         admin::record(app, me.name.as_str(), "dist.publish", None, Code::NotAdmin.as_str());
         return Err(ApiError::new(
             Code::NotAdmin,
-            format!("agent {} may not publish rack binaries", me.name),
+            format!("agent {} may not publish binaries", me.name),
             "Publish with the token of an agent marked `admin = true` in the server config.",
         ));
     }
-    let target = dist_target(call)?;
+    let (program, target) = dist_file(call)?;
     let claimed: Sha256Hex = call
         .header("X-Sha256")
         .ok_or_else(|| ApiError::bad_request("X-Sha256 header is required"))?
@@ -151,7 +166,7 @@ pub(super) fn put_dist_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> 
     let me = me.name.clone();
     let signature = minisig_header(call);
     let what = format!(
-        "{target} {} {}",
+        "{program} {target} {} {}",
         version.as_str(),
         if matches!(signature, Ok(Some(_))) {
             "signed"
@@ -160,8 +175,14 @@ pub(super) fn put_dist_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> 
         }
     );
     let published = signature.and_then(|sig| {
-        app.dist
-            .publish(target, &version, sig.as_ref(), call.request.as_reader(), &claimed)
+        app.dist.publish(
+            program,
+            target,
+            &version,
+            sig.as_ref(),
+            call.request.as_reader(),
+            &claimed,
+        )
     });
     let outcome = published.as_ref().map_or_else(|e| e.code.as_str(), |_| "ok");
     admin::record(app, me.as_str(), "dist.publish", Some(&what), outcome);
@@ -169,11 +190,12 @@ pub(super) fn put_dist_file(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> 
     tracing::info!(
         target: "racking::dist",
         agent = %me,
+        %program,
         %target,
         version = version.as_str(),
         slot = Slot::of(&version).as_str(),
         signed = !published["signature"].is_null(),
-        "published rack"
+        "published a binary"
     );
     ok(published)
 }

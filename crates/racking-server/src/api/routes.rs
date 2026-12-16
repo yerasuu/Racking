@@ -663,10 +663,13 @@ pub(super) static ROUTES: &[Route] = &[
         path: "/dist/manifest",
         auth: true,
         body: BodyKind::None,
-        summary: "The `rack` binaries `rack update` installs: `{\"version\", \"targets\": {<target triple>: \
+        summary: "The binaries `rack update` installs: `{\"version\", \"targets\": {<target triple>: \
                   {\"version\", \"file\", \"size\", \"sha256\", \"signature\"}}, \"prerelease\": {\"version\", \
-                  \"targets\"}, \"signed_only\"}`. The top level lists the stable releases, `prerelease` the test \
-                  builds (`X.Y.Z-N`, served under `/dist/pre/`). Each `version` is the one published last in its \
+                  \"targets\"}, \"signed_only\", \"programs\": {<program>: {\"version\", \"targets\", \
+                  \"prerelease\"}}}`. The top level lists the stable releases of `rack`, `prerelease` its test \
+                  builds (`X.Y.Z-N`, served under `/dist/pre/`). `programs` has every program the server \
+                  distributes (`rack`, the same as the top level, and `racking-mcp`) in that shape; each entry's \
+                  `file` is also its download name. Each `version` is the one published last in its \
                   slot (null while none is). `signature` is the minisign `.minisig` text the publisher sent, null \
                   for an unsigned binary; the server checks its shape, not the signature. With `signed_only` \
                   true, unsigned binaries are neither listed nor served.",
@@ -681,9 +684,14 @@ pub(super) static ROUTES: &[Route] = &[
         path: "/dist/{target}/{file}",
         auth: true,
         body: BodyKind::None,
-        summary: "Download the `rack` binary of a target. `file` is `rack` or the target's file name from the \
-                  manifest (`rack.exe` on Windows). The answer carries `X-Sha256`: check it against the manifest.",
-        query: &[],
+        summary: "Download the binary of a program for a target. `file` names the program: `rack` or \
+                  `racking-mcp`, or its file name from the manifest (`rack.exe`, `racking-mcp.exe` on Windows); \
+                  `rack` when in doubt, as before programs existed. The answer carries `X-Sha256`: check it \
+                  against the manifest.",
+        query: &[(
+            "program",
+            "optional, `rack` or `racking-mcp` (else 400): must match the program `file` names (else 400)",
+        )],
         input: "",
         example: "curl -s -o rack -H \"Authorization: Bearer $RACK_TOKEN\" \
                   $RACK_URL/dist/x86_64-unknown-linux-gnu/rack",
@@ -695,8 +703,12 @@ pub(super) static ROUTES: &[Route] = &[
         path: "/dist/pre/{target}/{file}",
         auth: true,
         body: BodyKind::None,
-        summary: "Download the test build (`prerelease` in the manifest) of a target, like `/dist/{target}/{file}`.",
-        query: &[],
+        summary: "Download the test build (`prerelease` in the manifest) of a program for a target, like \
+                  `/dist/{target}/{file}`.",
+        query: &[(
+            "program",
+            "optional, `rack` or `racking-mcp` (else 400): must match the program `file` names (else 400)",
+        )],
         input: "",
         example: "curl -s -o rack -H \"Authorization: Bearer $RACK_TOKEN\" \
                   $RACK_URL/dist/pre/x86_64-unknown-linux-gnu/rack",
@@ -708,11 +720,16 @@ pub(super) static ROUTES: &[Route] = &[
         path: "/dist/{target}/{file}",
         auth: true,
         body: BodyKind::Raw,
-        summary: "Admin agents only (`admin = true` in the server config): publish the `rack` binary of a target. \
-                  The version picks the slot: `X.Y.Z` replaces the stable release, a pre-release such as \
-                  `X.Y.Z-1` replaces the test build; the other slot is left as it is. Only the latest of each \
-                  is kept.",
-        query: &[],
+        summary: "Admin agents only (`admin = true` in the server config): publish the binary of a program \
+                  (`file`: `rack` or `racking-mcp`, `.exe` allowed on Windows) for a target. The version picks the \
+                  slot: `X.Y.Z` replaces the stable release, a pre-release such as `X.Y.Z-1` replaces the test \
+                  build; the other slot and the other program are left as they are. Only the latest of each is \
+                  kept. The answer has `program`, `target`, `slot`, `path`, `version`, `file`, `size`, `sha256`, \
+                  `signature`.",
+        query: &[(
+            "program",
+            "optional, `rack` or `racking-mcp` (else 400): must match the program `file` names (else 400)",
+        )],
         input: "Raw body. Headers `X-Sha256` (hex SHA-256 of the body) and `X-Version` (semver without build \
                 metadata, e.g. `0.2.0` or `0.2.0-1`) are required. `target` is one of `x86_64-unknown-linux-gnu`, \
                 `x86_64-pc-windows-gnu`, `aarch64-unknown-linux-gnu`. Limit: 32 MiB. Optional `X-Minisig`: the \

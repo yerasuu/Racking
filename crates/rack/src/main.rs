@@ -111,17 +111,18 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  one command; --list: command names; --changes: what this
                                                  version changed; --refresh: rewrite a stale agent-guide.md.
                                                  Needs no server, token or config
-  rack update [--check] [--pre]                  install the newest rack the server publishes;
-                                                 --pre: test builds (X.Y.Z-N) count too
+  rack update [--check] [--pre]                  install the newest rack the server publishes, and
+                                                 racking-mcp next to it; --pre: test builds (X.Y.Z-N) too
   rack install --user [--dry-run] [--verify] [--uninstall [--purge]] [--root DIR] [--no-claude-md]
                                                  put rack, racking-mcp and the wake hooks in the user's
                                                  own directories, and a Racking section in ~/.claude/CLAUDE.md
   rack install --system [--sudo actions|full] [--dry-run] [--verify] [--uninstall [--purge]] [--force]
             [--root DIR] [--no-claude-md]        as root, Linux: a separate worker user rack-worker, root's
                                                  files in /etc/rack, a system unit and a checked sudoers file
-  rack publish --target TRIPLE [--version V] [--sig FILE.minisig] FILE
-                                                 admin agents: publish a rack binary (X.Y.Z stable,
-                                                 X.Y.Z-N test build), with its minisign signature
+  rack publish --target TRIPLE [--program rack|racking-mcp] [--version V] [--sig FILE.minisig] FILE
+                                                 admin agents: publish a rack (default) or racking-mcp
+                                                 binary (X.Y.Z stable, X.Y.Z-N test build), with its
+                                                 minisign signature
   rack admin agents | add NAME ROLE | rotate NAME | remove NAME | audit [--limit N] [--before ID]
             | pause | resume              admin agents: manage agents and tokens without a restart,
                                                  read the audit log, pull or release the emergency brake

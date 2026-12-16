@@ -1,4 +1,4 @@
-//! `rack update` and `publish`: the `rack` binary itself.
+//! `rack update` and `publish`: the `rack` binary itself, and `racking-mcp` beside it.
 
 use std::path::Path;
 
@@ -39,15 +39,47 @@ fn update_refused(install: Install, check: bool) -> Option<&'static str> {
 }
 
 pub(crate) fn publish(layout: &Layout, args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &["target", "version", "sig"], &[])?;
-    let [file] = opts.positionals(1, "FILE, the rack binary to publish")? else {
+    let opts = Opts::parse(args, &["target", "version", "sig", "program"], &[])?;
+    let [file] = opts.positionals(1, "FILE, the binary to publish")? else {
         return Err(RackError::Usage("expected FILE".to_owned()));
     };
     let target = opts
         .value("target")
         .ok_or_else(|| RackError::Usage("--target TRIPLE is required, e.g. x86_64-pc-windows-gnu".to_owned()))?;
-    let sig = opts.value("sig").map(Path::new);
-    update::publish(&connect(layout)?, target, opts.value("version"), sig, Path::new(file))
+    let program = match opts.value("program") {
+        Some(p) => p
+            .parse()
+            .map_err(|e: String| RackError::Usage(format!("--program: {e}")))?,
+        None => update::Program::Rack,
+    };
+    let file = Path::new(file);
+    if let Some(hint) = name_hint(program, opts.value("program").is_some(), file) {
+        eprintln!("{hint}");
+    }
+    let what = update::Publish {
+        program,
+        target,
+        version: opts.value("version"),
+        sig: opts.value("sig").map(Path::new),
+    };
+    update::publish(&connect(layout)?, &what, file)
+}
+
+/// A note when the file's name says another program than the one being published.
+/// Only a note: the program is `--program`, never guessed from a name.
+fn name_hint(program: update::Program, explicit: bool, file: &Path) -> Option<String> {
+    let named = update::Program::of_file_name(file.file_name()?.to_str()?)?;
+    (named != program).then(|| {
+        let how = if explicit {
+            format!("--program {program}")
+        } else {
+            format!("no --program, so {program}")
+        };
+        format!(
+            "note: {} looks like {named}, but it is published as {program} ({how}); pass --program {named} if it is {named}",
+            file.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -60,5 +92,17 @@ mod tests {
         assert!(update_refused(Install::Broken, false).is_some());
         assert!(update_refused(Install::System, true).is_none());
         assert!(update_refused(Install::User, false).is_none());
+    }
+
+    #[test]
+    fn the_file_name_is_only_a_hint() {
+        use update::Program::{Rack, RackingMcp};
+        let mcp = Path::new("target/release/racking-mcp.exe");
+        assert!(name_hint(Rack, false, mcp).is_some_and(|h| h.contains("pass --program racking-mcp")));
+        assert!(name_hint(Rack, true, Path::new("racking-mcp")).is_some_and(|h| h.contains("(--program rack)")));
+        assert_eq!(name_hint(RackingMcp, true, mcp), None);
+        assert_eq!(name_hint(Rack, false, Path::new("target/release/rack")), None);
+        assert_eq!(name_hint(Rack, false, Path::new("rack-new")), None);
+        assert!(name_hint(RackingMcp, true, Path::new("rack")).is_some());
     }
 }

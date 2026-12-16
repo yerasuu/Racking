@@ -138,7 +138,7 @@ pub const COMMANDS: &[Command] = &[
     command!("pull", "turn new tasks into entries on the local kb board", None),
     command!(
         "update",
-        "install the newest stable rack the server publishes; --pre: test builds too",
+        "install the newest stable rack (and racking-mcp beside it) the server publishes; --pre: test builds too",
         None
     ),
     command!(
@@ -148,7 +148,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     command!(
         "publish",
-        "admin agents: publish a rack binary for others to update to",
+        "admin agents: publish a rack or racking-mcp binary for others to update to",
         None
     ),
     command!(
