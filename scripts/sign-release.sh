@@ -108,8 +108,8 @@ if [ "$dry" = 1 ]; then
     echo "would verify minisign -Vm $dir/$f -p $pub"
     [ -n "${flag_of[$f]+set}" ] || continue
     echo "would sign   minisign -S -l -m $dir/$f -s $key -x $dir/$f.legacy.minisig -t \"racking $version $t ${old_of[$f]}\""
-    echo "crew publish --target $t ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f"
-    echo "crew publish --target $t --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
+    echo "crew publish --target $t --version $version ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f"
+    echo "crew publish --target $t --version $version --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
   done
   not_published
   exit 0
@@ -151,19 +151,19 @@ done
 
 cmds=()
 for f in "${publishable[@]}"; do
-  cmds+=("crew publish --target ${target_of[$f]} ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f")
-  cmds+=("crew publish --target ${target_of[$f]} --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f")
+  cmds+=("crew publish --target ${target_of[$f]} --version $version ${flag_of[$f]}--sig $dir/$f.minisig $dir/$f")
+  cmds+=("crew publish --target ${target_of[$f]} --version $version --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f")
 done
 not_published
 if [ "$publish" = 1 ]; then
   echo "== publishing"
   for f in "${publishable[@]}"; do
     flag=${flag_of[$f]}
-    echo "+ crew publish --target ${target_of[$f]} $flag--sig $dir/$f.minisig $dir/$f"
+    echo "+ crew publish --target ${target_of[$f]} --version $version $flag--sig $dir/$f.minisig $dir/$f"
     # shellcheck disable=SC2086 # $flag is empty or two words, on purpose
-    crew publish --target "${target_of[$f]}" $flag--sig "$dir/$f.minisig" "$dir/$f"
-    echo "+ crew publish --target ${target_of[$f]} --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
-    crew publish --target "${target_of[$f]}" --program "${old_of[$f]}" --sig "$dir/$f.legacy.minisig" "$dir/$f"
+    crew publish --target "${target_of[$f]}" --version "$version" $flag--sig "$dir/$f.minisig" "$dir/$f"
+    echo "+ crew publish --target ${target_of[$f]} --version $version --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
+    crew publish --target "${target_of[$f]}" --version "$version" --program "${old_of[$f]}" --sig "$dir/$f.legacy.minisig" "$dir/$f"
   done
 else
   echo "== publish with (not run; add --publish to run them)"
