@@ -3,7 +3,9 @@
 //! describe the version that is running. `COMMANDS` is the one table behind all of them.
 
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 
+use crate::layout::{Install, Layout};
 use crate::release::NOTES;
 
 /// `docs/agent-guide.md`, embedded so the text cannot drift from the version it ships with.
@@ -252,6 +254,107 @@ fn names() -> String {
     })
 }
 
+/// The first words of the details file's first line; the version follows them.
+const STAMP_PREFIX: &str = "<!-- rack ";
+
+/// The details file the global Claude Code instructions point to (`AGENT_GUIDE_FILE` in the
+/// config directory): `GUIDE` under a first line that stamps the version which wrote it, so a
+/// later `rack` can tell that it is stale and rewrite it.
+#[must_use]
+pub fn details() -> String {
+    details_of(env!("CARGO_PKG_VERSION"))
+}
+
+fn details_of(version: &str) -> String {
+    format!(
+        "{STAMP_PREFIX}{version} agent guide, written by rack and rewritten when rack is updated: do not edit -->\n\
+         {GUIDE}"
+    )
+}
+
+/// The version stamped on the first line of a details file, if it has a stamp.
+#[must_use]
+pub fn details_version(text: &str) -> Option<&str> {
+    text.lines()
+        .next()?
+        .strip_prefix(STAMP_PREFIX)?
+        .split_whitespace()
+        .next()
+}
+
+/// What `refresh_details_file` found and did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    /// Stamped with this version: nothing to do.
+    Current,
+    /// No file: the installer writes it, a refresh never creates it.
+    Missing,
+    /// Rewritten from another version (or no stamp) to this one.
+    Rewritten { from: String },
+    /// Stale, and this process may not write it (the worker of a system install): the owner's
+    /// `sudo rack install --system` refreshes it.
+    Stale { found: String },
+}
+
+impl Refresh {
+    /// One line for the log or the terminal.
+    #[must_use]
+    pub fn line(&self, path: &Path) -> String {
+        let at = path.display();
+        let this = env!("CARGO_PKG_VERSION");
+        match self {
+            Self::Current => format!("{at} is current (rack {this})"),
+            Self::Missing => format!("{at} does not exist; rack install writes it"),
+            Self::Rewritten { from } => format!("refreshed {at} (from {from} to rack {this})"),
+            Self::Stale { found } => format!(
+                "{at} is from {found}, this is rack {this}, and only root may rewrite it: the owner runs \
+                 sudo rack install --system"
+            ),
+        }
+    }
+}
+
+/// Rewrites the details file at `path` (mode `mode`) when its stamp is not this version's;
+/// with `writable` false it only says so. A missing file stays missing: whether there is one is
+/// the installer's choice. A refresh never reads more than the first line's stamp to decide.
+///
+/// # Errors
+///
+/// The file could not be read or written.
+pub fn refresh_details_file(path: &Path, mode: u32, writable: bool) -> Result<Refresh, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Refresh::Missing),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let found = details_version(&text);
+    if found == Some(env!("CARGO_PKG_VERSION")) {
+        return Ok(Refresh::Current);
+    }
+    let found = found.map_or_else(|| "no version stamp".to_owned(), |v| format!("rack {v}"));
+    if !writable {
+        return Ok(Refresh::Stale { found });
+    }
+    crate::policy::journal::write_atomic(path, &details(), mode)?;
+    Ok(Refresh::Rewritten { from: found })
+}
+
+/// `refresh_details_file` for this machine's install: the user's own file (mode 600), or the
+/// system install's root file (644), which only root rewrites; the worker only reports it.
+///
+/// # Errors
+///
+/// No config directory, a broken install, or the file could not be read or written.
+pub fn refresh_details(layout: &Layout) -> Result<(PathBuf, Refresh), String> {
+    let path = layout.agent_guide().map_err(|e| e.to_string())?;
+    let (mode, writable) = match layout.install() {
+        Install::User => (0o600, true),
+        _ => (0o644, layout.runs_as_root()),
+    };
+    let refresh = refresh_details_file(&path, mode, writable)?;
+    Ok((path, refresh))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +449,71 @@ mod tests {
                 assert!(overview.contains(&format!("(MCP: `{tool}`)")), "{}", c.name);
             }
         }
+    }
+
+    #[test]
+    fn the_details_file_is_the_guide_stamped_with_this_version() {
+        let d = details();
+        assert!(d.ends_with(GUIDE));
+        assert_eq!(details_version(&d), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(details_version(&details_of("0.0.1-3")), Some("0.0.1-3"));
+        assert_eq!(details_version("# no stamp\n"), None);
+        assert_eq!(details_version(""), None);
+    }
+
+    #[test]
+    fn a_stale_details_file_is_rewritten_and_a_current_or_missing_one_left_alone() {
+        let dir = std::env::temp_dir().join(format!("rack-guide-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("agent-guide.md");
+        assert_eq!(refresh_details_file(&path, 0o600, true), Ok(Refresh::Missing));
+        assert!(!path.exists(), "a refresh never creates it");
+        std::fs::write(&path, details_of("0.0.1")).expect("old");
+        // The worker of a system install: told, nothing written.
+        assert_eq!(
+            refresh_details_file(&path, 0o644, false),
+            Ok(Refresh::Stale {
+                found: "rack 0.0.1".to_owned()
+            })
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("old"), details_of("0.0.1"));
+        assert_eq!(
+            refresh_details_file(&path, 0o600, true),
+            Ok(Refresh::Rewritten {
+                from: "rack 0.0.1".to_owned()
+            })
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("new"), details());
+        assert_eq!(refresh_details_file(&path, 0o600, true), Ok(Refresh::Current));
+        std::fs::write(&path, "hand written\n").expect("no stamp");
+        assert_eq!(
+            refresh_details_file(&path, 0o600, true),
+            Ok(Refresh::Rewritten {
+                from: "no version stamp".to_owned()
+            })
+        );
+        let line = Refresh::Rewritten {
+            from: "rack 0.0.1".to_owned(),
+        }
+        .line(&path);
+        assert!(
+            line.starts_with("refreshed ") && line.contains(env!("CARGO_PKG_VERSION")),
+            "{line}"
+        );
+        let user = Layout::user_in(&dir);
+        std::fs::write(&path, details_of("0.0.1")).expect("old");
+        let (at, r) = refresh_details(&user).expect("refresh");
+        assert_eq!(
+            (at.as_path(), r),
+            (
+                path.as_path(),
+                Refresh::Rewritten {
+                    from: "rack 0.0.1".to_owned()
+                }
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

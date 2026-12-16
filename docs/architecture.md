@@ -35,7 +35,7 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `root.rs` | Runs one root action through `sudo -n`. |
 | `ask.rs`, `history.rs`, `needs.rs`, `receipts.rs`, `text.rs`, `upload.rs` | Shared by `rack` and `racking-mcp`: ask-and-wait, threads and search, capability checks, receipts, one-line job text, chunked uploads. |
 | `tar/` | A strict ustar reader and a deterministic writer for folder attachments. |
-| `guide.rs`, `release.rs`, `out.rs` | Embedded help (`COMMANDS`), the release-notes gate, stdout that survives a closed pipe. |
+| `guide.rs`, `release.rs`, `out.rs` | Embedded help (`COMMANDS`) and the version-stamped details file of the global instructions (`details`, `refresh_details`, used by `rack guide --refresh`, `rack update`, `rack daemon` and `rack install --verify`), the release-notes gate, stdout that survives a closed pipe. |
 
 ## `rack`: the binary (`src/main.rs`)
 
@@ -57,7 +57,7 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `pairing.rs` | Pairing codes, fingerprints, the terminal confirmation, writing `rack.conf`. |
 | `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications, the service manager (`service.rs`: `sd_notify` and the exit codes); `daemon/child/` its own `claude` child (caps, the limit matcher in `limit.rs`, the pinned instruction files in `trust.rs`). |
 | `session.rs`, `listen.rs`, `watch.rs` | The session registry, a session's inbox, the watch loop. |
-| `install/` | `rack install`: the pure plan, the executors (`Real`, `DryRun`, `Recorder`) and the file writes (`mod.rs`, `files.rs`, `json.rs`); the system install (`system.rs`, `accounts.rs`) and the `Runner` every other program goes through (`runner.rs`). |
+| `install/` | `rack install`: the pure plan, the executors (`Real`, `DryRun`, `Recorder`) and the file writes (`mod.rs`, `files.rs`, `json.rs`); the system install (`system.rs`, `accounts.rs`), the Racking section of the global `CLAUDE.md` (`claude_md.rs`: pure edits between the markers, and root's descriptor-checked walk into the worker's home) and the `Runner` every other program goes through (`runner.rs`). |
 | `pull.rs`, `state.rs`, `update/` | Jobs to `kb` entries, local cursors, `rack update`. |
 
 A new command needs its dispatch arm and `USAGE` line in `main.rs`, its function in a `commands/` module (a `pub(crate) fn` named after the command; `update` is `self_update`), its `COMMANDS` entry and `docs/commands/<name>.md`; `guide.rs`'s tests read `main.rs` and every file of `commands/` to check all of it.

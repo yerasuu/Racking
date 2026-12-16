@@ -212,6 +212,21 @@ fn age(path: &Path, secs: u64) {
         .expect("set mtime");
 }
 
+/// A start of the daemon brings the details file of an older `rack` up to this version, and
+/// leaves a current one alone.
+#[test]
+fn the_daemon_refreshes_a_stale_agent_guide_at_start() {
+    let env = Env::new();
+    let guide = env.config_dir().join("agent-guide.md");
+    fs::create_dir_all(env.config_dir()).expect("config dir");
+    fs::write(&guide, "<!-- rack 0.0.1 agent guide -->\nold text\n").expect("stale guide");
+    let err = env.daemon_ok();
+    assert!(err.contains("refreshed ") && err.contains("from rack 0.0.1"), "{err}");
+    assert_eq!(fs::read_to_string(&guide).expect("guide"), rack::guide::details());
+    let err = env.daemon_ok();
+    assert!(!err.contains("agent-guide"), "a current file is not mentioned: {err}");
+}
+
 #[test]
 fn a_crash_after_the_write_is_confirmed_on_restart_without_a_second_file() {
     let env = Env::new();

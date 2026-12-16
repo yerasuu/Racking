@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 use rack::client::{RackError, Result};
 use rack::layout::{
-    ENVIRONMENTS_FILE, INSTALL_FILE, Layout, MODE_FILE, POLICY_FILE, RACK_CONF, SYSTEM_SUDOERS, Sudo, SystemRoot,
-    Trust, WORKER_HOME, parse_install,
+    AGENT_GUIDE_FILE, ENVIRONMENTS_FILE, INSTALL_FILE, Layout, MODE_FILE, POLICY_FILE, RACK_CONF, SYSTEM_SUDOERS, Sudo,
+    SystemRoot, Trust, WORKER_HOME, parse_install,
 };
 use rack::platform;
 use rack::policy::{self, Policy};
@@ -23,7 +23,7 @@ use rack::policy::{self, Policy};
 use super::accounts::Accounts;
 use super::runner::Runner;
 use super::source::Program;
-use super::{Content, Ctx, Goal, Owner, Step, When, files, local};
+use super::{Content, Ctx, Goal, Owner, Step, When, claude_md, files, local};
 
 pub(crate) const WORKER_USER: &str = "rack-worker";
 pub(crate) const WORKER_GROUP: &str = "rack";
@@ -109,6 +109,13 @@ impl Places {
     fn install_toml(&self) -> PathBuf {
         self.at(INSTALL_FILE)
     }
+    pub(crate) fn details(&self) -> PathBuf {
+        self.owner_file(AGENT_GUIDE_FILE)
+    }
+    /// The worker's global Claude Code instructions, in its home (never root's).
+    pub(crate) fn claude_md(&self) -> PathBuf {
+        rack::layout::claude_md(&self.home())
+    }
 }
 
 /// Everything `refusal` and `plan` need to know about the machine.
@@ -147,6 +154,8 @@ pub(crate) struct SystemFacts {
     pub(crate) shell: String,
     pub(crate) installed_at: String,
     pub(crate) installer_version: String,
+    /// Whether the worker's global instructions get the Racking section (not `--no-claude-md`).
+    pub(crate) claude_md: bool,
 }
 
 /// What the owner asked for.
@@ -183,7 +192,13 @@ impl SystemFacts {
     /// # Errors
     ///
     /// The running program cannot be found.
-    pub(crate) fn gather(root: &SystemRoot, task: Task, sudo: Sudo, runner: &dyn Runner) -> Result<Self> {
+    pub(crate) fn gather(
+        root: &SystemRoot,
+        task: Task,
+        sudo: Sudo,
+        runner: &dyn Runner,
+        claude_md: bool,
+    ) -> Result<Self> {
         let prefix = root.prefix().map(Path::to_path_buf);
         let places = Places { prefix };
         let accounts = Accounts::read(root.prefix());
@@ -239,6 +254,7 @@ impl SystemFacts {
                 .to_string(),
             installed_at: rfc3339(rack::policy::journal::now()),
             installer_version: env!("CARGO_PKG_VERSION").to_owned(),
+            claude_md,
             accounts,
             places,
         })
@@ -563,6 +579,24 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                 Owner::Root,
                 0o644,
             ));
+            // The details file is root's, so the worker cannot rewrite what its instructions send it
+            // to read; its global instructions stay its own file, in its home.
+            steps.push(owned(
+                p.details(),
+                Content::Text(rack::guide::details()),
+                Owner::Root,
+                0o644,
+            ));
+            if f.claude_md {
+                steps.push(Step::ClaudeMd {
+                    path: p.claude_md(),
+                    block: claude_md::block(
+                        &Path::new(POLICY_DIR).join(AGENT_GUIDE_FILE),
+                        "sudo rack install --system",
+                    ),
+                    anchor: Some(p.state_dir()),
+                });
+            }
             steps.push(owned(p.unit(), Content::Text(f.unit_text()), Owner::Root, 0o644));
             if p.prefix.is_none() {
                 steps.push(Step::Run {
@@ -646,6 +680,16 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                 path: p.owner_file(WORKER_SETTINGS),
                 only_if_content: None,
             });
+            steps.push(Step::RemoveFile {
+                path: p.details(),
+                only_if_content: None,
+            });
+            if f.claude_md {
+                steps.push(Step::RemoveClaudeMd {
+                    path: p.claude_md(),
+                    anchor: Some(p.state_dir()),
+                });
+            }
             for name in ["rack", "racking-mcp"] {
                 steps.push(Step::RemoveFile {
                     path: p.exe(name),
@@ -706,6 +750,7 @@ pub(crate) fn verify_extra(f: &SystemFacts, root: &SystemRoot, runner: &dyn Runn
         p.unit(),
         p.exe("rack"),
         p.owner_file(WORKER_SETTINGS),
+        p.details(),
         p.owner_file(POLICY_FILE),
         p.owner_file(RACK_CONF),
         p.owner_file(MODE_FILE),

@@ -84,6 +84,19 @@ fn watch_with(
     .run()
 }
 
+/// A start of the daemon brings a details file left by an older `rack` up to this one (no
+/// network, one line read). The worker of a system install cannot write root's file: it only
+/// logs the drift, which the owner's `sudo rack install --system` repairs.
+fn refresh_details(layout: &Layout) {
+    match rack::guide::refresh_details(layout) {
+        Ok((path, r @ (rack::guide::Refresh::Rewritten { .. } | rack::guide::Refresh::Stale { .. }))) => {
+            eprintln!("rack: daemon: {}", r.line(&path));
+        }
+        Ok(_) => {}
+        Err(why) => eprintln!("rack: daemon: the agent guide: {why}"),
+    }
+}
+
 pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(
         args,
@@ -100,6 +113,7 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
         }
         return crate::daemon::trust_instructions(layout);
     }
+    refresh_details(layout);
     // Needed even with --spool: the lock and the mode live there.
     let config_dir = layout.state_dir()?;
     let mode_store = layout.mode_store()?;

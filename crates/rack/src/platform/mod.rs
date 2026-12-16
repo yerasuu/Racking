@@ -206,6 +206,25 @@ pub fn set_owner_and_mode(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Res
     imp::set_owner_and_mode(path, uid, gid, mode)
 }
 
+/// Sets the owner and group of an open file or directory (`fchown`), so the change lands on the
+/// inode that was checked, whatever its path says by now. Fails with `Unsupported` on Windows.
+///
+/// # Errors
+///
+/// The owner could not be changed.
+pub fn set_file_owner(file: &File, uid: u32, gid: u32) -> io::Result<()> {
+    imp::set_file_owner(file, uid, gid)
+}
+
+/// A path that names the open directory `dir` itself, not whatever its old path names now
+/// (`/proc/self/fd/N` on Linux): root writing in a directory someone else can rename gets
+/// `openat`'s guarantee without binding it. `None` where no such path exists (macOS, Windows),
+/// which only the system install, Linux only, needs.
+#[must_use]
+pub fn opened_dir_path(dir: &File) -> Option<std::path::PathBuf> {
+    imp::opened_dir_path(dir)
+}
+
 /// The group id of a file; `None` where files have none (`FILE_MODES` false).
 #[must_use]
 pub fn file_gid(meta: &Metadata) -> Option<u32> {

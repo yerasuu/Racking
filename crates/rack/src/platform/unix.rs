@@ -108,6 +108,15 @@ pub fn set_owner(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
     std::os::unix::fs::lchown(path, Some(uid), Some(gid))
 }
 
+pub fn set_file_owner(file: &File, uid: u32, gid: u32) -> io::Result<()> {
+    std::os::unix::fs::fchown(file, Some(uid), Some(gid))
+}
+
+pub fn opened_dir_path(dir: &File) -> Option<std::path::PathBuf> {
+    use std::os::fd::AsRawFd;
+    cfg!(target_os = "linux").then(|| std::path::PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())))
+}
+
 pub fn file_gid(meta: &Metadata) -> Option<u32> {
     Some(meta.gid())
 }

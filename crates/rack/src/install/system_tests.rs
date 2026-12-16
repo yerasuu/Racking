@@ -78,6 +78,7 @@ impl Stage {
             shell: "/usr/sbin/nologin".to_owned(),
             installed_at: "2026-12-15T18:00:00Z".to_owned(),
             installer_version: "0.0.0-test".to_owned(),
+            claude_md: true,
         }
     }
 
@@ -585,4 +586,103 @@ fn a_user_daemon_blocks_only_for_the_same_agent() {
     );
     fs::write(s.at("/etc/rack/rack.conf"), "url = \"http://srv\"\ntoken = \"t2\"\n").expect("other agent");
     assert_eq!(user_daemon(&places, &accounts, Some(ana)), None, "another agent");
+}
+
+#[test]
+fn the_worker_gets_the_section_in_its_own_home_and_the_details_are_roots() {
+    let s = Stage::new("claudemd");
+    s.accounts(true);
+    let mut f = s.facts(Sudo::Actions);
+    let steps = plan(&f, Goal::Install);
+    let (path, block) = super::super::planned_block(&steps).expect("section");
+    assert_eq!(
+        path,
+        s.at("/var/lib/rack/home/.claude/CLAUDE.md"),
+        "the worker's, not root's"
+    );
+    // The path the worker's own rack resolves for it, under the same root.
+    let root = s.root();
+    assert_eq!(
+        rack::layout::claude_md(&root.path(Path::new("/var/lib/rack")).join(rack::layout::WORKER_HOME)),
+        path
+    );
+    assert!(
+        block.contains("/etc/rack/agent-guide.md"),
+        "the real path, not the stage's"
+    );
+    assert!(block.contains("sudo rack install --system"));
+    assert!(steps.iter().any(|st| matches!(
+        st,
+        Step::ClaudeMd { anchor: Some(a), .. } if *a == s.at("/var/lib/rack")
+    )));
+    assert!(steps.iter().any(|st| matches!(
+        st,
+        Step::OwnedFile { path, owner: Owner::Root, mode: 0o644, .. } if *path == s.at("/etc/rack/agent-guide.md")
+    )));
+    // The section comes after the home exists.
+    let home = position(
+        &steps,
+        |st| matches!(st, Step::OwnedDir { path, .. } if path.ends_with("home")),
+    );
+    let section = position(&steps, |st| matches!(st, Step::ClaudeMd { .. }));
+    assert!(home < section);
+
+    // A real run: the worker's own instructions kept, the section added, the details root's 644.
+    let worker_md = s.at("/var/lib/rack/home/.claude/CLAUDE.md");
+    fs::create_dir_all(worker_md.parent().expect("dir")).expect("dir");
+    fs::write(&worker_md, "worker notes\n").expect("md");
+    let runner = enabled();
+    let ctx = s.ctx(&runner);
+    execute(&steps, &mut Real(&ctx)).expect("install");
+    let text = fs::read_to_string(&worker_md).expect("md");
+    assert!(text.starts_with("worker notes\n\n<!-- racking:begin -->"), "{text}");
+    assert_eq!(mode_of(&s.at("/etc/rack/agent-guide.md")), 0o644);
+    assert_eq!(
+        fs::read_to_string(s.at("/etc/rack/agent-guide.md")).expect("details"),
+        rack::guide::details()
+    );
+    assert!(verify(&steps, &ctx).expect("verify").is_empty());
+    let extra = verify_extra(&f, &s.root(), &runner).expect("extra");
+    assert!(extra.is_empty(), "{extra:?}");
+    fs::write(&worker_md, "worker notes\n").expect("section removed by hand");
+    fs::write(s.at("/etc/rack/agent-guide.md"), "edited").expect("details edited");
+    let drift = verify(&steps, &ctx).expect("verify").join("\n");
+    assert!(drift.contains("no Racking section in"), "{drift}");
+    assert!(drift.contains("agent-guide.md"), "{drift}");
+    execute(&steps, &mut Real(&ctx)).expect("repair");
+    // Uninstall takes out the section and the details file only.
+    execute(&plan(&f, Goal::Uninstall { purge: false }), &mut Real(&ctx)).expect("uninstall");
+    assert_eq!(fs::read_to_string(&worker_md).expect("md"), "worker notes\n");
+    assert!(!s.at("/etc/rack/agent-guide.md").exists());
+
+    // --no-claude-md: no section, but the details file still.
+    f.claude_md = false;
+    let off = plan(&f, Goal::Install);
+    assert!(!off.iter().any(|st| matches!(st, Step::ClaudeMd { .. })));
+    assert!(
+        off.iter()
+            .any(|st| matches!(st, Step::OwnedFile { path, .. } if path.ends_with("agent-guide.md")))
+    );
+    assert!(
+        !plan(&f, Goal::Uninstall { purge: false })
+            .iter()
+            .any(|st| matches!(st, Step::RemoveClaudeMd { .. }))
+    );
+}
+
+#[test]
+fn a_dry_run_before_the_worker_exists_says_the_section_is_missing() {
+    let s = Stage::new("claudemd-dry");
+    s.accounts(false);
+    let f = s.facts(Sudo::Actions);
+    let runner = Recording::default();
+    let ctx = s.ctx(&runner);
+    let steps = plan(&f, Goal::Install);
+    super::super::precheck(&steps, &ctx).expect("nothing to refuse");
+    let step = steps
+        .iter()
+        .find(|st| matches!(st, Step::ClaudeMd { .. }))
+        .expect("step");
+    assert_eq!(DryRun(&ctx).apply(step).expect("dry"), Outcome::Would);
+    assert!(!s.at("/var/lib/rack").exists());
 }

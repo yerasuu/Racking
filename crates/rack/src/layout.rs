@@ -61,6 +61,20 @@ pub const CHILD_RAN_MARKER: &str = "daemon-child.ran";
 /// The worker's Claude Code settings in a system install's policy directory, root's: written by
 /// `rack install --system`, passed to the daemon's child as `--settings`.
 pub const WORKER_SETTINGS: &str = "worker-settings.json";
+/// The details file the Racking section of the global Claude Code instructions points to
+/// (`rack::guide::details`), in the policy directory: instructions an agent reads, so `rack`'s to
+/// write (root's in a system install) and in the protected set.
+pub const AGENT_GUIDE_FILE: &str = "agent-guide.md";
+/// Claude Code's global instructions, in a home directory: `CLAUDE_DIR/CLAUDE_MD`.
+pub const CLAUDE_DIR: &str = ".claude";
+pub const CLAUDE_MD: &str = "CLAUDE.md";
+
+/// The global Claude Code instructions file of the account whose home is `home` (the user's own,
+/// or the worker's `worker_home`).
+#[must_use]
+pub fn claude_md(home: &Path) -> PathBuf {
+    home.join(CLAUDE_DIR).join(CLAUDE_MD)
+}
 
 /// The system install's fixed directories the protected set of `auto` names: the owner's, and
 /// those whose `rack*` entries are the install's sudoers drop-ins and service units.
@@ -663,6 +677,23 @@ impl Layout {
         }
     }
 
+    /// The details file of the global instructions' Racking section (`AGENT_GUIDE_FILE` in the
+    /// policy directory): the user's own, or root's in a system install.
+    ///
+    /// # Errors
+    ///
+    /// No config directory could be found, or the install is broken.
+    pub fn agent_guide(&self) -> Result<PathBuf> {
+        Ok(self.policy_dir()?.join(AGENT_GUIDE_FILE))
+    }
+
+    /// The global Claude Code instructions of the worker of a system install (`claude_md` of
+    /// `worker_home`); `None` in the user install, whose home comes from the environment.
+    #[must_use]
+    pub fn worker_claude_md(&self) -> Option<PathBuf> {
+        self.worker_home().map(|h| claude_md(&h))
+    }
+
     /// The worker's home: `WORKER_HOME` in the state directory of a system install, `None` in the
     /// user install (the user's own home, from the environment).
     #[must_use]
@@ -737,7 +768,9 @@ impl Layout {
             if at == real { vec![at] } else { vec![at, real] }
         };
         let state = self.state_dir()?;
-        let mut places = vec![self.policy_dir()?.to_path_buf()];
+        // The details file is inside the owner's directory already; named on its own as well, so
+        // the set says what it guards even if that directory ever moves.
+        let mut places = vec![self.policy_dir()?.to_path_buf(), self.agent_guide()?];
         places.extend(fixed(SYSTEM_OWNER_DIR));
         places.extend(fixed(SYSTEM_SUDOERS));
         // Only `rack` writes these; the agent's file tools and commands may not (`rm limits.json`
@@ -1311,6 +1344,36 @@ mod tests {
                 Some(Path::new("/etc/rack/worker-settings.json"))
             );
             assert_eq!(Layout::user_in(Path::new("/x")).worker_settings(), None);
+        }
+
+        /// The details file is root's in the owner's directory and in the protected set; the
+        /// worker's global instructions are in its own home, not root's.
+        #[test]
+        fn the_agent_guide_is_protected_and_the_worker_has_its_own_claude_md() {
+            use crate::policy::protected::{Access, Protected};
+            let l = resolve(&Fake::with_install(&install_toml("actions", "")));
+            let guide = l.agent_guide().expect("guide");
+            assert_eq!(guide, Path::new("/etc/rack/agent-guide.md"));
+            assert_eq!(
+                l.worker_claude_md().as_deref(),
+                Some(Path::new("/var/lib/rack/home/.claude/CLAUDE.md"))
+            );
+            let sources = l.protected_sources_with(&|_| None, Flavor::Unix).expect("sources");
+            let sys = sources.system.as_ref().expect("system");
+            assert!(sys.places.contains(&guide));
+            let p = Protected::new(&sources);
+            assert!(
+                p.file("/etc/rack/agent-guide.md", "/var/lib/rack/home", Access::Write)
+                    .is_some(),
+                "the worker may not edit its instructions' details"
+            );
+            let user = Layout::user_in(Path::new("/home/u/.config/rack"));
+            assert_eq!(
+                user.agent_guide().expect("guide"),
+                Path::new("/home/u/.config/rack/agent-guide.md")
+            );
+            assert_eq!(user.worker_claude_md(), None);
+            assert_eq!(claude_md(Path::new("/home/u")), Path::new("/home/u/.claude/CLAUDE.md"));
         }
 
         /// An install cut to actions warns, when the drop-in it can read still grants everything.

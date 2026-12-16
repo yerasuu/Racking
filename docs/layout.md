@@ -93,6 +93,8 @@ The hostname and the machine id must both match, and the entry must not have exp
 | `/etc/rack/policy.toml`, `rack.conf` | root:rack 640 | the owner's, when they exist: only their owner and mode are set |
 | `/etc/rack/mode.json`, `environments.toml` | root:root 644 | the same |
 | `/etc/rack/worker-settings.json` | root:root 644 | the worker's Claude Code settings (`rack policy settings` for this install); also the daemon child's `--settings` (`Layout::worker_settings`), checked with `Trust::Root` |
+| `/etc/rack/agent-guide.md` | root:root 644 | the details file of the worker's global instructions (`rack::guide::details`, stamped with the version; `Layout::agent_guide`), in the protected set; only root rewrites it (`sudo rack install --system`, `sudo rack guide --refresh`) |
+| `/var/lib/rack/home/.claude/CLAUDE.md` | rack-worker, 600 when new | the worker's global instructions (`Layout::worker_claude_md`); `rack install --system` keeps a Racking section in it, written as root through checked directory descriptors |
 | `/etc/rack/install.toml` | root:root 644 | written last, after checking it parses with `parse_install` |
 | `/usr/local/bin/rack`, `racking-mcp` | root:root 755 | the programs (`bin_dir`) |
 | `/var/lib/rack` | rack-worker:rack 750 | the worker's state (`state_dir`) |

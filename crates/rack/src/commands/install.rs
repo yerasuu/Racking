@@ -27,7 +27,16 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
     let opts = Opts::parse(
         args,
         &["root", "sudo"],
-        &["user", "system", "dry-run", "verify", "uninstall", "purge", "force"],
+        &[
+            "user",
+            "system",
+            "dry-run",
+            "verify",
+            "uninstall",
+            "purge",
+            "force",
+            "no-claude-md",
+        ],
     )?;
     opts.positionals(0, "no arguments, only options (see `rack help install`)")?;
     let (verify, uninstall, dry) = (opts.flag("verify"), opts.flag("uninstall"), opts.flag("dry-run"));
@@ -57,10 +66,11 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
             "rack install --user refuses to run as root: run it as the user whose tools these are".to_owned(),
         ));
     }
-    let facts = Facts::gather(opts.value("root").map(Path::new))?;
+    let facts = Facts::gather(opts.value("root").map(Path::new), !opts.flag("no-claude-md"))?;
     let runner = PathRunner::from_env();
     let ctx = Ctx::user(&runner);
     if verify {
+        refresh(&facts.details, 0o600);
         let drift = install::verify(&install::plan(&facts, Goal::Install), &ctx)?;
         return report_drift(&drift, "user", "rack install --user");
     }
@@ -75,10 +85,33 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
     if facts.mcp_src.is_none() && !uninstall {
         rack::outln!("note: no racking-mcp next to this rack, so the MCP server is not installed");
     }
+    install::precheck(&steps, &ctx)?;
     if dry {
-        install::execute(&steps, &mut DryRun(&ctx))
+        install::execute(&steps, &mut DryRun(&ctx))?;
+        show_block(&steps);
+        Ok(())
     } else {
         install::execute(&steps, &mut Real(&ctx))
+    }
+}
+
+/// `--verify` first brings a details file left by another version up to this one's (what `rack
+/// update` and the daemon do too), so only a real difference is reported as drift.
+fn refresh(path: &Path, mode: u32) {
+    match rack::guide::refresh_details_file(path, mode, true) {
+        Ok(r @ rack::guide::Refresh::Rewritten { .. }) => rack::outln!("{}", r.line(path)),
+        Ok(_) => {}
+        Err(why) => rack::outln!("note: {why}"),
+    }
+}
+
+/// A dry run prints the section it would put into the global instructions, line by line.
+fn show_block(steps: &[install::Step]) {
+    if let Some((path, block)) = install::planned_block(steps) {
+        rack::outln!("the Racking section for {}:", path.display());
+        for line in block.lines() {
+            rack::outln!("  | {line}");
+        }
     }
 }
 
@@ -144,7 +177,7 @@ fn system(opts: &Opts) -> Result<()> {
     };
     let sudo = grant(opts.value("sudo"), default)?;
     let runner = PathRunner::for_root(root.uid());
-    let facts = SystemFacts::gather(&root, task, sudo, &runner)?;
+    let facts = SystemFacts::gather(&root, task, sudo, &runner, !opts.flag("no-claude-md"))?;
     if let Some(refused) = system::refusal(&facts, task, opts.flag("force")) {
         return Err(refused);
     }
@@ -155,6 +188,7 @@ fn system(opts: &Opts) -> Result<()> {
         runner: &runner,
     };
     if verify {
+        refresh(&facts.places.details(), 0o644);
         let mut drift = install::verify(&system::plan(&facts, Goal::Install), &ctx)?;
         drift.extend(system::verify_extra(&facts, &root, &runner)?);
         return report_drift(&drift, "system", "sudo rack install --system");
@@ -164,8 +198,10 @@ fn system(opts: &Opts) -> Result<()> {
         Task::Install | Task::Verify => Goal::Install,
     };
     let steps = system::plan(&facts, goal);
+    install::precheck(&steps, &ctx)?;
     if dry {
         install::execute(&steps, &mut DryRun(&ctx))?;
+        show_block(&steps);
         if goal == Goal::Install {
             rack::outln!("the sudoers file it would install:");
             for line in facts.sudoers_text().lines() {

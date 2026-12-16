@@ -107,16 +107,17 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
   rack close JOB                                 give up on an overdue job: a task becomes failed
                                                  (abandoned); sender, admin or main agent only
   rack pull [--dir DIR] [--repo NAME] [--notes] new tasks -> kb entries; --notes: reports -> kb notes
-  rack guide [COMMAND|--list|--changes]          how to use Racking: the overview, or the detailed help of
+  rack guide [COMMAND|--list|--changes|--refresh] how to use Racking: the overview, or the detailed help of
                                                  one command; --list: command names; --changes: what this
-                                                 version changed. Needs no server, token or config
+                                                 version changed; --refresh: rewrite a stale agent-guide.md.
+                                                 Needs no server, token or config
   rack update [--check] [--pre]                  install the newest rack the server publishes;
                                                  --pre: test builds (X.Y.Z-N) count too
-  rack install --user [--dry-run] [--verify] [--uninstall [--purge]] [--root DIR]
+  rack install --user [--dry-run] [--verify] [--uninstall [--purge]] [--root DIR] [--no-claude-md]
                                                  put rack, racking-mcp and the wake hooks in the user's
-                                                 own directories
+                                                 own directories, and a Racking section in ~/.claude/CLAUDE.md
   rack install --system [--sudo actions|full] [--dry-run] [--verify] [--uninstall [--purge]] [--force]
-            [--root DIR]                         as root, Linux: a separate worker user rack-worker, root's
+            [--root DIR] [--no-claude-md]        as root, Linux: a separate worker user rack-worker, root's
                                                  files in /etc/rack, a system unit and a checked sudoers file
   rack publish --target TRIPLE [--version V] FILE   admin agents: publish a rack binary (X.Y.Z stable,
                                                  X.Y.Z-N test build)
@@ -321,7 +322,7 @@ fn run(all_args: &[String]) -> Result<()> {
             _ => Err(RackError::Usage("expected at most one COMMAND".to_owned())),
         },
         // Before `connect()`: the guide must work on a machine with no server, token or config.
-        "guide" => guide(rest),
+        "guide" => guide(&layout, rest),
         "version" | "--version" | "-V" => {
             update::print_version();
             Ok(())
@@ -414,8 +415,16 @@ fn print_topic(topic: &Topic) -> Result<()> {
     Ok(())
 }
 
-fn guide(args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &[], &["changes", "list"])?;
+fn guide(layout: &Layout, args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &[], &["changes", "list", "refresh"])?;
+    if opts.flag("refresh") {
+        if opts.flag("changes") || opts.flag("list") || !opts.positional.is_empty() {
+            return Err(RackError::Usage("--refresh takes no other argument".to_owned()));
+        }
+        let (path, refresh) = rack::guide::refresh_details(layout).map_err(RackError::Local)?;
+        rack::outln!("{}", refresh.line(&path));
+        return Ok(());
+    }
     match (opts.flag("changes"), opts.flag("list"), opts.positional.as_slice()) {
         (false, false, []) => print_topic(&Topic::Overview),
         (true, false, []) => print_topic(&Topic::Changes),

@@ -11,6 +11,7 @@
 //! Other programs run only through a `runner::Runner` held by the `Ctx`.
 
 mod accounts;
+pub(crate) mod claude_md;
 mod files;
 mod json;
 pub(crate) mod runner;
@@ -22,7 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rack::client::{RackError, Result};
-use rack::layout::Layout;
+use rack::layout::{AGENT_GUIDE_FILE, Layout};
 use rack::platform;
 
 use accounts::Accounts;
@@ -53,6 +54,11 @@ pub(crate) struct Facts {
     pub(crate) rack_src: PathBuf,
     /// `racking-mcp` next to it, if there is one.
     pub(crate) mcp_src: Option<PathBuf>,
+    /// The details file the Racking section points to (`AGENT_GUIDE_FILE` in the config directory).
+    pub(crate) details: PathBuf,
+    /// Claude Code's global instructions, which get the Racking section; `None` with
+    /// `--no-claude-md`.
+    pub(crate) claude_md: Option<PathBuf>,
 }
 
 impl Facts {
@@ -62,7 +68,7 @@ impl Facts {
     /// # Errors
     ///
     /// No home directory, no config directory, or the running program cannot be found.
-    pub(crate) fn gather(root: Option<&Path>) -> Result<Self> {
+    pub(crate) fn gather(root: Option<&Path>, claude_md: bool) -> Result<Self> {
         let home = match root {
             Some(r) => r.to_path_buf(),
             None => std::env::var_os(platform::HOME_VAR)
@@ -93,6 +99,8 @@ impl Facts {
             .filter(|p| p.is_file());
         Ok(Self {
             hooks_dir: config_dir.join("hooks"),
+            details: config_dir.join(AGENT_GUIDE_FILE),
+            claude_md: claude_md.then(|| rack::layout::claude_md(&home)),
             config_dir,
             bin_dir,
             settings: home.join(".claude").join("settings.json"),
@@ -194,6 +202,19 @@ pub(crate) enum Step {
     /// Something for the owner to do or know; printed, never run.
     Note {
         text: String,
+    },
+    /// Put the Racking section `block` into a global instructions file, in place of the one there
+    /// or after its text (`claude_md`). With `anchor`, the worker's file, written by root through
+    /// a walk from that directory.
+    ClaudeMd {
+        path: PathBuf,
+        block: String,
+        anchor: Option<PathBuf>,
+    },
+    /// Take the Racking section out of a global instructions file again.
+    RemoveClaudeMd {
+        path: PathBuf,
+        anchor: Option<PathBuf>,
     },
 }
 
@@ -340,6 +361,16 @@ impl Step {
                 path.display()
             ),
             Step::Note { text } => text.clone(),
+            Step::ClaudeMd { path, anchor, .. } => format!(
+                "add the Racking section to {}{}",
+                path.display(),
+                if anchor.is_some() {
+                    " (the worker's, as the worker's file)"
+                } else {
+                    ""
+                }
+            ),
+            Step::RemoveClaudeMd { path, .. } => format!("remove the Racking section from {}", path.display()),
         }
     }
 }
@@ -438,6 +469,18 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
                 path: facts.settings.clone(),
                 entries,
             });
+            steps.push(Step::WriteFile {
+                path: facts.details.clone(),
+                content: rack::guide::details(),
+                mode: 0o600,
+            });
+            if let Some(path) = &facts.claude_md {
+                steps.push(Step::ClaudeMd {
+                    path: path.clone(),
+                    block: claude_md::block(&facts.details, "rack install --user"),
+                    anchor: None,
+                });
+            }
             if let Some(to) = &mcp_dest {
                 steps.push(Step::RegisterMcp {
                     command: format!("claude mcp add --scope user racking -- {}", shell_word(to)),
@@ -450,6 +493,16 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
                 path: facts.settings.clone(),
                 entries,
             }];
+            if let Some(path) = &facts.claude_md {
+                steps.push(Step::RemoveClaudeMd {
+                    path: path.clone(),
+                    anchor: None,
+                });
+            }
+            steps.push(Step::RemoveFile {
+                path: facts.details.clone(),
+                only_if_content: None,
+            });
             for (name, content) in scripts {
                 steps.push(Step::RemoveFile {
                     path: facts.hook_path(name),
@@ -553,6 +606,21 @@ pub(crate) fn pending(step: &Step, ctx: &Ctx) -> Result<Option<String>> {
         },
         Step::RemoveTree { path } => path.exists().then(|| format!("still there: {}", path.display())),
         Step::Note { .. } => None,
+        Step::ClaudeMd { path, block, anchor } => claude_md::pending_add(
+            claude_md::Place {
+                path,
+                anchor: anchor.as_deref(),
+            },
+            block,
+            ctx,
+        )?,
+        Step::RemoveClaudeMd { path, anchor } => claude_md::pending_remove(
+            claude_md::Place {
+                path,
+                anchor: anchor.as_deref(),
+            },
+            ctx,
+        )?,
         Step::Run { .. }
         | Step::OwnedDir { .. }
         | Step::OwnedFile { .. }
@@ -654,6 +722,21 @@ fn perform(step: &Step, ctx: &Ctx) -> Result<()> {
             remove(fs::remove_dir_all(path), path)
         }
         Step::Note { .. } => Ok(()),
+        Step::ClaudeMd { path, block, anchor } => claude_md::add(
+            claude_md::Place {
+                path,
+                anchor: anchor.as_deref(),
+            },
+            block,
+            ctx,
+        ),
+        Step::RemoveClaudeMd { path, anchor } => claude_md::remove(
+            claude_md::Place {
+                path,
+                anchor: anchor.as_deref(),
+            },
+            ctx,
+        ),
         Step::Run { .. }
         | Step::OwnedDir { .. }
         | Step::OwnedFile { .. }
@@ -699,6 +782,29 @@ fn rewrite_settings(
     let mut out = serde_json::to_string_pretty(&doc).map_err(|e| local(path.display(), e))?;
     out.push('\n');
     files::write_atomic(path, out.as_bytes(), mode).map_err(|e| local(path.display(), e))
+}
+
+/// Refuses, before any step runs, a plan whose instructions file has a Racking section with no
+/// end marker: the install would stop there half done, and rack never guesses where it ends.
+///
+/// # Errors
+///
+/// That file, or the file cannot be read.
+pub(crate) fn precheck(steps: &[Step], ctx: &Ctx) -> Result<()> {
+    for step in steps {
+        if matches!(step, Step::ClaudeMd { .. } | Step::RemoveClaudeMd { .. }) {
+            pending(step, ctx)?;
+        }
+    }
+    Ok(())
+}
+
+/// The Racking section a plan puts into an instructions file, for a dry run to show.
+pub(crate) fn planned_block(steps: &[Step]) -> Option<(&Path, &str)> {
+    steps.iter().find_map(|s| match s {
+        Step::ClaudeMd { path, block, .. } => Some((path.as_path(), block.as_str())),
+        _ => None,
+    })
 }
 
 /// Applies `steps` in order, printing one line each; the first failure stops it.

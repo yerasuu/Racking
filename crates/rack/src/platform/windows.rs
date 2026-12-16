@@ -89,6 +89,17 @@ pub fn set_owner(_path: &Path, _uid: u32, _gid: u32) -> io::Result<()> {
     ))
 }
 
+pub fn set_file_owner(_file: &File, _uid: u32, _gid: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "files have no owner uid on Windows",
+    ))
+}
+
+pub fn opened_dir_path(_dir: &File) -> Option<std::path::PathBuf> {
+    None
+}
+
 pub fn set_owner_and_mode(_path: &Path, _uid: u32, _gid: u32, _mode: u32) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

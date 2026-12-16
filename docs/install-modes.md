@@ -38,6 +38,8 @@ For the owner's walk-through of a first `full` install on a declared machine, se
 - `~/.local/bin/rack`, `~/.local/bin/racking-mcp` (Windows: `%LOCALAPPDATA%\Racking\bin`)
 - `~/.config/rack/`: `rack.conf` (the token), `policy.toml`, `mode.json`, `hooks/` (wake and stop-guard scripts), the audit log, spool, sessions, daemon files. Windows: `%APPDATA%\rack`.
 - `~/.claude/settings.json`: `SessionStart` and `Stop` hook entries added (a copy kept once as `settings.json.bak-racking`).
+- `~/.config/rack/agent-guide.md` (mode 600): the agent guide of this version, stamped with it on its first line.
+- `~/.claude/CLAUDE.md`: a Racking section between `<!-- racking:begin -->` and `<!-- racking:end -->` (about eight lines, pointing to `agent-guide.md`); the rest of the file is never changed. Not with `--no-claude-md`.
 - No system file. Root actions, if you use them, are yours: `/etc/sudoers.d/rack-NAME` from `rack root setup`.
 
 ### System
@@ -48,6 +50,8 @@ For the owner's walk-through of a first `full` install on a declared machine, se
 | `/etc/rack/policy.toml`, `rack.conf` | root:rack 640 | policy and token, when they exist |
 | `/etc/rack/mode.json`, `environments.toml` | root:root 644 | the mode; the declared machines |
 | `/etc/rack/worker-settings.json` | root:root 644 | the worker's Claude Code settings |
+| `/etc/rack/agent-guide.md` | root:root 644 | the agent guide the worker's instructions point to, stamped with the version; in the protected set |
+| `/var/lib/rack/home/.claude/CLAUDE.md` | rack-worker:rack, 600 when new | the worker's own global instructions, with a Racking section between `<!-- racking:begin -->` and `<!-- racking:end -->`; not with `--no-claude-md` |
 | `/etc/rack/install.toml` | root:root 644 | the install record, written last |
 | `/usr/local/bin/rack`, `racking-mcp` | root:root 755 | the programs |
 | `/var/lib/rack` | rack-worker:rack 750 | the worker's state |
@@ -160,6 +164,12 @@ sudo rack install --system --uninstall --purge
 ```
 
 `--uninstall` removes the sudoers file first, then the unit (`systemctl disable --now`), `install.toml`, `worker-settings.json` and the two programs. `/etc/rack` and your files in it stay. `--purge` also deletes `/var/lib/rack` (the worker's state and home) and the user `rack-worker` and group `rack`. After `--uninstall` the machine resolves as a user install again.
+
+### The global instructions and the agent guide
+
+Both installs add a short Racking section to Claude Code's global instructions (the user's `~/.claude/CLAUDE.md`; in a system install the worker's, never root's) and write the details file it points to, `agent-guide.md` in the owner's directory. Skip the section with `--no-claude-md`. Remove it with `--uninstall`, or by hand: delete the lines from `<!-- racking:begin -->` to `<!-- racking:end -->`.
+
+The details file is kept current. User install: `rack update` has the new binary rewrite it, and `rack daemon` (at start) and `rack install --user --verify` rewrite it whenever its version stamp is not the running version. System install: the file is root's, so the worker's daemon cannot rewrite it and only logs a line (`... is from rack A, this is rack B, and only root may rewrite it`); it is rewritten by `sudo rack install --system` (and its `--verify`, and `sudo rack guide --refresh`), which you run anyway after putting a new `rack` in place. Until then the worker reads the guide of the older version.
 
 ### Update
 

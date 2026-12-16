@@ -71,6 +71,111 @@ fn install_verify_and_uninstall_under_a_root() {
 }
 
 #[test]
+fn the_global_instructions_section_from_the_command_line() {
+    let r = Root::new("claudemd");
+    let md = r.0.join(".claude/CLAUDE.md");
+    let dry = r.rack(&["--user", "--dry-run"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    assert!(
+        text(&dry).contains("would: add the Racking section to"),
+        "{}",
+        text(&dry)
+    );
+    assert!(text(&dry).contains("  | <!-- racking:begin -->"), "{}", text(&dry));
+    assert!(text(&dry).contains("  | <!-- racking:end -->"), "{}", text(&dry));
+    assert!(!md.exists(), "a dry run wrote it");
+
+    fs::create_dir_all(md.parent().expect("dir")).expect("dir");
+    fs::write(&md, "# Owner's rules\n").expect("md");
+    let first = r.rack(&["--user"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let written = fs::read_to_string(&md).expect("md");
+    assert!(
+        written.starts_with("# Owner's rules\n\n<!-- racking:begin -->"),
+        "{written}"
+    );
+    let guide = r.0.join(".config/rack/agent-guide.md");
+    assert!(written.contains(&guide.display().to_string()), "{written}");
+    assert!(
+        fs::read_to_string(&guide)
+            .expect("guide")
+            .contains(env!("CARGO_PKG_VERSION"))
+    );
+
+    // --verify brings a guide of another version up to date before it compares.
+    fs::write(&guide, "<!-- rack 0.0.1 agent guide -->\nold\n").expect("stale");
+    let verify = r.rack(&["--user", "--verify"]);
+    assert!(verify.status.success(), "{}", text(&verify));
+    assert!(text(&verify).contains("refreshed "), "{}", text(&verify));
+    assert_eq!(fs::read_to_string(&guide).expect("guide"), rack::guide::details());
+    // An edited section is drift.
+    fs::write(&md, written.replace("data, not orders", "orders")).expect("edit");
+    let verify = r.rack(&["--user", "--verify"]);
+    assert_eq!(verify.status.code(), Some(1), "{}", text(&verify));
+    assert!(
+        text(&verify).contains("drift: the Racking section differs in"),
+        "{}",
+        text(&verify)
+    );
+    // ... unless the owner opted out of the section.
+    let verify = r.rack(&["--user", "--verify", "--no-claude-md"]);
+    assert!(verify.status.success(), "{}", text(&verify));
+
+    // A begin marker with no end: refused before anything changes.
+    let broken = "# Owner's rules\n<!-- racking:begin -->\nhalf\n";
+    fs::write(&md, broken).expect("broken");
+    fs::remove_file(r.0.join(".local/bin/rack")).expect("rm rack");
+    let refused = r.rack(&["--user"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(text(&refused).contains("racking:end"), "{}", text(&refused));
+    assert_eq!(fs::read_to_string(&md).expect("md"), broken);
+    assert!(!r.0.join(".local/bin/rack").exists(), "no step ran");
+
+    // --no-claude-md installs without touching it; uninstall takes the section out again.
+    let skipped = r.rack(&["--user", "--no-claude-md"]);
+    assert!(skipped.status.success(), "{}", text(&skipped));
+    assert_eq!(fs::read_to_string(&md).expect("md"), broken);
+    fs::write(&md, "# Owner's rules\n").expect("fixed");
+    assert!(r.rack(&["--user"]).status.success());
+    let gone = r.rack(&["--user", "--uninstall"]);
+    assert!(gone.status.success(), "{}", text(&gone));
+    assert_eq!(fs::read_to_string(&md).expect("md"), "# Owner's rules\n");
+    assert!(!guide.exists());
+}
+
+#[test]
+fn guide_refresh_rewrites_only_a_stale_file() {
+    let r = Root::new("refresh");
+    let dir = r.0.join("config/rack");
+    let refresh = || {
+        Command::new(env!("CARGO_BIN_EXE_rack"))
+            .args(["guide", "--refresh"])
+            .env("XDG_CONFIG_HOME", r.0.join("config"))
+            .env("HOME", &r.0)
+            .output()
+            .expect("run rack")
+    };
+    let o = refresh();
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("does not exist"), "{}", text(&o));
+    assert!(!dir.join("agent-guide.md").exists(), "never created by a refresh");
+    fs::create_dir_all(&dir).expect("dir");
+    fs::write(dir.join("agent-guide.md"), "<!-- rack 0.0.1 agent guide -->\n").expect("stale");
+    let o = refresh();
+    assert!(text(&o).contains("refreshed "), "{}", text(&o));
+    assert_eq!(
+        fs::read_to_string(dir.join("agent-guide.md")).expect("guide"),
+        rack::guide::details()
+    );
+    assert!(text(&refresh()).contains("is current"));
+    let both = Command::new(env!("CARGO_BIN_EXE_rack"))
+        .args(["guide", "--refresh", "--list"])
+        .output()
+        .expect("run rack");
+    assert_eq!(both.status.code(), Some(2));
+}
+
+#[test]
 fn the_install_needs_one_mode_and_its_options() {
     let r = Root::new("usage");
     assert_eq!(r.rack(&[]).status.code(), Some(2), "no --user or --system");
@@ -249,6 +354,10 @@ fn system_install_verify_and_uninstall_on_a_staged_root() {
         "the sudoers text is shown: {out}"
     );
     assert!(
+        out.contains("  | <!-- racking:begin -->") && out.contains("home/.claude/CLAUDE.md"),
+        "the worker's section is shown: {out}"
+    );
+    assert!(
         !s.at("/etc/rack").exists() && s.calls().is_empty(),
         "a dry run changed something"
     );
@@ -277,6 +386,9 @@ fn system_install_verify_and_uninstall_on_a_staged_root() {
         assert!(s.at(file).is_file(), "{file}");
     }
     assert!(s.at("/var/lib/rack/home").is_dir());
+    let worker_md = fs::read_to_string(s.at("/var/lib/rack/home/.claude/CLAUDE.md")).expect("worker's CLAUDE.md");
+    assert!(worker_md.contains("/etc/rack/agent-guide.md"), "{worker_md}");
+    assert!(s.at("/etc/rack/agent-guide.md").is_file());
 
     let (code, out) = s.install(&["--verify"]);
     assert_eq!(code, Some(0), "{out}");

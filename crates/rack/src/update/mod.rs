@@ -146,6 +146,7 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
     }
     result.map_err(|f| failed(&current, f))?;
     rack::outln!("rack updated {current} -> {}", release.version);
+    refresh_details(&exe);
     Ok(())
 }
 
@@ -260,8 +261,14 @@ fn version_line(version: &str) -> String {
 
 /// Runs `exe --version` with a deadline and reads the `rack X.Y.Z` it prints.
 fn reported_version(exe: &Path) -> std::result::Result<Version, String> {
+    parse_reported(&run_briefly(exe, &["--version"])?)
+}
+
+/// Runs `exe ARGS` with a deadline (`VERSION_TIMEOUT`) and returns the start of what it printed.
+fn run_briefly(exe: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    let what = args.join(" ");
     let mut child = Command::new(exe)
-        .arg("--version")
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -275,22 +282,36 @@ fn reported_version(exe: &Path) -> std::result::Result<Version, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("--version did not answer in {} s", VERSION_TIMEOUT.as_secs()));
+                return Err(format!("{what} did not answer in {} s", VERSION_TIMEOUT.as_secs()));
             }
             Err(e) => return Err(e.to_string()),
         }
     };
     if !status.success() {
-        return Err(format!("--version failed ({status})"));
+        return Err(format!("{what} failed ({status})"));
     }
     let mut out = String::new();
     if let Some(stdout) = child.stdout.take() {
         stdout
             .take(4096)
             .read_to_string(&mut out)
-            .map_err(|e| format!("--version output: {e}"))?;
+            .map_err(|e| format!("{what} output: {e}"))?;
     }
-    parse_reported(&out)
+    Ok(out)
+}
+
+/// After an update: the new binary rewrites the details file of the global instructions
+/// (`rack guide --refresh`), since only it holds the new text. A failure leaves the update done
+/// and says so; the next `rack daemon` start or `rack install --verify` tries again.
+fn refresh_details(exe: &Path) {
+    match run_briefly(exe, &["guide", "--refresh"]) {
+        Ok(out) => {
+            if let Some(line) = out.lines().next().filter(|l| !l.trim().is_empty()) {
+                rack::outln!("{line}");
+            }
+        }
+        Err(why) => rack::outln!("note: the agent guide was not refreshed ({why}); run `rack guide --refresh`"),
+    }
 }
 
 fn parse_reported(out: &str) -> std::result::Result<Version, String> {
