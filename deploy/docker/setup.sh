@@ -58,7 +58,9 @@ if [ "$action" = backup ]; then
   docker run --rm -v racking-data:/data:ro -v "$backup":/backup debian:bookworm-slim \
     tar czf "/backup/racking-data-$stamp.tgz" -C /data .
   if [ -e config/server.toml ]; then
-    ( umask 077; cp config/server.toml "$backup/server-$stamp.toml" )
+    # config/server.toml belongs to uid 10001 after setup: read it through a throwaway root container.
+    docker run --rm --user 0 -v "$PWD/config:/c:ro" -v "$backup":/backup debian:bookworm-slim \
+      sh -c "cp /c/server.toml /backup/server-$stamp.toml && chown $(id -u):$(id -g) /backup/server-$stamp.toml && chmod 600 /backup/server-$stamp.toml"
   fi
   echo "backup in $backup: racking-data-$stamp.tgz, server-$stamp.toml (holds the tokens: keep it private, off the SD card)"
   exit 0
@@ -131,7 +133,11 @@ else
   ( umask 077; printf 'RACKING_BIND_IP=%s\n' "$ip" >.env )
 fi
 
-run docker compose up -d --build
+# The container runs as uid 10001 and cannot read a 600 file owned by the host user: build first, then give
+# config/server.toml to that uid with a throwaway root container (no sudo needed), then start.
+run docker compose build
+run docker run --rm --user 0 --entrypoint chown -v "$PWD/config:/c" "$(docker compose config --images | head -n1)" 10001:10001 /c/server.toml
+run docker compose up -d
 
 if [ "$dry" = 0 ]; then
   echo -n "waiting for the server "

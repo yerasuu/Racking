@@ -72,7 +72,11 @@ else
   ( umask 077; printf 'RACKING_BIND_IP=%s\n' "$ip" >.env )
 fi
 
-run docker compose up -d --build
+# The container runs as uid 10001 and cannot read a 600 file owned by the host user: build first, then give
+# config/server.toml to that uid with a throwaway root container (no sudo needed), then start.
+run docker compose build
+run docker run --rm --user 0 --entrypoint chown -v "$PWD/config:/c" "$(docker compose config --images | head -n1)" 10001:10001 /c/server.toml
+run docker compose up -d
 
 if [ "$dry" = 0 ]; then
   echo -n "waiting for the server "

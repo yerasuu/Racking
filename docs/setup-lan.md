@@ -16,7 +16,7 @@ scripts/lan/server-docker.sh --ip 192.168.1.50 --dry-run     # the plan, nothing
 scripts/lan/server-docker.sh --ip 192.168.1.50
 ```
 
-It writes `config/server.toml` (mode 600, fresh tokens, never printed) and `.env` with `RACKING_BIND_IP`, builds the image on the Pi (slow the first time, arm64 native), starts it and waits for `GET /help`. Rerunning it is safe: an existing config is kept. Data lives in the `racking-data` volume; keep backups off the SD card ([deploy.md](deploy.md#backup)). Updating: `git pull && docker compose up -d --build`. To skip the compile on the Pi, use a cross-built bundle: [deploy/README.md](../deploy/README.md).
+It writes `config/server.toml` (mode 600, owned by the container uid 10001 so the server can read it; read it with `sudo`, fresh tokens, never printed) and `.env` with `RACKING_BIND_IP`, builds the image on the Pi (slow the first time, arm64 native), starts it and waits for `GET /help`. Rerunning it is safe: an existing config is kept. Data lives in the `racking-data` volume; keep backups off the SD card ([deploy.md](deploy.md#backup)). Updating: `git pull && docker compose up -d --build`. To skip the compile on the Pi, use a cross-built bundle: [deploy/README.md](../deploy/README.md).
 
 ## 2. This Linux PC becomes `main`
 
