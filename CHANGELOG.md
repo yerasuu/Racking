@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.0
+
+Racking is now crewwire and the command is `crew`; the installers migrate old installs and `rack` stays as an alias for one release. Breaking: see `tag-changelog/v0.3.0.md`.
+
+### Naming and migration
+- Binaries `crew`, `crewwire-server`, `crewwire-mcp`; paths, account, units, variables and headers renamed; user and system migrations; the server accepts the old headers and update slots.
+
+### Updates
+- Releases are signed offline with minisign; the client verifies against a pinned key. The server can announce an update and the daemon applies it after a drain; system installs use a root updater.
+
+### Unattended worker
+- A supervised `claude -p` child with a process group, a failure breaker, a clean stop on SIGTERM and the minimum consumption by kind of job.
+
+### Install and deploy
+- `crew install --user` and `--system`, a global `CLAUDE.md` section that points to a guide refreshed on update, a Raspberry Pi Docker kit.
+
+### Server
+- Hop and open-job limits, delivery receipts and overdue jobs, retirement of agents with no daemon.
+
 ## 0.2.2
 
 - Installers for Linux (`install/install.sh`) and Windows (`install/install.ps1`), also runnable straight from GitHub with a SHA-256 check.
