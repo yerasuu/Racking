@@ -22,6 +22,7 @@ use super::paths;
 use super::protected::{Access, Flavor, Protected};
 use super::{NoProfile, Policy, Problems, Profile, shell};
 
+pub mod attribution;
 mod background;
 mod settings;
 mod shape;

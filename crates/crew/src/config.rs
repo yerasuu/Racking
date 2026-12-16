@@ -115,6 +115,14 @@ pub struct ChildCaps {
     /// `model` for that job (level 2 of decision #124). Off by default: the sender's hint alone
     /// never spends more.
     pub allow_escalation: bool,
+    /// `turns.jsonl`, the record of the child's turns, is rotated at this size (task #126).
+    pub log_max_bytes: u64,
+    /// Rotated copies of `turns.jsonl` kept, 1 to `layout::TURNS_LOG_KEEP_MAX`.
+    pub log_keep: u32,
+    /// A turn's raw stream file stops growing at this size, with one `truncated` marker.
+    pub turn_stream_max_bytes: u64,
+    /// The stream files of this many latest turns are kept; older ones are deleted.
+    pub turn_streams_keep: u32,
 }
 
 /// The most launches per hour `launches_per_hour` allows, and what `unlimited` uses.
@@ -152,6 +160,10 @@ impl Default for ChildCaps {
             max_turns_task: 30,
             max_turns_reply: 8,
             allow_escalation: false,
+            log_max_bytes: 1 << 20,
+            log_keep: 4,
+            turn_stream_max_bytes: 2 << 20,
+            turn_streams_keep: 50,
         }
     }
 }
@@ -291,6 +303,14 @@ fn parse_daemon_settings(text: &str) -> std::result::Result<DaemonSettings, Stri
             "daemon.child.max_turns_task" => caps.max_turns_task = number(&key, value, 1, MAX_TURNS_MAX)?,
             "daemon.child.max_turns_reply" => caps.max_turns_reply = number(&key, value, 1, MAX_TURNS_MAX)?,
             "daemon.child.allow_escalation" => caps.allow_escalation = switch(value)?,
+            "daemon.child.log_max_bytes" => caps.log_max_bytes = number(&key, value, 64 * 1024, 64 << 20)?,
+            "daemon.child.log_keep" => {
+                caps.log_keep = number(&key, value, 1, u64::from(crate::layout::TURNS_LOG_KEEP_MAX))?;
+            }
+            "daemon.child.turn_stream_max_bytes" => {
+                caps.turn_stream_max_bytes = number(&key, value, 4096, 64 << 20)?;
+            }
+            "daemon.child.turn_streams_keep" => caps.turn_streams_keep = number(&key, value, 1, 1000)?,
             k if k.starts_with("daemon.child.") => return Err(format!("unknown key `{}` in [daemon.child]", &k[13..])),
             _ => {}
         }
@@ -354,9 +374,12 @@ fn usd(key: &str, value: &str) -> std::result::Result<f64, String> {
 /// sets it can tighten its own hook, never loosen it; `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
 /// (`CHILD_MAX_OUTPUT_TOKENS`), which bounds each response; and
 /// `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, which keeps `claude` from calls a job does not
-/// need (telemetry, error reports, update checks) (decision #124).
+/// need (telemetry, error reports, update checks) (decision #124). Two more name the turn the child
+/// is started for, `CREW_TURN` (`turn`, `t<N>`) and `CREW_JOBS` (`jobs`, its job ids joined by
+/// commas), so the hook's audit lines say which turn a call belongs to (task #126); they attribute
+/// only, and allow nothing.
 #[must_use]
-pub fn child_env() -> Vec<(&'static str, OsString)> {
+pub fn child_env(turn: &str, jobs: &str) -> Vec<(&'static str, OsString)> {
     [crate::platform::HOME_VAR, "PATH", "USER", "LANG", "CLAUDE_CONFIG_DIR"]
         .into_iter()
         .chain(crate::platform::CHILD_ENV_EXTRA.iter().copied())
@@ -365,6 +388,8 @@ pub fn child_env() -> Vec<(&'static str, OsString)> {
             (crate::policy::hook::UNATTENDED_VAR, OsString::from("1")),
             ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", OsString::from(CHILD_MAX_OUTPUT_TOKENS)),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", OsString::from("1")),
+            (crate::policy::hook::attribution::TURN_VAR, OsString::from(turn)),
+            (crate::policy::hook::attribution::JOBS_VAR, OsString::from(jobs)),
         ])
         .collect()
 }
@@ -533,7 +558,8 @@ mod tests {
             "[daemon]\nchild = true\n[daemon.child]\nmodel = \"sonnet\"\ntools = \"Bash, Read\"\n\
              launches_per_hour = 2\nturns_per_child = 3\nmax_turn_usd = 0.05\nmax_day_usd = 1\nack_secs = 60\n\
              failing_launches = 5\nunlimited = true\nmax_turns_task = 12\nmax_turns_reply = 3\n\
-             allow_escalation = true\n",
+             allow_escalation = true\nlog_max_bytes = 65536\nlog_keep = 20\nturn_stream_max_bytes = 4096\n\
+             turn_streams_keep = 3\n",
         )
         .expect("section");
         assert_eq!(s.child, ChildUse::Always);
@@ -552,6 +578,10 @@ mod tests {
                 max_turns_task: 12,
                 max_turns_reply: 3,
                 allow_escalation: true,
+                log_max_bytes: 65536,
+                log_keep: 20,
+                turn_stream_max_bytes: 4096,
+                turn_streams_keep: 3,
             }
         );
         assert_eq!(
@@ -580,6 +610,11 @@ mod tests {
             ("[daemon.child]\nfailing_launches = 0", "from 1 to 20"),
             ("[daemon.child]\nmax_turns_task = 0", "from 1 to 200"),
             ("[daemon.child]\nmax_turns_reply = 201", "from 1 to 200"),
+            ("[daemon.child]\nlog_keep = 0", "from 1 to 20"),
+            ("[daemon.child]\nlog_keep = 21", "from 1 to 20"),
+            ("[daemon.child]\nlog_max_bytes = 1", "from 65536 to 67108864"),
+            ("[daemon.child]\nturn_stream_max_bytes = 100", "from 4096 to 67108864"),
+            ("[daemon.child]\nturn_streams_keep = 0", "from 1 to 1000"),
             (
                 "[daemon.child]\nallow_escalation = yes",
                 "allow_escalation must be true or false",

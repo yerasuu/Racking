@@ -184,6 +184,7 @@ pub(super) fn overlay(files: &Files, n: Narrowing, now: u64) -> Result<Option<Na
         tool: None,
         mode: Some(to_mode.unwrap_or(done.was).as_str()),
         reason: &reason,
+        child: None,
     };
     // A narrowing goes ahead without its audit line, as the user install's does.
     if let Err(e) = files.audit(&entry) {

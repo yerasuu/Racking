@@ -45,6 +45,7 @@ mod handoff;
 mod notify;
 mod service;
 mod shutdown;
+pub mod status;
 
 pub use service::{EXIT_TEMPFAIL, EXIT_UPDATED, Failure, HTTP_TIMEOUT, supervised};
 
@@ -175,6 +176,26 @@ impl Daemon<'_> {
         if let Some(warning) = self.layout.sudoers_overgrant() {
             eprintln!("crew: daemon: {warning}");
         }
+        status::started(self.config_dir, self.record_mode(), journal::now());
+        let ran = self.serve();
+        if let Err(f) = &ran {
+            status::error(
+                self.config_dir,
+                self.record_mode(),
+                &f.error.to_string(),
+                journal::now(),
+            );
+        }
+        ran
+    }
+
+    /// The files the owner reads (`status`, the turn records): 640 in a system install.
+    fn record_mode(&self) -> u32 {
+        status::record_mode(self.layout)
+    }
+
+    /// `run` once the lock is held.
+    fn serve(&self) -> std::result::Result<Ended, Failure> {
         let shutdown = Shutdown::install();
         let mut service = service::Notify::from_env();
         let mut backoff = Backoff::new();
@@ -441,6 +462,7 @@ impl Daemon<'_> {
                 .worker_settings()
                 .map(|path| (path, self.layout.owner_writes().clone())),
             program: None,
+            record_mode: self.record_mode(),
         })))
     }
 
@@ -462,6 +484,12 @@ impl Daemon<'_> {
     fn pause(&self, e: &CrewError, backoff: &mut Backoff, outage: &mut Outage, shutdown: &Shutdown) -> bool {
         if outage.should_report(Instant::now()) {
             eprintln!("crew: daemon: {e}; retrying");
+            status::error(
+                self.config_dir,
+                self.record_mode(),
+                &format!("{e}; retrying"),
+                journal::now(),
+            );
         }
         let delay = backoff.next_delay();
         let until = Instant::now()

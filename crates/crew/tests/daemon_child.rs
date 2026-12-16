@@ -301,9 +301,16 @@ fn without_a_session_the_job_goes_to_the_child_as_ids_only_with_a_clean_environm
         "{child_env}"
     );
     assert!(!child_env.contains(WINDOWS), "{child_env}");
-    // The one CREW_ variable is the daemon's own marker for the hook, never one of its own.
-    let crew_vars: Vec<&str> = child_env.lines().filter(|l| l.contains("CREW_")).collect();
-    assert_eq!(crew_vars, ["CREW_UNATTENDED=1"], "{child_env}");
+    // The CREW_ variables are the daemon's own for the hook (its marker, and since task #126 the
+    // turn and its jobs), never one of the daemon's environment.
+    let mut crew_vars: Vec<&str> = child_env.lines().filter(|l| l.contains("CREW_")).collect();
+    crew_vars.sort_unstable();
+    let jobs_var = format!("CREW_JOBS={id}");
+    assert_eq!(
+        crew_vars,
+        [jobs_var.as_str(), "CREW_TURN=t1", "CREW_UNATTENDED=1"],
+        "{child_env}"
+    );
     let claude_vars: Vec<&str> = child_env.lines().filter(|l| l.starts_with("CLAUDE_CODE_")).collect();
     assert_eq!(
         claude_vars,
@@ -870,4 +877,156 @@ fn a_signal_ends_the_long_poll_at_once_and_says_stopping() {
         rest.push(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
     assert_eq!(rest.first().map(String::as_str), Some("STOPPING=1"), "{rest:?}");
+}
+
+/// `crew daemon --status` with no daemon, no server and no token: local files only.
+#[test]
+fn status_needs_no_server_or_token_on_an_idle_spool() {
+    let mut env = Env::new(OK_TURN, "");
+    if let Some(server) = env.server.take() {
+        server.stop();
+    }
+    let status = |args: &[&str]| {
+        let mut all = vec!["daemon"];
+        all.extend_from_slice(args);
+        let mut cmd = env.command(WINDOWS, &all);
+        cmd.env_remove("CREW_URL").env_remove("CREW_TOKEN");
+        cmd.output().expect("crew daemon --status")
+    };
+    let out = status(&["--status"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for line in [
+        "daemon: not running (no process holds the lock in ",
+        "mode: auto\n",
+        "spool: 0 pending, 0 handed off, 0 failed, 0 gave up; 0 launched, 0 skipped, 0 stopped (0 jobs in ",
+        "child: off (daemon_child false); launches 0 of 6 this hour; failing launches 0; last stop -\n",
+        "turns: none recorded\n",
+        "update: no attempt recorded\n",
+        "last error: none recorded\n",
+    ] {
+        assert!(text.contains(line), "{line:?} in {text}");
+    }
+    let out = status(&["--status", "--json"]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(v["daemon"]["alive"], false);
+    assert_eq!(v["spool"]["jobs"], 0);
+    assert_eq!(v["child"]["state"], "off");
+    assert_eq!(v["turns"], serde_json::json!([]));
+    assert_eq!(v["crew_version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        !env.config_dir().join("daemon-status.json").exists(),
+        "it writes nothing"
+    );
+    assert!(!env.config_dir().join("spool").exists(), "it writes nothing");
+    for bad in [&["--json"][..], &["--status", "--once"], &["--status", "--child"]] {
+        assert_eq!(status(bad).status.code(), Some(2), "{bad:?}");
+    }
+}
+
+/// Task #126 end to end: a turn of the child gets its id in the child's environment, a record in
+/// `turns.jsonl`, a stream file and one journal line; `crew daemon --status` shows it running, and
+/// afterwards the daemon stopped and the turn's record. No title or body anywhere.
+#[test]
+fn a_turn_is_recorded_and_status_shows_it_running_then_ended() {
+    let env = Env::new(&scripted_turn(), "daemon_child = true\n");
+    env.trust();
+    env.turn_script(
+        "sleep 4\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"crew show j1\"}}]}}'\n",
+    );
+    let mut daemon = env.spawn_daemon(&["--timeout", "14"], None);
+    let id = env.send_task("Secret title XYZZY");
+    let current = env.config_dir().join("daemon-turn.json");
+    let start = Instant::now();
+    while !current.exists() {
+        assert!(start.elapsed() < Duration::from_secs(30), "the turn never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let running: Value = serde_json::from_str(&env.ok(WINDOWS, &["daemon", "--status", "--json"])).expect("json");
+    assert_eq!(running["daemon"]["alive"], true, "{running}");
+    assert_eq!(running["daemon"]["pid"], daemon.id());
+    assert_eq!(running["daemon"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(running["child"]["state"], "running", "{running}");
+    assert_eq!(running["child"]["daemon_child"], "true");
+    assert_eq!(running["child"]["turn"]["turn"], "t1");
+    assert_eq!(running["child"]["turn"]["jobs"], serde_json::json!([id]));
+    let text = env.ok(WINDOWS, &["daemon", "--status"]);
+    assert!(
+        text.starts_with(&format!("daemon: running, pid {}, crew ", daemon.id())),
+        "{text}"
+    );
+    assert!(
+        text.contains("child: turn t1 running since ") && text.contains(&format!("jobs {id}, claude child ")),
+        "{text}"
+    );
+
+    let status = exit_within(&mut daemon, Duration::from_secs(40));
+    let err = env.read("daemon.err");
+    assert!(status.success(), "{err}");
+    assert!(
+        err.contains(&format!("turn t1 started: jobs {id} (claude child ")),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "turn t1 ended: jobs {id} stop ok cost 0.0010 USD tools 1 (Bash 1)"
+        )),
+        "{err}"
+    );
+    assert!(
+        env.read("env").contains("\nCREW_TURN=t1\n"),
+        "the child's environment names its turn"
+    );
+    let log = fs::read_to_string(env.config_dir().join("turns.jsonl")).expect("turns.jsonl");
+    let record: Value = serde_json::from_str(log.trim()).expect("one record");
+    assert_eq!(record["turn"], "t1");
+    assert_eq!(record["jobs"], serde_json::json!([id]));
+    assert_eq!(
+        (record["stop"].as_str(), record["tool_calls"].as_u64()),
+        (Some("ok"), Some(1))
+    );
+    assert_eq!(
+        record["pid"].as_u64().map(|p| p.to_string()),
+        Some(env.read("pid").trim().to_owned())
+    );
+    let stream = fs::read_to_string(env.config_dir().join("turns/t1.jsonl")).expect("stream");
+    assert!(
+        stream.contains("crew show j1") && stream.contains("\"type\":\"result\""),
+        "{stream}"
+    );
+    assert!(!current.exists(), "no turn runs any more");
+    let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(mode(&env.config_dir().join("turns.jsonl")), 0o600, "user install");
+    assert_eq!(mode(&env.config_dir().join("turns/t1.jsonl")), 0o600);
+
+    let text = env.ok(WINDOWS, &["daemon", "--status"]);
+    assert!(text.starts_with("daemon: not running"), "{text}");
+    assert!(
+        text.contains("child: idle (daemon_child true); launches 1 of 6 this hour"),
+        "{text}"
+    );
+    assert!(text.contains("last stop ok"), "{text}");
+    assert!(
+        text.contains("spool: 0 pending, 0 handed off, 0 failed, 0 gave up; 1 launched"),
+        "{text}"
+    );
+    assert!(
+        text.contains("turns (last 1, oldest first):\n  t1 ")
+            && text.contains(&format!(" jobs {id} stop ok cost 0.0010 USD tools 1 (Bash 1)\n")),
+        "{text}"
+    );
+    let json = env.ok(WINDOWS, &["daemon", "--status", "--json"]);
+    for (what, out) in [
+        ("status", &text),
+        ("json", &json),
+        ("turns.jsonl", &log),
+        ("stderr", &err),
+    ] {
+        assert!(
+            !out.contains("XYZZY") && !out.contains("secret body") && !out.contains(WINDOWS),
+            "{what} holds a title, body or token: {out}"
+        );
+    }
 }

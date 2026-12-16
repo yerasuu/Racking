@@ -351,6 +351,7 @@ impl Ctx<'_> {
             tool: None,
             mode: Some(mode.as_str()),
             reason,
+            child: None,
         };
         if let Err(e) = journal::audit(&journal::audit_path(self.config_dir), &entry) {
             eprintln!("crew: daemon: {e}");

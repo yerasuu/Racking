@@ -101,9 +101,23 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
     let opts = Opts::parse(
         args,
         &["spool", "timeout"],
-        &["once", "notify", "child", "trust-instructions"],
+        &["once", "notify", "child", "trust-instructions", "status", "json"],
     )?;
     opts.positionals(0, "no arguments besides options")?;
+    if opts.flag("status") {
+        let others = ["once", "notify", "child", "trust-instructions"]
+            .into_iter()
+            .any(|f| opts.flag(f));
+        if others || opts.value("timeout").is_some() {
+            return Err(CrewError::Usage(
+                "--status takes only --json and --spool DIR".to_owned(),
+            ));
+        }
+        return crate::daemon::status::show(layout, opts.value("spool"), opts.flag("json"));
+    }
+    if opts.flag("json") {
+        return Err(CrewError::Usage("--json goes with --status".to_owned()));
+    }
     if opts.flag("trust-instructions") {
         let others = ["once", "notify", "child"].into_iter().any(|f| opts.flag(f));
         if others || opts.value("spool").is_some() || opts.value("timeout").is_some() {

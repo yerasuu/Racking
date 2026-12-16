@@ -58,6 +58,18 @@ pub const CHILD_STATE_FILE: &str = "daemon-child.json";
 pub const CHILD_TRUST_FILE: &str = "daemon-instructions.json";
 pub const CHILD_SETTINGS_FILE: &str = "daemon-child-settings.json";
 pub const CHILD_RAN_MARKER: &str = "daemon-child.ran";
+/// The evidence of the daemon's unattended child (task #126): one JSON line per turn it ran
+/// (`TURNS_LOG`, rotated as `turns.jsonl.1` ... up to `TURNS_LOG_KEEP_MAX`), each turn's raw
+/// stream-json events (`TURNS_DIR/t<N>.jsonl`), and the turn running now (`CHILD_TURN_FILE`,
+/// which the hook reads to attribute its audit lines). Only `crew` writes them.
+pub const TURNS_LOG: &str = "turns.jsonl";
+pub const TURNS_DIR: &str = "turns";
+pub const CHILD_TURN_FILE: &str = "daemon-turn.json";
+/// The most rotated `TURNS_LOG` files `[daemon.child] log_keep` allows.
+pub const TURNS_LOG_KEEP_MAX: u32 = 20;
+/// The running daemon's pid, version and start time, and the last error it met, for
+/// `crew daemon --status`.
+pub const DAEMON_STATUS_FILE: &str = "daemon-status.json";
 /// The owner's minisign public key that updates must be signed with (decision #128), in the policy
 /// directory: the user's own (`crew update --set-key`), root's `/etc/crew/update.pub` in a system
 /// install. Pinned by hand, never fetched from the server.
@@ -853,11 +865,16 @@ impl Layout {
                 CHILD_RAN_MARKER,
                 UPDATE_STATE_FILE,
                 UPDATE_REQUEST_FILE,
+                TURNS_LOG,
+                TURNS_DIR,
+                CHILD_TURN_FILE,
+                DAEMON_STATUS_FILE,
             ]
             .iter()
             .map(|name| state.join(name)),
         );
         places.extend((1..=AUDIT_KEEP).map(|n| state.join(format!("{AUDIT_LOG}.{n}"))));
+        places.extend((1..=TURNS_LOG_KEEP_MAX).map(|n| state.join(format!("{TURNS_LOG}.{n}"))));
         places.sort();
         places.dedup();
         Ok(Some(SystemPlaces {
@@ -1315,6 +1332,27 @@ mod tests {
             assert_eq!(s.claude_dir.as_deref(), Some(Path::new("/tmp/claude")));
             assert_eq!(s.config_dir, Path::new("/etc/crew"));
             assert_eq!(s.policy_file, Path::new("/etc/crew/policy.toml"));
+            // The child's evidence (task #126): its tools may neither read nor edit the turn
+            // records, the raw streams or the current-turn file the hook trusts.
+            let p = protected::Protected::new(&s);
+            for (path, access) in [
+                ("/var/lib/crew/turns/t7.jsonl", protected::Access::Read),
+                ("/var/lib/crew/turns/t7.jsonl", protected::Access::Write),
+                ("/var/lib/crew/turns.jsonl", protected::Access::Write),
+                ("/var/lib/crew/turns.jsonl.4", protected::Access::Read),
+                ("/var/lib/crew/daemon-turn.json", protected::Access::Write),
+                ("/var/lib/crew/daemon-status.json", protected::Access::Write),
+            ] {
+                assert!(p.file(path, "/var/lib/crew/home/work", access).is_some(), "{path}");
+            }
+            for command in [
+                "cat /var/lib/crew/turns/t7.jsonl",
+                "rm /var/lib/crew/turns.jsonl",
+                "cd /var/lib/crew && cat daemon-turn.json",
+            ] {
+                assert!(p.bash(command, None).is_some(), "{command}");
+            }
+            assert!(p.search("/var/lib/crew/turns", "/var/lib/crew/home/work").is_some());
             let sys = s.system.expect("system places");
             assert_eq!(sys.sudo, Sudo::Actions);
             assert_eq!(sys.names, ["limits.json"]);
@@ -1326,6 +1364,12 @@ mod tests {
                 "/var/lib/crew/policy-active.json",
                 "/var/lib/crew/spool",
                 "/var/lib/crew/sessions",
+                "/var/lib/crew/turns.jsonl",
+                "/var/lib/crew/turns.jsonl.1",
+                "/var/lib/crew/turns.jsonl.20",
+                "/var/lib/crew/turns",
+                "/var/lib/crew/daemon-turn.json",
+                "/var/lib/crew/daemon-status.json",
             ] {
                 assert!(sys.places.contains(&PathBuf::from(place)), "{place}");
             }

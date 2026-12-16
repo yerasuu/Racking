@@ -545,11 +545,20 @@ The child runs `claude` from the `PATH` the system unit gives the daemon. Your o
   ```text
   crew: daemon: JOB stored and confirmed
   crew: daemon: started claude child PID in /var/lib/crew/home/work (model haiku, launch 1 of 2 this hour)
+  crew: daemon: turn t1 started: jobs JOB (claude child PID)
   crew: daemon: claude child PID finished turn 1 of 2, 0.0... USD
+  crew: daemon: turn t1 ended: jobs JOB stop ok cost 0.0... USD tools N (Bash N)
   ```
 
   On main, `crew show JOB` shows a result (`ok`) and a `delivery:` line with `delivered`, `handed off ... via launch` and `read`.
 - **On mismatch**: copy the journal and `sudo ls -la /var/lib/crew/spool/*/`. A `JOB.attempts.json` there carries the error code (`no_workdir`, `instructions_changed`, `settings_changed`, `launch_error`...). Look the code up in `crew help daemon`.
+
+### 6.4b Read the evidence of the turn
+
+- **Run** (rtx, as root): `sudo crew daemon --status`, then `sudo tail -n 1 /var/lib/crew/turns.jsonl` and `sudo ls -la /var/lib/crew/turns/ /var/lib/crew/turns.jsonl`.
+- **Expect**: `--status` prints `daemon: running (pid ..., version ...)`, the spool's counts, `child: idle` or `running` with `launches 1 of 2 this hour`, and under `turns (last 1, oldest first):` the line `t1 ... jobs JOB stop ok cost 0.0... tools N (...)`; it needs neither the server nor the token, and exit 0. The last line of `turns.jsonl` is JSON with `turn` `t1`, the child's `pid`, `started`/`ended` in UTC, `jobs` `["JOB"]`, `model`, `max_turns`, `stop` `ok`, `cost_usd`, `tool_calls` and `tools` by name, and the exit; no title or body of the job. `turns/t1.jsonl` is the raw stream (it may quote the job: do not paste it into a report). Both files are `crew-worker:crew`, mode `640`. In `sudo tail /var/lib/crew/policy-audit.log`, the lines of the turn's tool calls carry `"turn":"t1"`, `"jobs":["JOB"]` and, for Bash, a 12-digit `command_sha256`.
+- **Trust**: these files are the worker's. The hook keeps the worker's agent from reading or editing them, but the worker's uid could rewrite them from outside the hook (and under `--sudo full`); read them as the worker's account, not as root's own record.
+- **On mismatch**: copy the `--status` output and the journal.
 
 ### 6.5 Watch the caps
 
@@ -561,7 +570,8 @@ The child runs `claude` from the `PATH` the system unit gives the daemon. Your o
 
 The daemon pauses when a `result` looks like the usage or rate limit (`crates/crew/src/daemon/child/limit.rs`). The real text has never been seen, so the match is a guess that errs towards pausing. Do not try to reach the limit on purpose. If you reach it anyway, during this test or later, while rtx is installed:
 
-- **What the daemon leaves**: the journal shows only `crew: daemon: claude child PID finished turn N of M, ..., with an error`, then `crew: daemon: no claude child launches until UNIX_SECONDS (unix seconds): the subscription's usage or rate limit` (when the guess matched), and `daemon-child.json` records the pause. **The text itself is in no file or log:** the daemon reads the child's stdout and does not keep it, and it discards the child's stderr.
+- **What the daemon leaves**: the journal shows only `crew: daemon: claude child PID finished turn N of M, ..., with an error`, then `crew: daemon: no claude child launches until UNIX_SECONDS (unix seconds): the subscription's usage or rate limit` (when the guess matched), and `daemon-child.json` records the pause. The `result` line itself is in the turn's raw stream, `/var/lib/crew/turns/t<N>.jsonl` (the turn is in the journal's `turn tN ended` line; only the last 50 streams are kept, so copy it soon), and nowhere else; the child's stderr is discarded.
+- **Copy it**: `sudo cp /var/lib/crew/turns/tN.jsonl /tmp/rtx-limit-turn.jsonl` (attach it with the rest, and remove it with them).
 - **Capture it** while the limit is still in force, with the same login and the same output format as the child:
 
   ```sh

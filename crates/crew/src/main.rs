@@ -79,13 +79,15 @@ Config: CREW_URL and CREW_TOKEN, or CREW_CONFIG=FILE, or the default file
                                                  experimental: like watch, but each batch goes into a
                                                  Claude Code session's inbox socket and wakes it
   crew daemon [--spool DIR] [--once] [--timeout SECS] [--notify] [--child] | --trust-instructions
+            | --status [--json] [--spool DIR]
                                                  per machine, user level: store every job sent to this
                                                  agent in a local spool, confirm its delivery and hand
                                                  it to a registered session or (--child, daemon_child)
                                                  its own claude child; --notify: a desktop notification
                                                  per overdue job; run by a service manager.
                                                  --trust-instructions: the owner pins the worker
-                                                 folder's CLAUDE.md and kin for the child
+                                                 folder's CLAUDE.md and kin for the child; --status:
+                                                 read-only report of the daemon, spool, child, turns
   crew session register|unregister [--pid PID]   from Claude Code SessionStart/SessionEnd hooks: add or
                                                  remove this session in the registry crew daemon uses
   crew show JOB
@@ -405,7 +407,9 @@ fn migrates_first(args: &[String]) -> bool {
         return false;
     };
     match command.as_str() {
-        "version" | "--version" | "-V" | "daemon" | "whoami" => true,
+        "version" | "--version" | "-V" | "whoami" => true,
+        // `--status` only reads.
+        "daemon" => !rest.iter().any(|a| a == "--status"),
         "install" => {
             let has = |flag: &str| rest.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")));
             has("--user")
@@ -441,6 +445,8 @@ fn root_refusal(layout: &Layout, command: &str, rest: &[String]) -> Option<CrewE
         "join" => rest
             .iter()
             .any(|a| a == "--config-dir" || a.starts_with("--config-dir=")),
+        // Reads the worker's files (never through a link) and writes nothing.
+        "daemon" => rest.iter().any(|a| a == "--status"),
         _ => false,
     };
     (!allowed).then(|| {
@@ -448,7 +454,7 @@ fn root_refusal(layout: &Layout, command: &str, rest: &[String]) -> Option<CrewE
             "`crew {command}` does not run as root in a system install: it would write into the worker's state \
              directory, which the worker can fill with links. Root runs only the owner's commands (mode, policy \
              init|check|show|settings, root list|show|setup, install, join --config-dir DIR, update --check, \
-             root-update, whoami, guide, help, version); run the rest as the worker: sudo -u crew-worker crew \
+             root-update, daemon --status, whoami, guide, help, version); run the rest as the worker: sudo -u crew-worker crew \
              {command} ..."
         ))
     })

@@ -162,12 +162,27 @@ pub struct Entry<'a> {
     /// do not depend on it.
     pub mode: Option<&'a str>,
     pub reason: &'a str,
+    /// Set only on the hook's lines for the daemon's unattended child: which turn and jobs the call
+    /// belongs to, and for Bash a short hash of the command (`Attribution`).
+    pub child: Option<&'a Attribution>,
+}
+
+/// What ties a hook line of the unattended child to the daemon's turn record (`turns.jsonl`) and
+/// the turn's raw stream: the turn id, its job ids, and for Bash the first 12 hex digits of the
+/// SHA-256 of the command text, so a line can be matched to a `tool_use` of the stream without the
+/// log holding the command itself. Ids and a hash only, never content.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Attribution {
+    pub turn: Option<String>,
+    /// Comma-separated job ids.
+    pub jobs: Option<String>,
+    pub command_sha256: Option<String>,
 }
 
 impl Entry<'_> {
     fn json(&self, at: u64) -> Value {
         let reason: String = self.reason.chars().take(REASON_MAX).collect();
-        json!({
+        let mut line = json!({
             "at": at,
             "source": self.source,
             "decision": self.decision,
@@ -178,7 +193,15 @@ impl Entry<'_> {
             "tool": self.tool,
             "mode": self.mode,
             "reason": reason,
-        })
+        });
+        if let Some(a) = self.child {
+            line["turn"] = json!(a.turn);
+            line["jobs"] = json!(a.jobs);
+            if let Some(hash) = &a.command_sha256 {
+                line["command_sha256"] = json!(hash);
+            }
+        }
+        line
     }
 }
 
@@ -283,28 +306,43 @@ pub fn audit_root(path: &Path, entry: &RootEntry) -> Result<(), String> {
 }
 
 fn append(path: &Path, value: &Value) -> Result<(), String> {
-    let line = format!("{value}\n");
-    let write = || -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        if fs::metadata(path).is_ok_and(|m| m.len() >= AUDIT_MAX_BYTES) {
-            rotate(path)?;
-        }
-        let mut f: File = private(OpenOptions::new().append(true).create(true)).open(path)?;
-        f.write_all(line.as_bytes())
-    };
-    write().map_err(|e| format!("cannot write the audit log {}: {e}", path.display()))
+    append_bounded(path, value, AUDIT_MAX_BYTES, AUDIT_KEEP, 0o600)
+        .map_err(|e| format!("cannot write the audit log {}: {e}", path.display()))
 }
 
-fn rotated(path: &Path, n: u32) -> PathBuf {
+/// Appends `value` as one JSON line to the log at `path`, rotating it first once it reached
+/// `max_bytes` (`path.1` the newest of `keep` old files, the oldest dropped), the audit log's way.
+/// A new file is created private, then given `mode` (Unix permission bits; nothing on Windows),
+/// so a reader the mode allows can read it and nobody else ever could.
+///
+/// # Errors
+///
+/// The log could not be rotated or written.
+pub fn append_bounded(path: &Path, value: &Value, max_bytes: u64, keep: u32, mode: u32) -> std::io::Result<()> {
+    let line = format!("{value}\n");
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    if fs::metadata(path).is_ok_and(|m| m.len() >= max_bytes) {
+        rotate(path, keep.max(1))?;
+    }
+    let mut f: File = private(OpenOptions::new().append(true).create(true)).open(path)?;
+    if mode != 0o600 {
+        crate::platform::set_file_mode(&f, mode)?;
+    }
+    f.write_all(line.as_bytes())
+}
+
+/// `path.N`: the Nth newest rotated copy of a log.
+#[must_use]
+pub fn rotated(path: &Path, n: u32) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".{n}"));
     PathBuf::from(name)
 }
 
-fn rotate(path: &Path) -> std::io::Result<()> {
-    for n in (1..AUDIT_KEEP).rev() {
+fn rotate(path: &Path, keep: u32) -> std::io::Result<()> {
+    for n in (1..keep).rev() {
         let from = rotated(path, n);
         if from.exists() {
             fs::rename(&from, rotated(path, n + 1))?;
@@ -377,6 +415,7 @@ mod tests {
             tool: None,
             mode: None,
             reason,
+            child: None,
         }
     }
 
@@ -402,6 +441,48 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(fs::metadata(&log).expect("log").permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    /// The turn records' log: its own size and count, and the mode the layout asks for.
+    #[test]
+    fn bounded_logs_rotate_by_their_own_limits_and_take_their_mode() {
+        let f = Fixture::new("bounded");
+        let log = f.conf.join("turns.jsonl");
+        for n in 0..10 {
+            append_bounded(&log, &json!({"turn": format!("t{n}")}), 40, 2, 0o640).expect("append");
+        }
+        assert!(rotated(&log, 2).exists() && !rotated(&log, 3).exists());
+        assert!(fs::read_to_string(&log).expect("log").contains("t9"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&log).expect("log").permissions().mode() & 0o777, 0o640);
+        }
+    }
+
+    /// A line of the unattended child carries its turn, jobs and command hash; others do not.
+    #[test]
+    fn only_the_child_s_lines_carry_attribution() {
+        let a = Attribution {
+            turn: Some("t3".to_owned()),
+            jobs: Some("j7".to_owned()),
+            command_sha256: Some("0123456789ab".to_owned()),
+        };
+        let line = Entry {
+            child: Some(&a),
+            ..entry("x")
+        }
+        .json(1);
+        assert_eq!(
+            (
+                line["turn"].as_str(),
+                line["jobs"].as_str(),
+                line["command_sha256"].as_str()
+            ),
+            (Some("t3"), Some("j7"), Some("0123456789ab"))
+        );
+        let plain = entry("x").json(1);
+        assert!(plain.get("turn").is_none() && plain.get("command_sha256").is_none());
     }
 
     #[test]

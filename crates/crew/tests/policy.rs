@@ -55,6 +55,10 @@ impl Env {
     }
 
     fn crew(&self, agent: &str, args: &[&str], stdin: &str) -> Output {
+        self.crew_with(agent, args, stdin, &[])
+    }
+
+    fn crew_with(&self, agent: &str, args: &[&str], stdin: &str, vars: &[(&str, &str)]) -> Output {
         let token = if agent == "linux" { LINUX } else { WINDOWS };
         let mut child = Command::new(env!("CARGO_BIN_EXE_crew"))
             .args([
@@ -69,6 +73,10 @@ impl Env {
             .env_remove("CREW_CONFIG")
             .env_remove("CREW_POLICY")
             .env_remove("APPDATA")
+            .env_remove("CREW_UNATTENDED")
+            .env_remove("CREW_TURN")
+            .env_remove("CREW_JOBS")
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -871,4 +879,68 @@ fn main_tightens_a_worker_through_a_job_and_nothing_else_does() {
     let brake = brake.split_whitespace().next().expect("id").to_owned();
     env.ok("windows", &["mode", "limit", "apply", &brake]);
     assert!(env.ok("windows", &["mode", "show"]).contains("mode: off"));
+}
+
+/// Task #126: the hook's lines for the daemon's unattended child carry the turn, its jobs and, for
+/// Bash, a short hash of the command, never the command; the current-turn file of the same child
+/// names a later turn; a session's lines carry none of it.
+#[test]
+fn the_unattended_child_s_audit_lines_name_its_turn_jobs_and_command_hash() {
+    let env = Env::new();
+    let work = env.work("windows");
+    fs::create_dir_all(&work).expect("work");
+    let child = [("CREW_UNATTENDED", "1"), ("CREW_TURN", "t3"), ("CREW_JOBS", "j7,j8")];
+    let hook = |input: &Value, vars: &[(&str, &str)]| -> Value {
+        let out = env.crew_with("windows", &["policy", "hook"], &input.to_string(), vars);
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).expect("json")
+    };
+    let command = "ls -la secret-dir | wc -l";
+    let ls = pre_tool_use(&work, "Bash", json!({"command": command}));
+    assert_eq!(decision(&hook(&ls, &child)), "allow");
+    let bg = pre_tool_use(&work, "Bash", json!({"command": "sleep 60 &"}));
+    assert_eq!(decision(&hook(&bg, &child)), "deny");
+    let read = pre_tool_use(&work, "Read", json!({"file_path": work.join("notes.txt")}));
+    assert_eq!(decision(&hook(&read, &child)), "allow");
+    // The same child's later turn, from the daemon's current-turn file.
+    fs::write(
+        env.config_dir("windows").join("daemon-turn.json"),
+        json!({"first": "t3", "turn": "t5", "jobs": ["j9"], "pid": 1, "started": 0}).to_string(),
+    )
+    .expect("current turn");
+    assert_eq!(decision(&hook(&read, &child)), "allow");
+    // A session: no attribution at all.
+    assert_eq!(decision(&hook(&read, &[])), "allow");
+
+    let audit = env.audit("windows");
+    let hooks: Vec<&Value> = audit.iter().filter(|e| e["source"] == "hook").collect();
+    assert_eq!(hooks.len(), 5, "{audit:?}");
+    let hash = crew::policy::hook::attribution::short_sha256(command);
+    assert_eq!(
+        (
+            hooks[0]["decision"].as_str(),
+            hooks[0]["turn"].as_str(),
+            hooks[0]["jobs"].as_str(),
+            hooks[0]["command_sha256"].as_str()
+        ),
+        (Some("allow"), Some("t3"), Some("j7,j8"), Some(hash.as_str()))
+    );
+    assert_eq!(hooks[1]["decision"], "deny");
+    assert_eq!(hooks[1]["turn"], "t3");
+    assert_eq!(
+        hooks[1]["command_sha256"].as_str(),
+        Some(crew::policy::hook::attribution::short_sha256("sleep 60 &").as_str())
+    );
+    assert!(hooks[2]["command_sha256"].is_null(), "Read has no command");
+    assert_eq!(
+        (hooks[3]["turn"].as_str(), hooks[3]["jobs"].as_str()),
+        (Some("t5"), Some("j9"))
+    );
+    assert!(
+        hooks[4].get("turn").is_none() && hooks[4].get("jobs").is_none(),
+        "{}",
+        hooks[4]
+    );
+    let text = fs::read_to_string(env.config_dir("windows").join("policy-audit.log")).expect("log");
+    assert!(!text.contains("secret-dir"), "never the command: {text}");
 }

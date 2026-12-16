@@ -655,6 +655,29 @@ pub(super) mod tests {
         }
     }
 
+    /// The daemon's evidence of its child (task #126) lies in the config directory of the user
+    /// install, which the protected set covers whole: the child's tools can neither read nor edit
+    /// the turn records, the raw streams or the current-turn file.
+    #[test]
+    fn the_turn_records_are_protected_in_the_user_install() {
+        let f = Fixture::new("protected-turns");
+        let p = unix(&f);
+        let conf = f.conf.display().to_string();
+        for name in [
+            "turns/t3.jsonl",
+            "turns.jsonl",
+            "turns.jsonl.2",
+            "daemon-turn.json",
+            "daemon-status.json",
+        ] {
+            let path = format!("{conf}/{name}");
+            assert!(p.file(&path, &cwd(&f), Access::Read).is_some(), "read {path}");
+            assert!(p.file(&path, &cwd(&f), Access::Write).is_some(), "write {path}");
+            assert!(p.bash(&format!("cat {path}"), None).is_some(), "cat {path}");
+        }
+        assert!(p.search(&format!("{conf}/turns"), &cwd(&f)).is_some());
+    }
+
     /// The same calls on a user install and on a system install with each grant: the user set
     /// stays as it was, the system adds its places, and only `full` lets an ordinary `sudo` pass.
     #[test]

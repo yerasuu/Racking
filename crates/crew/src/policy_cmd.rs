@@ -312,6 +312,7 @@ pub fn decide(layout: &Layout, job: &str, accept: bool, connect: impl FnOnce() -
         tool: None,
         mode: Some(effective.mode.as_str()),
         reason: "",
+        child: None,
     };
     let deny = |entry: &Entry, reason: &str| -> Result<()> {
         crew::outln!("deny reason={reason}");
@@ -449,6 +450,7 @@ pub fn release(layout: &Layout) -> Result<()> {
         tool: None,
         mode: None,
         reason: "released by crew policy release",
+        child: None,
     };
     if let Err(e) = files.audit(&entry) {
         eprintln!("crew: {e}");
@@ -513,6 +515,7 @@ fn judge_hook(layout: &Layout, stdin: &str) -> Verdict {
     let located = Files::locate(layout);
     let exe = std::env::current_exe().ok();
     let exe = exe.as_deref().and_then(Path::to_str);
+    let unattended = hook::unattended(std::env::var_os(hook::UNATTENDED_VAR).as_deref());
     let (verdict, tool, active, files, mode) = match &located {
         Ok(f) => {
             // Read on every call, so `crew mode set` takes effect without restarting Claude Code.
@@ -545,7 +548,7 @@ fn judge_hook(layout: &Layout, stdin: &str) -> Verdict {
             )
             .with_limits(effective.mode, &effective.limits, FLAVOR);
             // Only ever one more layer: the variable cannot loosen anything.
-            let layers = if hook::unattended(std::env::var_os(hook::UNATTENDED_VAR).as_deref()) {
+            let layers = if unattended {
                 layers.with(Restriction::Unattended)
             } else {
                 layers
@@ -570,6 +573,15 @@ fn judge_hook(layout: &Layout, stdin: &str) -> Verdict {
     match (files, &verdict) {
         (_, Verdict::Abstain) | (None, _) => verdict,
         (Some(f), _) => {
+            // The daemon's child: which of its turns and jobs this call belongs to (task #126).
+            let child = unattended.then(|| {
+                hook::attribution::attribution(
+                    std::env::var_os(hook::attribution::TURN_VAR).as_deref(),
+                    std::env::var_os(hook::attribution::JOBS_VAR).as_deref(),
+                    &f.dir.join(crew::layout::CHILD_TURN_FILE),
+                    stdin,
+                )
+            });
             let entry = Entry {
                 source: "hook",
                 decision: verdict.name(),
@@ -580,6 +592,7 @@ fn judge_hook(layout: &Layout, stdin: &str) -> Verdict {
                 tool: tool.as_deref(),
                 mode: mode.map(Mode::as_str),
                 reason: verdict.reason(),
+                child: child.as_ref(),
             };
             match f.audit(&entry) {
                 Ok(()) => verdict,

@@ -368,7 +368,8 @@ fn in_mode_off_it_confirms_and_reports_held_and_nothing_else() {
         "not read, not accepted"
     );
     let mut config = names(&env.config_dir());
-    config.retain(|n| n != "mode.json" && n != "daemon.lock" && n != "spool");
+    // daemon-status.json is the daemon's own start record for `crew daemon --status` (task #126), like the lock.
+    config.retain(|n| n != "mode.json" && n != "daemon.lock" && n != "daemon-status.json" && n != "spool");
     assert!(config.is_empty(), "it wrote nothing else: {config:?}");
 }
 

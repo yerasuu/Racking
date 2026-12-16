@@ -384,6 +384,7 @@ fn apply(files: &Files, lock: &StoreLock, change: Change, under_claude: Option<S
         tool: None,
         mode: Some(change.stored.mode.as_str()),
         reason: &change.reason,
+        child: None,
     };
     if let Err(e) = files.audit(&entry) {
         if change.raises {
