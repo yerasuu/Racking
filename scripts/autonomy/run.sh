@@ -38,7 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-"$BIN/crew" --version | grep -q '^crew 0\.2\.0' || {
+"$BIN/crew" --version | grep '^crew 0\.2\.0' >/dev/null || {
   echo "build this branch first: cargo build --release --locked" >&2
   exit 2
 }

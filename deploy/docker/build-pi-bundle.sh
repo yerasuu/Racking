@@ -40,14 +40,14 @@ fi
 
 command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null \
   || { echo "cargo-zigbuild and zig are needed (docs/building-windows.md)" >&2; exit 1; }
-rustup target list --installed 2>/dev/null | grep -qx "$target" \
+rustup target list --installed 2>/dev/null | grep -x "$target" >/dev/null \
   || { echo "rustup target $target is not installed: rustup target add $target" >&2; exit 1; }
 cargo zigbuild --release --locked --target "$target.2.28" -p crewwire-server
 
 # Through zig and glibc 2.28 the loader is the system one; a Nix loader would not exist in the container.
-readelf -h "$bin" | grep -q 'Machine:.*AArch64' || { echo "$bin is not an aarch64 ELF" >&2; exit 1; }
-file "$bin" | grep -q 'ARM aarch64' || { echo "file does not report ARM aarch64 for $bin" >&2; exit 1; }
-readelf -l "$bin" | grep -q 'interpreter: /lib/ld-linux-aarch64.so.1' \
+readelf -h "$bin" | grep 'Machine:.*AArch64' >/dev/null || { echo "$bin is not an aarch64 ELF" >&2; exit 1; }
+file "$bin" | grep 'ARM aarch64' >/dev/null || { echo "file does not report ARM aarch64 for $bin" >&2; exit 1; }
+readelf -l "$bin" | grep 'interpreter: /lib/ld-linux-aarch64.so.1' >/dev/null \
   || { echo "$bin does not use /lib/ld-linux-aarch64.so.1" >&2; exit 1; }
 maxglibc=$(readelf -V "$bin" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -V | tail -n1)
 [ -z "$maxglibc" ] || [ "$(printf '%s\n2.28\n' "$maxglibc" | sort -V | tail -n1)" = 2.28 ] \

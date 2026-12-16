@@ -131,7 +131,7 @@ fi
 
 if [ -e config/server.toml ]; then
   echo "config/server.toml exists: left as it is"
-  if [ "$dry" = 0 ] && ! read_conf 2>/dev/null | grep -Eq '^role *= *"main"'; then
+  if [ "$dry" = 0 ] && ! read_conf 2>/dev/null | grep -E '^role *= *"main"' >/dev/null; then
     echo "note: it has no agent with role = \"main\". Add one by hand, with a token from \`openssl rand -hex 32\`:"
     echo "  [agents.$main]"
     echo "  token = \"...\""

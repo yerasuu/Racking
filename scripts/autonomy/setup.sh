@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Setup for run.sh (sourced): a throwaway server, boss from the config file,
 # w1 and w2 through the real pairing flow, w1's local policy and the
 # --settings file of w1's Claude Code session.

@@ -95,8 +95,11 @@ case $ROOT in
   /tmp/crewwire-modes.??????) [ -d "$ROOT" ] || exit 2 ;;
   *) echo "mktemp gave '$ROOT', not /tmp/crewwire-modes.XXXXXX: stopping" >&2; exit 2 ;;
 esac
+# shellcheck disable=SC2034  # these three are read by lib.sh and scenarios.sh, sourced below
 SESSION_WHO=""
+# shellcheck disable=SC2034
 SESSION_PID=""
+# shellcheck disable=SC2034
 URL="http://127.0.0.1:9"
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Helpers for run.sh (sourced, not run). Everything lives under $ROOT, made by
 # run.sh with mktemp -d, so nothing here reads or writes the owner's real
 # ~/.config/crew, ~/.claude settings or real crewwire-server.

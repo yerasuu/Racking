@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Scenarios for run.sh (sourced). Each has a `hook` part, which feeds `crew policy hook` the
 # PreToolUse JSON Claude Code sends and makes no Claude call (CI can run it), and a `live` part,
 # which runs a real `claude -p --model haiku` worker with the settings of `crew policy settings`.

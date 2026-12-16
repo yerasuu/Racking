@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Scenarios for run.sh (sourced). Each one writes its evidence to
 # $ROOT/evidence/<letter>.txt and one PASS/FAIL line via verdict.
 
