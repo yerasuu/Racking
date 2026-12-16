@@ -47,7 +47,7 @@ scripts/sign-release.sh X.Y.Z --pub crewwire.pub --dry-run     # checks SHA256SU
 scripts/sign-release.sh X.Y.Z --pub crewwire.pub               # signs every binary, verifies every signature
 ```
 
-Options: `--dir DIR` (default `./release-X.Y.Z`), `--key FILE` (default `~/.minisign/crewwire.key`), `--pub FILE` (default `./crewwire.pub`). The script first runs `sha256sum --check` on `SHA256SUMS` and aborts on any mismatch, then runs `minisign -S -l -m FILE -s KEY -x FILE.minisig -t "crewwire X.Y.Z TARGET NAME"` for each binary (minisign prompts for the password), then `minisign -Vm` against the public key, and prints the publish commands. Archives are not signed.
+Options: `--dir DIR` (default `./release-X.Y.Z`), `--key FILE` (default `~/.minisign/crewwire.key`), `--pub FILE` (default `./crewwire.pub`). The script first runs `sha256sum --check` on `SHA256SUMS` and aborts on any mismatch, then runs `minisign -S -l -m FILE -s KEY -x FILE.minisig -t "crewwire X.Y.Z TARGET NAME"` for each binary (the password is asked once; the script signs with a temporary unencrypted copy of the key in RAM, shredded on exit), then `minisign -Vm` against the public key, and prints the publish commands. Archives are not signed.
 
 Note what the checksum step proves: that the files you downloaded are the ones the release holds. It does not prove CI built them from the tagged source. Build provenance attestation is not wired yet (a TODO in `release.yml`: it needs a pinned action). For a stronger check, rebuild one binary with `scripts/build.sh` and compare hashes, which is only reproducible on the same toolchain.
 

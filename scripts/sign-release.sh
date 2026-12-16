@@ -6,13 +6,13 @@
 # VERSION      X.Y.Z (a leading v is accepted)
 # --dir DIR    the downloaded release assets (default ./release-VERSION; `gh release download vX.Y.Z -D DIR`)
 # --key FILE   minisign secret key (default ~/.minisign/crewwire.key, or the older ~/.minisign/racking.key when only
-#              that one exists); minisign asks for its password itself
+#              that one exists); the password is asked once, see below
 # --pub FILE   minisign public key to verify each signature against (default ./crewwire.pub, or ./racking.pub)
 # --dry-run    check SHA256SUMS and print what would be signed and published; sign nothing, run nothing
 # --publish    after signing and verifying everything, run each `crew publish` (stops on the first failure)
 # Steps: SHA256SUMS is verified first (any mismatch aborts), every binary NAME-TARGET[.exe] is signed to
 # FILE.minisig, every signature is verified, then the `crew publish --target T --sig FILE.minisig FILE` commands
-# are printed (`--program crewwire-mcp` added for crewwire-mcp-TARGET[.exe]). Archives (.tar.gz, .zip) are not signed. The script never reads or prints the key password.
+# are printed (`--program crewwire-mcp` added for crewwire-mcp-TARGET[.exe]). Archives (.tar.gz, .zip) are not signed. The script never reads or prints the key password: minisign asks for it once and the script signs with a temporary unencrypted copy of the key in RAM ($XDG_RUNTIME_DIR or /dev/shm), shredded on exit.
 # Transition after the rename (decision #135, docs/updating.md): crew and crewwire-mcp are also signed a second time
 # for the old program names, to FILE.legacy.minisig with the trusted comment "racking VERSION TARGET rack" (or
 # racking-mcp) that clients from before the rename check, and published to the old slots too
@@ -119,7 +119,20 @@ command -v minisign >/dev/null || die "minisign is not installed"
 [ -f "$key" ] || die "secret key $key not found (--key)"
 [ -f "$pub" ] || die "public key $pub not found (--pub)"
 
-echo "== signing (minisign asks for the key password)"
+# minisign asks for the password at every signature, and there are a dozen. Ask once: minisign -C -W writes an
+# unencrypted copy of the key (it asks for the password that one time) into RAM-backed storage, the signatures use
+# that copy, and a trap shreds it on any exit. The key on disk is never changed.
+ramdir=${XDG_RUNTIME_DIR:-/dev/shm}
+[ -d "$ramdir" ] && [ -w "$ramdir" ] || die "no RAM-backed directory to hold the temporary key (XDG_RUNTIME_DIR, /dev/shm)"
+tmpkey=$(mktemp "$ramdir/sign-release.XXXXXX")
+trap 'shred -u "$tmpkey" 2>/dev/null || rm -f "$tmpkey"' EXIT
+chmod 600 "$tmpkey"
+cp "$key" "$tmpkey"
+echo "== unlocking the key once (minisign asks for the password)"
+minisign -C -W -s "$tmpkey" || die "could not unlock $key"
+key=$tmpkey
+
+echo "== signing"
 for f in "${files[@]}"; do
   t=${target_of[$f]}
   name=${f%"-$t"*}
