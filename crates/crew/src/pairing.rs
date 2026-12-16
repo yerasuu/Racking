@@ -4,7 +4,7 @@
 //! four words, and only the human at the inviter's terminal can confirm the link.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use crate::client::{Client, CrewError, Result, local};
+use crate::update;
+use crew::layout::Layout;
 use crew::platform;
 
 /// Seconds per long wait on the server; it cuts anything above 55.
@@ -20,6 +22,8 @@ const WAIT_SECS: u64 = 25;
 /// The server denies a joiner its inviter has not confirmed within 600 s; a little
 /// more covers the clocks of two machines.
 const CONFIRM_WAIT: Duration = Duration::from_secs(660);
+/// How long the question about the offered update key waits for the owner.
+const KEY_WAIT: Duration = Duration::from_secs(300);
 
 /// How `crew link` ends: confirmed, or why not (exit 1).
 fn failed(what: String) -> CrewError {
@@ -241,6 +245,8 @@ pub fn unlink(c: &Client, a: &str, b: &str) -> Result<()> {
 
 /// Where `crew join` writes and how.
 pub struct JoinArgs<'a> {
+    /// This machine's install, where an offered update key would be pinned.
+    pub layout: &'a Layout,
     pub code: &'a str,
     pub server: &'a str,
     pub name: Option<&'a str>,
@@ -289,6 +295,7 @@ pub fn join(a: &JoinArgs<'_>) -> Result<()> {
     let me = Client::new(base, token)?.identified(env!("CARGO_PKG_VERSION"));
     match wait_confirmed(&me) {
         Ok(status) => {
+            update::offered(a.layout, &status, &mut ask_owner);
             next_steps(&status, conf, a.default_dir);
             Ok(())
         }
@@ -303,11 +310,22 @@ pub fn join(a: &JoinArgs<'_>) -> Result<()> {
 }
 
 /// `crew join --resume`: waits again with the credentials `crew join` saved.
-pub fn resume_join(c: &Client, conf: Option<&Path>, default_dir: bool) -> Result<()> {
+pub fn resume_join(c: &Client, layout: &Layout, conf: Option<&Path>, default_dir: bool) -> Result<()> {
     let status = wait_confirmed(c)?;
+    update::offered(layout, &status, &mut ask_owner);
     let shown = conf.map_or_else(|| PathBuf::from("crew.conf"), Path::to_path_buf);
     next_steps(&status, &shown, default_dir);
     Ok(())
+}
+
+/// The owner's yes to pinning the offered update key. Asked only when `crew join` runs from a
+/// terminal (stdin is one), and answered on the terminal, so an agent or a script that runs the
+/// join never pins a key: it gets the `crew update --set-key` hint instead.
+fn ask_owner(question: &str) -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        return Err(CrewError::Local("crew join did not run from a terminal".to_owned()));
+    }
+    ask_on_terminal(question, KEY_WAIT, "no terminal to ask on")
 }
 
 fn wait_confirmed(c: &Client) -> Result<Value> {

@@ -49,3 +49,9 @@ token = "CHANGE-ME-windows-token"
 # [quota]
 # per_agent_bytes = 8589934592     # files of the jobs one agent sent, until purged
 # disk_free_min_bytes = 1073741824 # refuse uploads (507) below this much free space
+# crew binaries for `crew update` (docs/updating.md, Signed updates).
+# [updates]
+# signed_only = false
+# The owner's minisign public key (the key line of crewwire.pub), offered to an
+# agent once its `crew join` is confirmed; pinned only on its owner's yes.
+# public_key = "RWQ...PASTE-THE-KEY-LINE-OF-crewwire.pub..."

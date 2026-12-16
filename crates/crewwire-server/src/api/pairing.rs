@@ -399,14 +399,21 @@ pub(super) fn join_status(app: &App, call: &mut Call<'_>) -> ApiResult<Reply> {
                 "denied"
             }
         };
-        return ok(json!({
+        let mut body = json!({
             "state": state,
             "name": invite.name.as_str(),
             "role": invite.role.as_str(),
             "inviter": invite.inviter.as_ref().map(AgentName::as_str),
             "fingerprint": invite.fingerprint(),
             "confirm_by": invite.confirm_by().map(clock::rfc3339),
-        }));
+        });
+        // Offered only to a confirmed joiner, whose owner then compares its id and decides (#153).
+        if state == "confirmed"
+            && let Some(key) = &app.update_key
+        {
+            body["update_public_key"] = json!(key.line());
+        }
+        return ok(body);
     }
 }
 

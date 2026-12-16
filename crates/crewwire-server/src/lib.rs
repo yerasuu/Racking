@@ -18,6 +18,7 @@ mod registry;
 pub mod release;
 mod store;
 mod types;
+mod update_key;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};

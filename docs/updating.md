@@ -53,11 +53,18 @@ crew update --set-key crewwire.pub     # writes ~/.config/crew/update.pub, mode 
 crew update --show-key                # update key 95546C2D8A39262F (...)
 ```
 
+A machine that joins a server whose config sets `[updates] public_key` is offered that key when its link is confirmed: `crew join` shows it with its key id and, run from a terminal in a user install with no key pinned yet, asks whether to pin it. Compare the id with your offline `crewwire.pub` before you say yes; an agent or script running the join, a different key already pinned, or a system install never pins it (the join prints the `crew update --set-key` or `sudo crew install --system --update-key` command instead). Setting it in the server config:
+
+```toml
+[updates]
+public_key = "RWQ..."     # the second line of crewwire.pub; never the secret key
+```
+
 In a system install the key is root's `/etc/crew/update.pub`, root:root 644, which `sudo crew install --system --update-key crewwire.pub` puts there (it checks the file is a minisign public key, and installs the root updater with it: below, [System installs](#system-installs)); `crew update --set-key` refuses to write it there, and `crew update --show-key` shows it.
 
 Who checks what:
 
-- **The server** checks only the shape of the signature (at most 1 KiB of text, the four lines `untrusted comment: ...`, the signature in base64, `trusted comment: ...`, the global signature in base64) and stores it in the slot's `meta.json` next to the binary. It never holds the public or the secret key and never verifies anything. Publishing stays admin-only, and a publish replaces the slot as before, signature included: a binary published without `--sig` leaves its slot unsigned.
+- **The server** checks only the shape of the signature (at most 1 KiB of text, the four lines `untrusted comment: ...`, the signature in base64, `trusted comment: ...`, the global signature in base64) and stores it in the slot's `meta.json` next to the binary. It never holds the secret key and never verifies anything; the public key it may hold (`[updates] public_key`) is only offered to joiners, who compare its id before pinning it. Publishing stays admin-only, and a publish replaces the slot as before, signature included: a binary published without `--sig` leaves its slot unsigned.
 - **`crew update`**, with a key pinned, verifies each binary before anything runs it: the signature over the downloaded bytes with the pinned key (legacy, non-prehashed signatures are refused), and the trusted comment, which the signature covers: in the release script's form `crewwire VERSION TARGET PROGRAM` it must name the version the manifest offers (and this machine's target and the program); a comment in another form binds the bytes only. An unsigned binary is refused, unless crew.conf sets `require_signature = false` under `[update]` (installed with a warning). Anything refused keeps the old binary, says why and exits 1. Without a key it checks the SHA-256 only and prints one warning, unless the server is `signed_only` or crew.conf sets `require_signature = true`: then it refuses until a key is pinned.
 - **The owner** keeps the secret key, is the only one who can sign, and pins the public key on each machine.
 

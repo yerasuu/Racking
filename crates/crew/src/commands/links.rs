@@ -72,7 +72,7 @@ pub(crate) fn join(layout: &Layout, args: &[String]) -> Result<()> {
             ));
         }
         let conf = layout.crew_config_as_set();
-        return pairing::resume_join(&connect(layout)?, conf, conf.is_none());
+        return pairing::resume_join(&connect(layout)?, layout, conf, conf.is_none());
     }
     let [code] = opts.positionals(1, "CODE (from `crew link` on the inviter's machine)")? else {
         return Err(CrewError::Usage("expected CODE".to_owned()));
@@ -92,6 +92,7 @@ pub(crate) fn join(layout: &Layout, args: &[String]) -> Result<()> {
         }
     };
     pairing::join(&pairing::JoinArgs {
+        layout,
         code,
         server,
         name,

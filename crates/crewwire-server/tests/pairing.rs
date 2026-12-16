@@ -257,6 +257,55 @@ fn join_waits_for_the_inviter_then_both_can_talk() {
 }
 
 #[test]
+fn a_confirmed_joiner_is_offered_the_update_key_and_nobody_else() {
+    let line = include_str!("../../../testdata/minisign/test.pub")
+        .lines()
+        .nth(1)
+        .unwrap_or_default();
+    let s = Server::start(&format!("{ROLES}[updates]\npublic_key = \"{line}\"\n"));
+    let (id, code_text) = s.invite(json!({"name": "mac", "role": "worker"}));
+    let (status, joined) = s.join(json!({ "code": code_text }));
+    assert_eq!(status, 201, "{joined}");
+    assert!(
+        joined.get("update_public_key").is_none(),
+        "not with the token: {joined}"
+    );
+    let token = joined["token"].as_str().unwrap_or_default().to_owned();
+    let (_, st) = s.call("GET", "/join/status", &token, None);
+    assert_eq!(st["state"], "pending");
+    assert!(
+        st.get("update_public_key").is_none(),
+        "not before the confirmation: {st}"
+    );
+    assert_eq!(
+        s.call("POST", &format!("/admin/invites/{id}/confirm"), BOSS, None).0,
+        200
+    );
+    let (_, st) = s.call("GET", "/join/status", &token, None);
+    assert_eq!(
+        (st["state"].as_str(), st["update_public_key"].as_str()),
+        (Some("confirmed"), Some(line))
+    );
+
+    let (id, code_text) = s.invite(json!({"name": "pc", "role": "worker"}));
+    let (_, joined) = s.join(json!({ "code": code_text }));
+    let token = joined["token"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(s.call("POST", &format!("/admin/invites/{id}/deny"), BOSS, None).0, 200);
+    let (_, st) = s.call("GET", "/join/status", &token, None);
+    assert_eq!(st["state"], "denied");
+    assert!(st.get("update_public_key").is_none(), "not to a denied joiner: {st}");
+
+    let plain = Server::start(ROLES);
+    let token = plain.linked("mac", "worker");
+    let (_, st) = plain.call("GET", "/join/status", &token, None);
+    assert_eq!(st["state"], "confirmed");
+    assert!(
+        st.get("update_public_key").is_none(),
+        "no key configured, no field: {st}"
+    );
+}
+
+#[test]
 fn deny_kills_the_token_and_a_code_works_once() {
     let s = Server::start(ROLES);
     let (id, code_text) = s.invite(json!({"role": "worker"}));

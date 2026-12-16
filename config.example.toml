@@ -82,6 +82,11 @@ token = "CHANGE-ME-windows-token"
 # checks the signature's shape only; it never verifies it.
 # [updates]
 # signed_only = false
+# The owner's minisign public key (the key line of crewwire.pub, or the whole
+# two-line file in a """ string). Checked at start; offered to an agent once its
+# `crew join` is confirmed, and pinned there only if its owner says yes after
+# comparing the key id (docs/signing.md). Never the secret key.
+# public_key = "RWQ...PASTE-THE-KEY-LINE-OF-crewwire.pub..."
 
 # Deadlines after which a job is marked overdue (defaults shown, 1 to 2592000 s).
 # The sender sees it in GET /overdue (`crew overdue`) and may close it (`crew

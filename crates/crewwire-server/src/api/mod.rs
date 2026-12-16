@@ -53,6 +53,7 @@ use crate::types::{
     About, AgentName, AttachmentName, Capability, JobId, Label, Model, ProfileName, Seq, Sha256Hex, Target, UtcTime,
     Version, truncate,
 };
+use crate::update_key::UpdateKey;
 
 /// Requests served at once, wait requests included. Two agents need a handful;
 /// the cap keeps a misbehaving client from growing threads without bound.
@@ -78,6 +79,8 @@ pub struct App {
     allow_from: Vec<Cidr>,
     /// `trusted_proxies`: peers whose `X-Forwarded-For` names the client.
     trusted_proxies: Vec<Cidr>,
+    /// `[updates] public_key`, offered to a joiner once its link is confirmed.
+    update_key: Option<UpdateKey>,
     /// The emergency brake, mirrored from the store so a request reads it without a query.
     paused: AtomicBool,
     in_flight: AtomicUsize,
@@ -118,6 +121,7 @@ impl App {
             clock,
             allow_from: config.allow_from.clone(),
             trusted_proxies: config.trusted_proxies.clone(),
+            update_key: config.update_key.clone(),
             paused: AtomicBool::new(paused),
             in_flight: AtomicUsize::new(0),
         })

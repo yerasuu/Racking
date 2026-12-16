@@ -10,6 +10,7 @@ use serde::Deserialize;
 use crate::net::{self, Cidr};
 use crate::policy::{Role, SendRules};
 use crate::types::AgentName;
+use crate::update_key::UpdateKey;
 
 /// The longest `shutdown_grace_secs`: past a minute a supervisor would kill the
 /// server anyway (Docker waits 10 s unless `stop_grace_period` says otherwise).
@@ -42,7 +43,15 @@ struct RawConfig {
     #[serde(default)]
     delivery: Deadlines,
     #[serde(default)]
-    updates: Updates,
+    updates: RawUpdates,
+}
+
+/// `[updates]` as written; `public_key` is checked into `Config::update_key`.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawUpdates {
+    signed_only: bool,
+    public_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -91,11 +100,13 @@ pub struct Config {
     pub quota: Quota,
     pub delivery: Deadlines,
     pub updates: Updates,
+    /// `[updates] public_key`: the owner's minisign public key, offered to a joiner once its link is
+    /// confirmed (decision #153). `None` when the config sets none.
+    pub update_key: Option<UpdateKey>,
 }
 
 /// `[updates]`: what the server accepts as a `crew` binary to publish.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Updates {
     /// Refuse a publish without a minisign signature and list only signed
     /// binaries in the manifest. Off by default, so existing setups keep working.
@@ -334,6 +345,13 @@ impl Config {
             ));
         }
         raw.delivery.check()?;
+        let update_key = raw
+            .updates
+            .public_key
+            .as_deref()
+            .map(UpdateKey::parse)
+            .transpose()
+            .map_err(|e| format!("updates: public_key is {e}; paste the owner's .pub file (or its key line)"))?;
         let explicit = match &raw.permissions {
             Some(p) => send_lists(&p.send)?,
             None => BTreeMap::new(),
@@ -350,7 +368,10 @@ impl Config {
             limits: raw.limits,
             quota: raw.quota,
             delivery: raw.delivery,
-            updates: raw.updates,
+            updates: Updates {
+                signed_only: raw.updates.signed_only,
+            },
+            update_key,
         })
     }
 }
@@ -612,6 +633,21 @@ mod tests {
         let c = cfg(&format!("{agents}[updates]\nsigned_only = true\n")).expect("config");
         assert!(c.updates.signed_only);
         assert!(cfg(&format!("{agents}[updates]\nsigned = true\n")).is_err());
+    }
+
+    #[test]
+    fn updates_public_key_is_optional_and_checked_at_load() {
+        let agents = format!("[agents.a]\ntoken = \"{T1}\"\n[agents.b]\ntoken = \"{T2}\"\n");
+        assert!(cfg(&agents).expect("config").update_key.is_none(), "none by default");
+        let pub_file = include_str!("../../../testdata/minisign/test.pub");
+        let line = pub_file.lines().nth(1).expect("key line");
+        for written in [format!("\"{line}\""), format!("\"\"\"\n{pub_file}\"\"\"")] {
+            let c = cfg(&format!("{agents}[updates]\npublic_key = {written}\n")).expect("config");
+            let key = c.update_key.expect("key");
+            assert_eq!((key.id(), key.line()), ("95546C2D8A39262F", line));
+        }
+        let bad = cfg(&format!("{agents}[updates]\npublic_key = \"RWQ-not-a-key\"\n"));
+        assert!(bad.is_err_and(|e| e.contains("public_key") && e.contains("not a minisign public key")));
     }
 
     #[test]

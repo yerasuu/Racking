@@ -15,6 +15,7 @@
 //! cannot be read. An MCP server already running keeps the old binary (mapped on
 //! Unix, renamed aside on Windows) until its client starts it again.
 
+mod offer;
 mod origin;
 mod replace;
 mod verify;
@@ -31,6 +32,7 @@ use serde_json::Value;
 use crew::layout::{Install, Layout};
 
 use crate::client::{self, Client, CrewError, Result, local};
+pub use offer::offered;
 use origin::{Available, Release};
 pub use origin::{Channel, Program};
 pub use verify::UpdateKey;
@@ -644,10 +646,7 @@ pub fn set_key(layout: &Layout, file: &Path) -> Result<()> {
         other => other,
     })?;
     let before = pinned_key(layout).ok().flatten();
-    if let Some(dir) = path.parent() {
-        layout.dirs().check(dir)?;
-    }
-    crew::policy::journal::write_private(&path, &key.file_text()).map_err(CrewError::Local)?;
+    pin(layout, &key)?;
     let replaced = match before {
         Some(old) if old.id() != key.id() => format!(" (it replaces key {})", old.id()),
         Some(_) => " (the same key as before)".to_owned(),
@@ -655,6 +654,17 @@ pub fn set_key(layout: &Layout, file: &Path) -> Result<()> {
     };
     crew::outln!("pinned update key {} in {}{replaced}", key.id(), path.display());
     Ok(())
+}
+
+/// Writes `key` as this user's `update.pub` (mode 600, atomically) and returns its path. The
+/// caller has checked that the install is a user one.
+fn pin(layout: &Layout, key: &UpdateKey) -> Result<std::path::PathBuf> {
+    let path = layout.update_key()?;
+    if let Some(dir) = path.parent() {
+        layout.dirs().check(dir)?;
+    }
+    crew::policy::journal::write_private(&path, &key.file_text()).map_err(CrewError::Local)?;
+    Ok(path)
 }
 
 /// `crew update --show-key`: the pinned key's id, or that none is pinned.

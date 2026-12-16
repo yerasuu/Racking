@@ -8,6 +8,8 @@ The joiner's side of a pairing: run on a new machine with the code the inviter's
 
 Until the inviter confirms, the token does nothing: every request but the status check answers `403 not_confirmed`. If the link is denied, or nobody confirms within 10 minutes, the token is dead and `crew join` removes the `crew.conf` it wrote (restoring the old one with `--force`).
 
+When the server offers the owner's update key (`[updates] public_key` in its config), the confirmed join prints it with its key id. Run from a terminal (stdin is one), in a user install with no update key pinned yet, it asks on the terminal whether to pin it, as `crew update --set-key` would; compare the id with the owner's offline `crewwire.pub` first, since a compromised server could offer its own key. It never pins without that yes, never replaces a pinned key (a different offered key is reported and ignored), and otherwise prints the command that pins it: `crew update --set-key FILE`, or in a system install `sudo crew install --system --update-key FILE`. The answer never changes whether the join succeeded ([signing.md](../signing.md#offered-on-crew-join-decision-153)).
+
 The token is never printed. On success the command ends with the next steps: registering the MCP tools with `claude mcp add` (without the token: `crewwire-mcp` reads it from `crew.conf`), reading `crew guide`, and for a worker where the `crossSessionInbound` setting goes if jobs should wake a session.
 
 The server URL must start with `http://`. Crewwire has no TLS, so the code and the token cross the network in clear: a host outside loopback and the private and link-local ranges is accepted with a warning.
@@ -34,6 +36,7 @@ crew join --resume
 
 - `joined as mac (worker); credentials saved in ...`, then `fingerprint: ...` and that it waits.
 - `linked with linux`, then the next steps; or `denied`.
+- With an offered update key: the key, `key id: ...`, then `Pin update key ... [y/N]` on the terminal and `pinned update key ID in PATH`, or `Not pinned ...` with the command that pins it; `It is the update key pinned here already.`; or `It differs from the update key pinned here (ID), so it is ignored. ...`.
 
 ## Errors
 

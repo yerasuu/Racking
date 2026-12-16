@@ -136,7 +136,9 @@ pub(super) static ROUTES: &[Route] = &[
         summary: "With the token `POST /join` gave you: `{\"state\", \"name\", \"role\", \"inviter\", \
                   \"fingerprint\", \"confirm_by\"}`, where `state` is `pending`, `confirmed` (linked with \
                   `inviter`; the token now works everywhere) or `denied` (the token is dead). Works while pending \
-                  and after a denial.",
+                  and after a denial. Once `confirmed`, and only when the server config sets `[updates] \
+                  public_key`, the answer adds `update_public_key`: the owner's minisign public key (its base64 \
+                  line), which `crew join` shows with its key id and pins only when the owner says so.",
         query: &[(
             "timeout",
             "seconds to block while `pending`, default 0, values above 55 are cut to 55",

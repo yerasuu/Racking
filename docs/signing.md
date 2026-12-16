@@ -66,7 +66,7 @@ Run them yourself, or add `--publish` to the script to run them in order, stoppi
 
 ## How clients get the public key
 
-Each machine **pins** `crewwire.pub` by hand, never fetched from the server or GitHub. Copy the file to the machine out of band (a USB stick, a password manager, `scp` from your own machine) and run, as the user whose `crew` it is:
+Each machine **pins** `crewwire.pub`; the pin is always the owner's decision, never taken silently from the server or GitHub. Copy the file to the machine out of band (a USB stick, a password manager, `scp` from your own machine) and run, as the user whose `crew` it is:
 
 ```sh
 crew update --set-key crewwire.pub     # writes update.pub into crew's config directory, mode 600
@@ -74,6 +74,29 @@ crew update --show-key                # update key 95546C2D8A39262F (~/.config/c
 ```
 
 Compare the id with the one in the first line of your `crewwire.pub` (`untrusted comment: minisign public key ...`). From then on `crew update` refuses a binary whose signature does not verify against that key, is missing, or whose trusted comment names another version than the server offers (or another target or program). In a system install the key is root's file `/etc/crew/update.pub`, which root installs with `sudo crew install --system --update-key crewwire.pub` (it checks the file is a minisign public key, writes it root:root 644 and installs the root updater with it, [updating.md](updating.md#system-installs)); the worker cannot change it.
+
+### Offered on `crew join` (decision #153)
+
+To save copying the file to each new machine, put the public key in the server config (`server.toml`):
+
+```toml
+[updates]
+public_key = "RWQ..."   # paste the second line of your crewwire.pub; never the secret key
+```
+
+A multi-line `"""..."""` string with both lines of `crewwire.pub` works too. The server refuses to start if the value is not a minisign public key (a secret key or a signature pasted by mistake stops it). Restart the server after the change.
+
+When a new machine's `crew join` is confirmed, it prints the key and its id:
+
+```
+The server offers this update public key, for crew update to check the owner's signatures:
+  untrusted comment: minisign public key 95546C2D8A39262F
+  RWQvJjmKLWxUlVTkz2yOYKkzY9w4SvPHcoOHUwmDt8U90HXbgkhDI1rF
+key id: 95546C2D8A39262F
+Pin update key 95546C2D8A39262F for crew update? ... [y/N]
+```
+
+Answer `y` only if the id is the one in the first line of **your offline** `crewwire.pub` (or what `minisign -V` shows for it): the server could be compromised and offer its own key. The question is asked only when `crew join` runs from a terminal in a user install with no key pinned yet, and the answer is read from the terminal, so an agent cannot answer it. Otherwise nothing is pinned and the join prints what to run instead: `crew update --set-key FILE` (user install), or `sudo crew install --system --update-key FILE` (system install, where the worker cannot write `/etc/crew/update.pub`), with the key saved to FILE by the owner. A key already pinned is never replaced from a join, even by a different offered key (which is reported and ignored); rotating stays `crew update --set-key` (section 7).
 
 The trusted comment matters: `scripts/sign-release.sh` signs with `-t "crewwire VERSION TARGET NAME"`, which binds the version, so an older signed binary cannot be served as a newer one. A signature made by hand without `-t` binds the bytes only; sign with the script.
 

@@ -23,13 +23,18 @@ impl Env {
     }
 
     fn new_named(tag: &str) -> Self {
+        Self::with_extra(tag, "")
+    }
+
+    /// A server whose config ends with `extra`.
+    fn with_extra(tag: &str, extra: &str) -> Self {
         let root = std::env::temp_dir().join(format!("crew-link-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).expect("root");
         let config = crewwire_server::Config::parse(&format!(
             "bind = \"127.0.0.1:0\"\ndata_dir = {:?}\n[agents.linux]\ntoken = \"{LINUX}\"\nrole = \"main\"\n\
              admin = true\n[agents.windows]\ntoken = \"{WINDOWS}\"\n\
-             [agents.pc2]\ntoken = \"pc2-token-0123456789abcdef\"\n",
+             [agents.pc2]\ntoken = \"pc2-token-0123456789abcdef\"\n{extra}",
             root.join("data").display().to_string()
         ))
         .expect("config");
@@ -274,6 +279,56 @@ fn denied_or_refused_joins_leave_nothing_usable() {
         .output()
         .expect("crew");
     assert_eq!(https.status.code(), Some(2));
+}
+
+/// The server offers its `[updates] public_key` once the link is confirmed; a join with no one to
+/// ask shows it with its id and the `crew update --set-key` hint and pins nothing, and a join next
+/// to a pinned key never replaces it.
+#[test]
+fn an_offered_update_key_is_shown_never_pinned_unasked() {
+    let key = include_str!("../../../testdata/minisign/test.pub");
+    let other = include_str!("../../../testdata/minisign/other.pub");
+    let line = key.lines().nth(1).unwrap_or_default();
+    let env = Env::with_extra("key", &format!("[updates]\npublic_key = \"{line}\"\n"));
+    let pinned = env.root.join("home/.config/crew/update.pub");
+
+    let join = |name: &str| {
+        let (code, id) = invite(&env, &["link", name, "--role", "worker", "--no-wait"]);
+        let dir = env.root.join(name);
+        let (child, fingerprint) = env.start_join(&code, &dir);
+        let confirm = env.admin(&["link", "--resume", &id, "--yes-if-fingerprint", &fingerprint]);
+        assert!(confirm.status.success(), "{}", text(&confirm));
+        let out = child.wait_with_output().expect("join ends");
+        assert!(out.status.success(), "{}", text(&out));
+        text(&out)
+    };
+
+    let said = join("mac");
+    assert!(
+        said.contains(line) && said.contains("key id: 95546C2D8A39262F"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Not pinned (") && said.contains("crew update --set-key FILE"),
+        "{said}"
+    );
+    assert!(said.contains("claude mcp add"), "the next steps follow: {said}");
+    assert!(!pinned.exists(), "nothing pinned without the owner's yes");
+
+    let other_file = env.root.join("other.pub");
+    fs::write(&other_file, other).expect("other.pub");
+    let set = env
+        .bare(&["update", "--set-key", &other_file.display().to_string()])
+        .output()
+        .expect("crew");
+    assert!(set.status.success(), "{}", text(&set));
+    let said = join("pc");
+    assert!(said.contains("differs from the update key pinned here"), "{said}");
+    assert_eq!(
+        fs::read_to_string(&pinned).expect("pinned"),
+        other,
+        "the pinned key is kept"
+    );
 }
 
 /// Reads `crew join`'s output up to the fingerprint, which it prints before it waits.
