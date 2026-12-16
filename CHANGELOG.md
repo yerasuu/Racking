@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2
+
+Fix: the root updater's failure to start the new binary is retried once and now says which step was refused, with the uid, gid and file facts. See `tag-changelog/v0.3.2.md`.
+
 ## 0.3.1
 
 Additive: the server can offer the owner's update public key when an agent joins, and `crew join` pins it only after the owner confirms its key id. `scripts/sign-release.sh` fixed for minisign 2.x. See `tag-changelog/v0.3.1.md`.
