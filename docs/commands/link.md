@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Admin agents only (`admin = true` in the server config): the inviter's side of a pairing. The first connection between two agents is made from the terminals of both: `rack link` here, `rack join` on the other machine. Use it only when the owner asks.
+Admin agents only (`admin = true` in the server config): the inviter's side of a pairing. The first connection between two agents is made from the terminals of both: `rack link` here, `rack join` on the other machine. Use it only when the owner asks. The main agent is an agent of the config file with `admin = true` (the Docker scripts write it); a main made by `racking-server invite` is no admin.
 
 `rack link [NAME] --role worker` asks the server for an invite and prints a one-time code (`XXXX-XXXX-XXXX-XXXX`), then waits, showing what happens. Give the code to the owner of the other machine by a channel you trust (said aloud, typed from this screen). When they run `rack join CODE --server URL`, this command prints the joiner's name, OS, `rack` version, its address as the server sees it, and a fingerprint of four words. The other screen shows four words too. The command then asks on this terminal: `Does the other screen show the same words? [y/N]`.
 

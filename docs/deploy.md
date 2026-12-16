@@ -39,7 +39,7 @@ With a published port on the default bridge network, the server sees the bridge 
 
 ### Agents
 
-Agents are the `[agents.*]` sections of the config: give each machine its URL and token (see the README). Prefer pairing over copying tokens: see [Linking a new machine](#linking-a-new-machine). The first agent on a Docker server: `docker compose exec racking racking-server invite --config /config/server.toml --name pc1 --role worker` (not tested with Docker here).
+Agents are the `[agents.*]` sections of the config: give each machine its URL and token (see the README). Prefer pairing over copying tokens: see [Linking a new machine](#linking-a-new-machine). The Docker scripts write the main agent (`admin = true`) into the file; its token comes from `--show-token NAME`, and workers join with `rack link` on main. Only a server whose file has no main uses `racking-server invite` as below.
 
 ### Upgrade
 
@@ -174,13 +174,13 @@ A new agent joins with a one-time code and a fingerprint both people compare; no
 4. Back at the first machine, `rack link` shows the joiner's name, OS, `rack` version, address and four words. If they are the same words as on the new machine, type `y`; otherwise press Enter to deny, and the new agent and its token are deleted.
 5. `rack join` prints `linked with ...` and the next steps (registering the MCP tools without the token, `rack guide`).
 
-**The first agent, without an admin agent at hand.** On the server machine itself, as the user that runs the service:
+**The first agent, without an admin agent at hand** (a server whose config has no main agent; the Docker scripts write one). On the server machine itself, as the user that runs the service:
 
 ```sh
 racking-server invite --config ~/.config/racking/server.toml --name pc1 --role worker
 ```
 
-It needs no token: it opens the database in `data_dir` directly, which only the owner of that directory can, and works while the service runs. It prints the code and the `rack join` line, waits, and asks the same question on its terminal; `--no-wait` prints the code and stops, and `--resume ID` waits again. An agent made this way is linked with no other API agent; it reaches the agents of `server.toml`, which are linked with everyone.
+It needs no token: it opens the database in `data_dir` directly, which only the owner of that directory can, and works while the service runs. It prints the code and the `rack join` line, waits, and asks the same question on its terminal; `--no-wait` prints the code and stops, and `--resume ID` waits again. An agent made this way is linked with no other API agent, is never admin, and so cannot `rack link` or reach a paired worker (a main made this way is useless: put it in the file with `role = "main"` and `admin = true`); it reaches the agents of `server.toml`, which are linked with everyone.
 
 `rack link --list` shows open invites, `rack link --cancel ID` voids one, `rack links` lists an agent's links and `rack unlink NAME` removes one.
 

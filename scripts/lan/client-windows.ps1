@@ -1,9 +1,11 @@
 <#
 Set up this Windows machine as a Racking agent. Run it in PowerShell on the machine that joins.
-  powershell -ExecutionPolicy Bypass -File scripts\lan\client-windows.ps1 -Server http://HOST:7878 [-Code CODE] [-DryRun]
+  powershell -ExecutionPolicy Bypass -File scripts\lan\client-windows.ps1 -Server http://HOST:7878 [-Code CODE | -Token [-Force]] [-DryRun]
 - checks that the server answers (GET /help needs no token)
 - installs rack.exe and racking-mcp.exe with install\install.ps1 when they are not on PATH
 - with -Code: rack join CODE --server URL (an existing rack.conf is kept as rack.conf.bak by --force)
+- with -Token (the main agent): writes rack.conf (url and token) from the environment variable RACK_TOKEN or a
+  hidden prompt, never from an argument; refuses to overwrite one unless -Force (the old one is kept as rack.conf.bak)
 - writes %APPDATA%\rack\worker-settings.json from `rack policy settings`
 Registering the MCP tools and starting the session stay yours: the last lines print the commands.
 NOT TESTED: written on Linux, never run on Windows.
@@ -11,6 +13,8 @@ NOT TESTED: written on Linux, never run on Windows.
 param(
   [Parameter(Mandatory = $true)][string]$Server,
   [string]$Code = '',
+  [switch]$Token,
+  [switch]$Force,
   [switch]$DryRun
 )
 $ErrorActionPreference = 'Stop'
@@ -37,7 +41,24 @@ if (-not $DryRun) { rack --version }
 
 $conf = Join-Path $env:APPDATA 'rack'
 $confFile = Join-Path $conf 'rack.conf'
-if ($Code) {
+if ($Token) {
+  if ($Code) { throw '-Token and -Code are exclusive' }
+  if ((Test-Path $confFile) -and -not $Force) { throw "$confFile exists: not overwritten (use -Force; the old one is kept as rack.conf.bak)" }
+  if ($DryRun) { Write-Host "[dry-run] would read the token from RACK_TOKEN or a prompt and write $confFile for $Server" }
+  else {
+    $tok = $env:RACK_TOKEN
+    if (-not $tok) {
+      $sec = Read-Host 'token of this agent (not shown)' -AsSecureString
+      $tok = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec))
+    }
+    if ($tok -notmatch '^[\x21-\x7e]{16,}$' -or $tok -match '["\\]') { throw 'that does not look like a token' }
+    New-Item -ItemType Directory -Force $conf | Out-Null
+    if (Test-Path $confFile) { Copy-Item $confFile "$confFile.bak" -Force }
+    Set-Content -Encoding ascii -Path $confFile -Value "url = `"$Server`"", "token = `"$tok`""
+    icacls $confFile /inheritance:r /grant:r "$($env:USERNAME):F" | Out-Null
+    Write-Host "wrote $confFile (readable by this user only)"
+  }
+} elseif ($Code) {
   if (Test-Path $confFile) {
     Write-Host "an existing $confFile will be kept as rack.conf.bak (--force)"
     Step { rack join $Code --server $Server --force } "rack join CODE --server $Server --force"

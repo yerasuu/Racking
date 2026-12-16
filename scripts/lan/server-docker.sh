@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Set up racking-server in Docker on one LAN machine (a Raspberry Pi 5, say). Run it there, from a checkout.
 #
-#   scripts/lan/server-docker.sh --ip LAN_ADDRESS [--subnet CIDR] [--dry-run]
+#   scripts/lan/server-docker.sh --ip LAN_ADDRESS [--subnet CIDR] [--main NAME] [--dry-run]
+#   scripts/lan/server-docker.sh --show-token NAME
 #
-# - writes config/server.toml (mode 600) with fresh random tokens, only if it does not exist;
-#   the tokens are never printed, and no agent of this file is meant to be used: real machines join by pairing
+# - writes config/server.toml (mode 600) with fresh random tokens, only if it does not exist: the main agent
+#   (--main NAME, default linux; role main, admin) and two placeholder workers (ops, spare) that are not meant to be
+#   used: workers join by pairing (`rack link NAME --role worker` on main). The tokens are never printed;
+#   --show-token NAME prints one, on request only, for the machine that becomes main
 # - writes .env with RACKING_BIND_IP=LAN_ADDRESS (the only thing that decides who can reach the port)
 # - docker compose up -d --build, waits for the healthcheck and for GET /help
 # - refuses an address that is not private (10/8, 172.16/12, 192.168/16), then checks that Docker published the
@@ -15,15 +18,45 @@ set -euo pipefail
 ip=""
 subnet=""
 dry=0
+main=linux
+show=
 while [ $# -gt 0 ]; do
   case $1 in
     --ip) ip=${2:?--ip needs the LAN address of this machine}; shift 2 ;;
     --subnet) subnet=${2:?--subnet needs a CIDR such as 192.168.1.0/24}; shift 2 ;;
+    --main) main=${2:?--main needs the name of the main agent}; shift 2 ;;
+    --show-token) show=${2:?--show-token needs an agent name}; action=show; shift 2 ;;
     --dry-run) dry=1; shift ;;
     -h | --help) sed -n '2,/^set -e/p' "$0" | sed 's/^# \{0,1\}//' | head -n -1; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+cd "$(dirname "$0")/../.."
+run() { if [ "$dry" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi; }
+need_docker() {
+  command -v docker >/dev/null || { echo "docker is not installed" >&2; exit 1; }
+  docker compose version >/dev/null 2>&1 || { echo "the docker compose plugin is missing" >&2; exit 1; }
+}
+
+name_ok() { [[ $1 =~ ^[a-z0-9-]{1,32}$ ]]; }
+# config/server.toml belongs to uid 10001 after setup: read it through a throwaway root container.
+read_conf() { docker run --rm --user 0 -v "$PWD/config:/c:ro" debian:bookworm-slim cat /c/server.toml; }
+if [ -n "$show" ]; then
+  name_ok "$show" || { echo "--show-token: the name must be [a-z0-9-], up to 32 characters" >&2; exit 2; }
+  if [ "$dry" = 1 ]; then
+    echo "[dry-run] would print the token of agent $show from config/server.toml (read through a throwaway root container)"
+    exit 0
+  fi
+  need_docker
+  [ -e config/server.toml ] || { echo "config/server.toml does not exist: run the setup first" >&2; exit 1; }
+  token=$(read_conf | awk -v n="$show" 'BEGIN { h = "[agents." n "]" } /^\[/ { cur = ($0 == h) } cur && /^token *=/ { gsub(/^token *= *"|" *$/, ""); print; found = 1; exit } END { exit !found }') \
+    || { echo "no agent named $show in config/server.toml" >&2; exit 1; }
+  echo "WARNING: this token is a secret: it is the password of agent $show. Do not paste it into a chat, a ticket or a shared log." >&2
+  echo "$token"
+  exit 0
+fi
+name_ok "$main" || { echo "--main must be [a-z0-9-], up to 32 characters" >&2; exit 2; }
+case $main in ops | spare) echo "--main: $main is taken by a placeholder worker" >&2; exit 2 ;; esac
 [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "--ip must be an IPv4 address (the LAN one, never 0.0.0.0)" >&2; exit 2; }
 # LAN only: the port is published on one private address, never on every interface or a public one.
 IFS=. read -r o1 o2 _ _ <<<"$ip"
@@ -35,29 +68,38 @@ private=0
 [ -z "$subnet" ] || [[ $subnet =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || { echo "--subnet must be a CIDR such as 192.168.1.0/24" >&2; exit 2; }
 [ -n "$subnet" ] || subnet="${ip%.*}.0/24"   # the /24 of the address unless --subnet says otherwise
 
-cd "$(dirname "$0")/../.."
-run() { if [ "$dry" = 1 ]; then echo "[dry-run] $*"; else "$@"; fi; }
 
-command -v docker >/dev/null || { echo "docker is not installed" >&2; exit 1; }
-docker compose version >/dev/null 2>&1 || { echo "the docker compose plugin is missing" >&2; exit 1; }
+need_docker
 command -v openssl >/dev/null || { echo "openssl is needed to make the tokens" >&2; exit 1; }
 
 if [ -e config/server.toml ]; then
   echo "config/server.toml exists: left as it is"
+  if [ "$dry" = 0 ] && ! read_conf 2>/dev/null | grep -Eq '^role *= *"main"'; then
+    echo "note: it has no agent with role = \"main\". Add one by hand, with a token from \`openssl rand -hex 32\`:"
+    echo "  [agents.$main]"
+    echo "  token = \"...\""
+    echo "  role = \"main\""
+    echo "  admin = true"
+    echo "then restart the server (docker compose restart racking)."
+  fi
 elif [ "$dry" = 1 ]; then
-  echo "[dry-run] would write config/server.toml (mode 600) with two placeholder worker agents and fresh tokens"
+  echo "[dry-run] would write config/server.toml (mode 600) with main agent $main (role main, admin) and placeholder workers ops, spare, fresh tokens"
 else
   umask 077
+  mkdir -p config
   {
     cat <<'TOML'
-# Written by scripts/lan/server-docker.sh. The agents below only satisfy the server's "at least two agents" rule
-# and give the roles a home; machines join with `racking-server invite` / `rack link` / `rack join`.
+# Written by scripts/lan/server-docker.sh. The main agent is a file agent with admin = true: only file agents are linked with everyone and can
+# be admin. ops and spare satisfy the "at least two agents" rule and give the worker role a home;
+# other machines join with `rack link NAME --role worker` on main and `rack join CODE` on the worker.
 bind = "0.0.0.0:7878"
 allow_public_bind = true
 allow_from = ["0.0.0.0/0", "::/0"]
 data_dir = "/data"
 
 TOML
+    # Only agents of this file count as linked with everyone and can be admin: main must be one of them.
+    printf '[agents.%s]\ntoken = "%s"\nrole = "main"\nadmin = true\n\n' "$main" "$(openssl rand -hex 32)"
     for n in ops spare; do
       printf '[agents.%s]\ntoken = "%s"\nrole = "worker"\n\n' "$n" "$(openssl rand -hex 32)"
     done
@@ -98,9 +140,15 @@ Check from a machine outside $subnet that http://$ip:7878/help does not answer. 
 FW
       cat <<NEXT
 
-Next, still on this machine (it asks on this terminal, so run it yourself):
-  docker compose exec racking racking-server invite --config /config/server.toml --name linux --role main
-Then on the machine that becomes main: rack join CODE --server http://$ip:7878
+Next:
+  1. On the machine that becomes main ($main), give it its token (it asks on that terminal, or reads RACK_TOKEN):
+       on this machine:  scripts/lan/server-docker.sh --show-token $main      (prints a secret; copy it to that machine, not to a chat)
+       on main:          scripts/lan/client-linux.sh --server http://$ip:7878 --token     (Windows: client-windows.ps1 -Token)
+     This writes rack.conf (url and token, mode 600). Without a checkout, write ~/.config/rack/rack.conf by hand (mode 600):
+       url = "http://$ip:7878"  and  token = "THE-TOKEN"
+  2. For each worker, on main:  rack link NAME --role worker      (prints a code)
+     on that worker:            rack join CODE --server http://$ip:7878
+     (racking-server invite is only the bootstrap of a server whose file has no main agent.)
 See docs/setup-lan.md.
 NEXT
       exit 0

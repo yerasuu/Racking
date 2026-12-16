@@ -34,19 +34,22 @@ cd ~/racking && ./setup.sh --ip PI_LAN_ADDRESS --dry-run && ./setup.sh --ip PI_L
 ```
 
 Give the Pi a fixed address first. `setup.sh` refuses an `--ip` that is not private, writes `config/server.toml` (mode
-600, fresh tokens, never printed) and `.env`, builds the small runtime image, starts it, waits for `GET /help`, checks
-that Docker published the port on that address only and prints the firewall rule. `--status` and `--logs` are shortcuts.
+600, fresh tokens, never printed; the main agent `linux` with `admin = true`, changeable with `--main NAME`, plus two placeholder workers) and `.env`, builds the small runtime image, starts it, waits for `GET /help`, checks
+that Docker published the port on that address only and prints the firewall rule. `--status` and `--logs` are shortcuts; `--show-token NAME` prints one agent's token on request (a secret).
 
 ## 3. Pair the machines
 
-Exactly as [docs/setup-lan.md](../docs/setup-lan.md) describes. On the Pi, from `~/racking`:
+Exactly as [docs/setup-lan.md](../docs/setup-lan.md) describes. The main agent is in `server.toml` already. On the Pi,
+from `~/racking`, print its token (a secret):
 
 ```sh
-docker compose exec racking racking-server invite --config /config/server.toml --name linux --role main
+./setup.sh --show-token linux
 ```
 
-Then on the machine that becomes main: `rack join CODE --server http://PI_LAN_ADDRESS:7878`. Workers are added from a
-main with `rack link` and `rack join` (setup-lan.md, steps 2 and 3).
+On the machine that becomes main, `scripts/lan/client-linux.sh --server http://PI_LAN_ADDRESS:7878 --token` asks for it
+and writes `rack.conf` (mode 600). Without a checkout, write `~/.config/rack/rack.conf` by hand (mode 600) with
+`url = "http://PI_LAN_ADDRESS:7878"` and `token = "..."`. Workers are added from main: `rack link NAME --role worker`
+there, `rack join CODE --server http://PI_LAN_ADDRESS:7878` on the worker.
 
 ## 4. Update
 

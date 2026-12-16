@@ -454,6 +454,23 @@ mod tests {
     }
 
     #[test]
+    fn the_config_written_by_the_deploy_scripts_parses() {
+        // The shape of deploy/docker/setup.sh and scripts/lan/server-docker.sh: a file main with admin, two workers.
+        let c = Config::parse(&format!(
+            "bind = \"0.0.0.0:7878\"\nallow_public_bind = true\nallow_from = [\"0.0.0.0/0\", \"::/0\"]\n\
+             data_dir = \"/data\"\n\n\
+             [agents.linux]\ntoken = \"{T1}\"\nrole = \"main\"\nadmin = true\n\n\
+             [agents.ops]\ntoken = \"{T2}\"\nrole = \"worker\"\n\n\
+             [agents.spare]\ntoken = \"{T3}\"\nrole = \"worker\"\n"
+        ))
+        .expect("config");
+        let linux = c.agents.iter().find(|a| a.name.to_string() == "linux").expect("linux");
+        assert!(linux.admin);
+        assert_eq!(linux.role, Role::Main);
+        assert_eq!(c.agents.len(), 3);
+    }
+
+    #[test]
     fn admin_is_opt_in() {
         let c = cfg(&format!(
             "[agents.linux]\ntoken = \"{T1}\"\nadmin = true\n[agents.windows]\ntoken = \"{T2}\"\n"
