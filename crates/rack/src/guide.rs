@@ -147,6 +147,11 @@ pub const COMMANDS: &[Command] = &[
         None
     ),
     command!(
+        "root-update",
+        "root's updater of a system install: applies the signed release the worker's daemon asked for",
+        None
+    ),
+    command!(
         "publish",
         "admin agents: publish a rack or racking-mcp binary for others to update to",
         None

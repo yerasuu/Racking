@@ -153,6 +153,11 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
+pub fn run_as(cmd: &mut Command, uid: u32, gid: u32) -> io::Result<&mut Command> {
+    use std::os::unix::process::CommandExt;
+    Ok(cmd.uid(uid).gid(gid))
+}
+
 pub fn effective_uid() -> Option<u32> {
     // The owner of `/proc/self` is the effective uid, so no libc call is needed; where /proc is
     // missing (macOS), a fresh file is owned by the (file-system) uid, the same for a plain process.

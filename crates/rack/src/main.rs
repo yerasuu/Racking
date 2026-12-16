@@ -10,6 +10,7 @@ mod pairing;
 mod policy_cmd;
 mod pull;
 mod root_cmd;
+mod root_update;
 mod session;
 mod state;
 mod update;
@@ -20,7 +21,7 @@ use std::process::ExitCode;
 // Imported at the crate root so `pull` and `state` keep reaching it as `crate::client`.
 use commands::agents::{about, admin, agents, capabilities, whoami};
 use commands::attachments::{attach, get_attachment};
-use commands::binary::{publish, self_update};
+use commands::binary::{publish, root_update, self_update};
 use commands::delivery::{daemon, listen, session, watch};
 use commands::inbox::{inbox, outbox, pull, wait};
 use commands::install::install;
@@ -115,12 +116,16 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  racking-mcp next to it; --pre: test builds (X.Y.Z-N) too;
                                                  signed by the pinned key, when one is
   rack update --set-key FILE | --show-key        pin the owner's minisign public key for updates, or show it
+  rack root-update                               root's updater of a system install (rack-update.service):
+                                                 applies the signed release the worker's daemon asked for
   rack install --user [--dry-run] [--verify] [--uninstall [--purge]] [--root DIR] [--no-claude-md]
                                                  put rack, racking-mcp and the wake hooks in the user's
                                                  own directories, and a Racking section in ~/.claude/CLAUDE.md
   rack install --system [--sudo actions|full] [--dry-run] [--verify] [--uninstall [--purge]] [--force]
-            [--root DIR] [--no-claude-md]        as root, Linux: a separate worker user rack-worker, root's
-                                                 files in /etc/rack, a system unit and a checked sudoers file
+            [--root DIR] [--no-claude-md] [--update-key FILE]
+                                                 as root, Linux: a separate worker user rack-worker, root's
+                                                 files in /etc/rack, a system unit and a checked sudoers file;
+                                                 --update-key: the owner's key and the root updater
   rack publish --target TRIPLE [--program rack|racking-mcp] [--version V] [--sig FILE.minisig] FILE
                                                  admin agents: publish a rack (default) or racking-mcp
                                                  binary (X.Y.Z stable, X.Y.Z-N test build), with its
@@ -360,6 +365,8 @@ fn run(all_args: &[String]) -> Result<()> {
         "close" => close(&connect(&layout)?, rest),
         "pull" => pull(&connect(&layout)?, rest, &state_path()?),
         "update" => self_update(&layout, rest),
+        // Before `connect()`: it refuses anyone but root first, and connects only to apply.
+        "root-update" => root_update(&layout, rest),
         "publish" => publish(&layout, rest),
         // Before `connect()`: it sets up this machine, before any server is known.
         "install" => install(rest),
@@ -383,7 +390,8 @@ fn run(all_args: &[String]) -> Result<()> {
 /// writes into the worker's state directory (cursors, spool, sessions, the active profile, the
 /// daemon's files), which the worker can fill with links for root to write through. Root runs the
 /// mode, the policy's owner side, the root actions' listing, the installer, `join --config-dir`
-/// (into root's directory), `update` (which refuses itself but `--check`), `whoami` and the help;
+/// (into root's directory), `update` (which refuses itself but `--check`), `root-update` (which
+/// reaches the worker's directory only through the checked walk), `whoami` and the help;
 /// the rest runs as the worker (`sudo -u rack-worker rack ...`).
 fn root_refusal(layout: &Layout, command: &str, rest: &[String]) -> Option<RackError> {
     if !layout.runs_as_root() {
@@ -396,7 +404,7 @@ fn root_refusal(layout: &Layout, command: &str, rest: &[String]) -> Option<RackE
         .collect();
     let allowed = match command {
         "help" | "--help" | "-h" | "guide" | "version" | "--version" | "-V" | "whoami" | "mode" | "install"
-        | "update" => true,
+        | "update" | "root-update" => true,
         "policy" => matches!(words.first(), Some(&("init" | "check" | "show" | "settings"))),
         "root" => matches!(words.first(), Some(&("list" | "show" | "setup"))),
         "join" => rest
@@ -409,7 +417,8 @@ fn root_refusal(layout: &Layout, command: &str, rest: &[String]) -> Option<RackE
             "`rack {command}` does not run as root in a system install: it would write into the worker's state \
              directory, which the worker can fill with links. Root runs only the owner's commands (mode, policy \
              init|check|show|settings, root list|show|setup, install, join --config-dir DIR, update --check, \
-             whoami, guide, help, version); run the rest as the worker: sudo -u rack-worker rack {command} ..."
+             root-update, whoami, guide, help, version); run the rest as the worker: sudo -u rack-worker rack \
+             {command} ..."
         ))
     })
 }

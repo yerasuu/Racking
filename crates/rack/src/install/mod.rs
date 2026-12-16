@@ -10,13 +10,14 @@
 //! `system::SystemFacts::gather`; every path comes from the `Layout` or the `--root` prefix.
 //! Other programs run only through a `runner::Runner` held by the `Ctx`.
 
-mod accounts;
+pub(crate) mod accounts;
 pub(crate) mod claude_md;
 mod files;
 mod json;
 pub(crate) mod runner;
 mod source;
 pub(crate) mod system;
+mod updater;
 
 use std::fs;
 use std::io;
@@ -860,6 +861,12 @@ fn revoke(path: &Path, cause: &RackError) -> RackError {
         ),
     };
     RackError::Local(format!("{cause}; {what}"))
+}
+
+/// What `rack install --system --verify` says about the root updater that is not drift (no key, so
+/// no updater).
+pub(crate) fn updater_notes(f: &system::SystemFacts) -> Vec<String> {
+    updater::notes(f)
 }
 
 /// Re-reads everything `steps` (an install plan) made and returns what differs. Steps that run a

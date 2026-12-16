@@ -833,6 +833,7 @@ network = ["example.org:443"]
             "LD_PRELOAD=/x.so /usr/bin/true --ok --n=3",
             "rack send linux x",
             "rack update",
+            "rack root-update",
             "rack policy init",
             "rack mode set open --for 1h",
             "rack mode limit remove net",

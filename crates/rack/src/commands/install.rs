@@ -26,7 +26,7 @@ fn refuses(euid: Option<u32>, env_uid: Option<&str>) -> bool {
 pub(crate) fn install(args: &[String]) -> Result<()> {
     let opts = Opts::parse(
         args,
-        &["root", "sudo"],
+        &["root", "sudo", "update-key"],
         &[
             "user",
             "system",
@@ -57,8 +57,12 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
             ));
         }
     }
-    if opts.value("sudo").is_some() || opts.flag("force") {
-        return Err(RackError::Usage("--sudo and --force go with --system".to_owned()));
+    if opts.value("sudo").is_some() || opts.flag("force") || opts.value("update-key").is_some() {
+        return Err(RackError::Usage(
+            "--sudo, --force and --update-key go with --system (a user install pins its key with rack update \
+             --set-key FILE)"
+                .to_owned(),
+        ));
     }
     let env_uid = std::env::var("RACK_TEST_ROOT_UID").ok();
     if refuses(platform::effective_uid(), env_uid.as_deref()) {
@@ -150,6 +154,12 @@ fn system(opts: &Opts) -> Result<()> {
             "--sudo goes with an install, not --uninstall".to_owned(),
         ));
     }
+    let update_key = opts.value("update-key").map(Path::new);
+    if update_key.is_some() && (uninstall || verify) {
+        return Err(RackError::Usage(
+            "--update-key goes with an install (or --dry-run), not --verify or --uninstall".to_owned(),
+        ));
+    }
     let env_uid = std::env::var("RACK_TEST_ROOT_UID").ok();
     let root = match opts.value("root") {
         Some(dir) if Path::new(dir).is_absolute() => {
@@ -177,7 +187,7 @@ fn system(opts: &Opts) -> Result<()> {
     };
     let sudo = grant(opts.value("sudo"), default)?;
     let runner = PathRunner::for_root(root.uid());
-    let facts = SystemFacts::gather(&root, task, sudo, &runner, !opts.flag("no-claude-md"))?;
+    let facts = SystemFacts::gather(&root, task, sudo, &runner, !opts.flag("no-claude-md"), update_key)?;
     if let Some(refused) = system::refusal(&facts, task, opts.flag("force")) {
         return Err(refused);
     }
@@ -191,6 +201,9 @@ fn system(opts: &Opts) -> Result<()> {
         refresh(&facts.places.details(), 0o644);
         let mut drift = install::verify(&system::plan(&facts, Goal::Install), &ctx)?;
         drift.extend(system::verify_extra(&facts, &root, &runner)?);
+        for note in install::updater_notes(&facts) {
+            rack::outln!("note: {note}");
+        }
         return report_drift(&drift, "system", "sudo rack install --system");
     }
     let goal = match task {
@@ -206,6 +219,12 @@ fn system(opts: &Opts) -> Result<()> {
             rack::outln!("the sudoers file it would install:");
             for line in facts.sudoers_text().lines() {
                 rack::outln!("  | {line}");
+            }
+            if let Some(Ok(key)) = &facts.new_key {
+                rack::outln!("the update key it would install:");
+                for line in key.lines() {
+                    rack::outln!("  | {line}");
+                }
             }
         }
         Ok(())

@@ -78,11 +78,15 @@ enum Installed {
 }
 
 fn installed_mcp(dir: &Path) -> Installed {
+    installed_mcp_as(dir, None)
+}
+
+fn installed_mcp_as(dir: &Path, run_as: Option<(u32, u32)>) -> Installed {
     let exe = dir.join(Program::RackingMcp.exe_name());
     if !exe.is_file() {
         return Installed::Missing;
     }
-    match reported_version(Program::RackingMcp, &exe) {
+    match reported_version_as(Program::RackingMcp, &exe, run_as) {
         Ok(v) => Installed::At(v),
         Err(why) => Installed::Unreadable(why),
     }
@@ -197,6 +201,17 @@ pub struct Outcome {
     pub mcp: Result<()>,
 }
 
+/// How `rack root-update` (decision #128, task #131) differs from `rack update`: root replaces
+/// root's binaries for the worker of a system install, so it takes only what the pinned key signed,
+/// never less than the version the worker asked for, keeps the previous binaries as `.old`, and
+/// runs a new binary (its `--version`) only as the worker, never as root.
+pub struct AsRoot {
+    /// The version in the worker's request: a manifest offering an older one is refused.
+    pub at_least: Version,
+    /// The worker's uid and gid, for every `--version` run.
+    pub run_as: (u32, u32),
+}
+
 /// One run of `rack update`: where it says what it does (stdout for the command, the daemon's
 /// stderr), and the one warning it gives per run.
 struct Run<'a> {
@@ -206,6 +221,14 @@ struct Run<'a> {
     signed_only: bool,
     say: &'a mut dyn FnMut(&str),
     warned: bool,
+    /// `rack root-update`'s rules, when root runs it.
+    as_root: Option<&'a AsRoot>,
+}
+
+impl Run<'_> {
+    fn run_as(&self) -> Option<(u32, u32)> {
+        self.as_root.map(|r| r.run_as)
+    }
 }
 
 /// `rack update`: updates the running `rack`, then `racking-mcp` next to it, saying on stdout what
@@ -233,6 +256,39 @@ pub fn update_at(
     channel: Channel,
     signing: &Signing,
     exe: &Path,
+    say: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
+    update_with(c, channel, signing, exe, None, say)
+}
+
+/// `rack root-update`'s update of root's `rack` at `exe` and the `racking-mcp` beside it: the
+/// stable channel, a pinned key and a signature always required (whatever rack.conf says), the
+/// rules of `AsRoot`. Everything else is `update_at`'s.
+///
+/// # Errors
+///
+/// No key is pinned or a signature is not required; or as `update_at`.
+pub fn update_as_root(
+    c: &Client,
+    signing: &Signing,
+    exe: &Path,
+    as_root: &AsRoot,
+    say: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
+    if signing.key.is_none() || signing.require != Some(true) {
+        return Err(RackError::Local(
+            "the root updater applies signed binaries only, and needs the pinned key /etc/rack/update.pub".to_owned(),
+        ));
+    }
+    update_with(c, Channel::Stable, signing, exe, Some(as_root), say)
+}
+
+fn update_with(
+    c: &Client,
+    channel: Channel,
+    signing: &Signing,
+    exe: &Path,
+    as_root: Option<&AsRoot>,
     say: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let current = current()?;
@@ -269,12 +325,28 @@ pub fn update_at(
             },
         ));
     };
+    if let Some(r) = as_root
+        && release.version < r.at_least
+    {
+        return Err(failed(
+            rack,
+            &current,
+            Failure {
+                why: format!(
+                    "the manifest offers {}, older than the requested {}",
+                    release.version, r.at_least
+                ),
+                hint: "the request is only a hint; publish the release it names, or let the daemon ask again",
+            },
+        ));
+    }
     let mut run = Run {
         client: c,
         signing,
         signed_only: origin::signed_only(&manifest),
         say,
         warned: false,
+        as_root,
     };
     let mut updated = None;
     if release.version <= current {
@@ -308,7 +380,7 @@ impl Run<'_> {
             return Ok(());
         };
         let exe = dir.join(mcp.exe_name());
-        let installed = match installed_mcp(dir) {
+        let installed = match installed_mcp_as(dir, self.run_as()) {
             Installed::Missing => {
                 (self.say)(&format!(
                     "racking-mcp: not installed next to rack ({}), not updated; `rack install` puts it there",
@@ -477,7 +549,7 @@ impl Run<'_> {
             why: format!("cannot make {} executable: {e}", tmp.display()),
             hint: "check the permissions of the install directory",
         })?;
-        let reported = reported_version(program, tmp).map_err(|why| Failure {
+        let reported = reported_version_as(program, tmp, self.run_as()).map_err(|why| Failure {
             why: format!("the new binary does not run: {why}"),
             hint: "it may be built for another platform; ask the owner to publish the right target",
         })?;
@@ -490,9 +562,12 @@ impl Run<'_> {
                 hint: "ask the owner to publish the binary with its own version",
             });
         }
+        let old = exe.with_file_name(format!("{program}.old"));
         let replaced = if rack::platform::RUNNING_EXE_LOCKED {
-            let old = exe.with_file_name(format!("{program}.old"));
             replace::replace_windows(tmp, exe, &old)
+        } else if self.as_root.is_some() {
+            // The owner can go back by hand (`mv rack.old rack`) until the next update.
+            replace::keep_old(exe, &old).and_then(|()| replace::replace_unix(tmp, exe))
         } else {
             replace::replace_unix(tmp, exe)
         };
@@ -532,7 +607,11 @@ pub fn pinned_key(layout: &Layout) -> Result<Option<UpdateKey>> {
 }
 
 /// A minisign public key file, at most `verify::KEY_MAX_BYTES`.
-fn read_key(path: &Path) -> Result<UpdateKey> {
+///
+/// # Errors
+///
+/// The file cannot be read, is too large, or is not a minisign public key.
+pub fn read_key(path: &Path) -> Result<UpdateKey> {
     let shown = path.display();
     let file = fs::File::open(path).map_err(|e| local(&format!("read the update key {shown}"), e))?;
     let mut text = String::new();
@@ -720,13 +799,34 @@ fn version_line(version: &str) -> String {
 
 /// Runs `exe --version` with a deadline and reads the `PROGRAM X.Y.Z` it prints.
 fn reported_version(program: Program, exe: &Path) -> std::result::Result<Version, String> {
-    parse_reported(program, &run_briefly(exe, &["--version"])?)
+    reported_version_as(program, exe, None)
+}
+
+/// `reported_version`, as `run_as` (uid, gid) when given.
+fn reported_version_as(
+    program: Program,
+    exe: &Path,
+    run_as: Option<(u32, u32)>,
+) -> std::result::Result<Version, String> {
+    parse_reported(program, &run_briefly_as(exe, &["--version"], run_as)?)
 }
 
 /// Runs `exe ARGS` with a deadline (`VERSION_TIMEOUT`) and returns the start of what it printed.
 fn run_briefly(exe: &Path, args: &[&str]) -> std::result::Result<String, String> {
+    run_briefly_as(exe, args, None)
+}
+
+/// `run_briefly`; with `run_as`, as that uid and gid with no supplementary group, an empty
+/// environment but a system `PATH`, in `/`: what root starts from a new binary gets none of root's
+/// rights or context.
+fn run_briefly_as(exe: &Path, args: &[&str], run_as: Option<(u32, u32)>) -> std::result::Result<String, String> {
     let what = args.join(" ");
-    let mut child = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    if let Some((uid, gid)) = run_as {
+        cmd.env_clear().env("PATH", "/usr/bin:/bin").current_dir("/");
+        rack::platform::run_as(&mut cmd, uid, gid).map_err(|e| e.to_string())?;
+    }
+    let mut child = cmd
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

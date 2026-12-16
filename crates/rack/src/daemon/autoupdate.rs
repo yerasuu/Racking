@@ -9,8 +9,16 @@
 //! `[update] pre = true`), never while the `claude` child runs a turn, and at most once an hour,
 //! a failed attempt included (`EVERY_SECS`, kept in `UPDATE_STATE_FILE` across restarts). Once
 //! `rack` is replaced the daemon drains as on a stop signal and starts the new binary
-//! (`Ended::Updated`). A system install's binaries are root's: there the daemon only says that
-//! an update is available, and does nothing else.
+//! (`Ended::Updated`).
+//!
+//! A system install's binaries are root's (task #131): there the daemon never downloads or replaces
+//! anything. Under the same rules (`auto`, strictly newer, not during a turn, once an hour), for a
+//! stable release only and only when root's updater is installed (a key at `/etc/rack/update.pub`),
+//! it writes a request, `{version, requested_at}` and nothing else, to `UPDATE_REQUEST_FILE` in its
+//! state directory and keeps working. Root's `rack root-update` (started by `rack-update.path`)
+//! treats it as a hint, verifies and installs the signed release itself, then restarts this unit,
+//! which drains through the SIGTERM path: the daemon is never down while it waits, and no job is
+//! lost.
 
 use std::path::PathBuf;
 
@@ -42,6 +50,14 @@ struct State {
     result: String,
 }
 
+/// The update request of a system install's daemon: only what root needs as a hint. Root trusts
+/// none of it (`root_update::request`).
+#[derive(Serialize)]
+struct Request<'a> {
+    version: &'a str,
+    requested_at: u64,
+}
+
 /// What the daemon does about one notice.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -52,6 +68,8 @@ pub enum Decision {
     /// Applied at a later pass: under an hour since the last attempt, or a turn runs.
     Later(String),
     Apply,
+    /// A system install: ask root's updater for this version (`UPDATE_REQUEST_FILE`).
+    Request,
 }
 
 /// What the decision depends on, apart from the notice.
@@ -65,6 +83,8 @@ pub struct Facts<'a> {
     /// The daemon's `claude` child runs a turn.
     pub busy: bool,
     pub now: u64,
+    /// A system install whose root updater is installed (`/etc/rack/update.pub` exists).
+    pub root_updater: bool,
 }
 
 /// The rules of the module doc, in order. Pure, so each one is tested.
@@ -78,10 +98,13 @@ pub fn decide(f: &Facts<'_>, notice: &Notice) -> Decision {
     if version <= *f.own {
         return Decision::Ignore;
     }
-    if f.install != Install::User {
+    if f.install == Install::Broken {
         return Decision::Skip(format!(
             "update {version} available; the root updater applies it (a system install's binaries are root's)"
         ));
+    }
+    if f.install == Install::System {
+        return decide_system(f, notice, &version);
     }
     if !notice.target_known {
         return Decision::Skip(format!(
@@ -117,6 +140,45 @@ pub fn decide(f: &Facts<'_>, notice: &Notice) -> Decision {
     Decision::Apply
 }
 
+/// `decide` in a system install: a request for root's updater, or why none.
+fn decide_system(f: &Facts<'_>, notice: &Notice, version: &Version) -> Decision {
+    if !f.root_updater {
+        return Decision::Skip(format!(
+            "update {version} available; no root updater is installed here (the owner runs sudo rack install \
+             --system --update-key FILE, or installs the new rack with sudo rack install --system)"
+        ));
+    }
+    if !notice.target_known {
+        return Decision::Skip(format!(
+            "update {version} available, but the server does not know this machine's target; not requested"
+        ));
+    }
+    if version.is_prerelease() {
+        return Decision::Skip(format!(
+            "test build {version} available; the root updater takes stable releases only"
+        ));
+    }
+    if !f.settings.auto {
+        return Decision::Skip(format!(
+            "update {version} available; [update] auto is off, so the owner installs it (sudo rack install --system)"
+        ));
+    }
+    if let Some(last) = f.last_attempt
+        && f.now < last.saturating_add(EVERY_SECS)
+    {
+        return Decision::Later(format!(
+            "update {version} available; the last request was less than an hour ago, next from unix time {}",
+            last.saturating_add(EVERY_SECS)
+        ));
+    }
+    if f.busy {
+        return Decision::Later(format!(
+            "update {version} available; the request waits for the claude child's turn to end"
+        ));
+    }
+    Decision::Request
+}
+
 /// What the daemon's loop does next.
 pub enum Next {
     Stay,
@@ -138,12 +200,20 @@ pub struct AutoUpdate {
     exe: Option<PathBuf>,
     /// The last line said, so a notice repeated every round is reported once.
     said: Option<String>,
+    /// A system install: where the request for root's updater goes.
+    request: Option<PathBuf>,
+    /// A system install whose root updater is installed.
+    root_updater: bool,
 }
 
 impl AutoUpdate {
-    /// In a system install nothing is read: the daemon there never updates.
+    /// In a system install no key is read: the daemon there never updates, it only asks root.
     pub fn new(layout: &Layout, settings: UpdateSettings, exe: Option<PathBuf>) -> Self {
         let install = layout.install();
+        let system = install == Install::System;
+        // Root installs `rack-update.path` exactly when it installs the key, so the key's presence
+        // says whether a request has a reader; root checks the key itself before using it.
+        let root_updater = system && layout.update_key().is_ok_and(|p| p.is_file());
         let (key, no_key) = if install != Install::User || !settings.auto {
             (None, Some("no update key is used".to_owned()))
         } else {
@@ -167,6 +237,8 @@ impl AutoUpdate {
             state: layout.update_state().ok(),
             exe,
             said: None,
+            request: if system { layout.update_request().ok() } else { None },
+            root_updater,
         }
     }
 
@@ -192,6 +264,7 @@ impl AutoUpdate {
             last_attempt: self.last_attempt(),
             busy,
             now,
+            root_updater: self.root_updater,
         };
         match decide(&facts, notice) {
             Decision::Ignore => Next::Stay,
@@ -200,6 +273,37 @@ impl AutoUpdate {
                 Next::Stay
             }
             Decision::Apply => self.apply(client, notice, &own, now),
+            Decision::Request => {
+                self.request(&notice.version, now);
+                Next::Stay
+            }
+        }
+    }
+
+    /// Writes the request for root's updater (atomically, mode 600, the worker's) and keeps going:
+    /// root restarts this daemon once the new binaries are in place.
+    fn request(&mut self, version: &str, now: u64) {
+        let Some(path) = self.request.as_deref() else {
+            return;
+        };
+        let text = serde_json::to_string(&Request {
+            version,
+            requested_at: now,
+        })
+        .map_err(|e| e.to_string());
+        match text.and_then(|t| journal::write_private(path, &t)) {
+            Ok(()) => {
+                self.save(now, version, "requested from the root updater");
+                eprintln!(
+                    "rack: daemon: update {version} available; asked the root updater for it ({}); this daemon \
+                     keeps running until root restarts it",
+                    path.display()
+                );
+            }
+            Err(why) => {
+                self.save(now, version, "the request could not be written");
+                eprintln!("rack: daemon: update {version} available, but the request for root failed: {why}");
+            }
         }
     }
 
@@ -322,6 +426,7 @@ mod tests {
             last_attempt: None,
             busy: false,
             now: 10_000,
+            root_updater: false,
         }
     }
 
@@ -376,19 +481,100 @@ mod tests {
     #[test]
     fn a_system_install_only_says_so() {
         let own = v("0.2.2");
-        for install in [Install::System, Install::Broken] {
-            let f = Facts { install, ..facts(&own) };
-            match decide(&f, &notice("0.3.0")) {
-                Decision::Skip(line) => {
-                    assert_eq!(
-                        line,
-                        "update 0.3.0 available; the root updater applies it (a system install's binaries are root's)"
-                    );
-                }
-                other => panic!("{other:?}"),
+        let broken = Facts {
+            install: Install::Broken,
+            root_updater: true,
+            ..facts(&own)
+        };
+        match decide(&broken, &notice("0.3.0")) {
+            Decision::Skip(line) => {
+                assert_eq!(
+                    line,
+                    "update 0.3.0 available; the root updater applies it (a system install's binaries are root's)"
+                );
             }
-            assert_eq!(decide(&f, &notice("0.2.2")), Decision::Ignore);
+            other => panic!("{other:?}"),
         }
+        assert_eq!(decide(&broken, &notice("0.2.2")), Decision::Ignore);
+        // A system install with no root updater: said, never applied by the worker.
+        let system = Facts {
+            install: Install::System,
+            ..facts(&own)
+        };
+        assert!(
+            matches!(decide(&system, &notice("0.3.0")), Decision::Skip(l) if l.contains("no root updater is installed"))
+        );
+        assert_eq!(decide(&system, &notice("0.2.2")), Decision::Ignore);
+    }
+
+    #[test]
+    fn a_system_install_with_the_root_updater_requests_and_never_applies() {
+        let own = v("0.2.2");
+        let f = Facts {
+            install: Install::System,
+            root_updater: true,
+            ..facts(&own)
+        };
+        assert_eq!(decide(&f, &notice("0.3.0")), Decision::Request);
+        assert_eq!(decide(&f, &notice("0.2.2")), Decision::Ignore, "not newer");
+        assert!(matches!(decide(&f, &notice("0.3.0-1")), Decision::Skip(l) if l.contains("stable releases only")));
+        let off = Facts {
+            settings: UpdateSettings::default(),
+            ..f
+        };
+        assert!(matches!(decide(&off, &notice("0.3.0")), Decision::Skip(l) if l.contains("auto is off")));
+        let f = Facts {
+            install: Install::System,
+            root_updater: true,
+            ..facts(&own)
+        };
+        let unknown = Notice {
+            target_known: false,
+            ..notice("0.3.0")
+        };
+        assert!(matches!(decide(&f, &unknown), Decision::Skip(l) if l.contains("target")));
+        let busy = Facts { busy: true, ..f };
+        assert!(matches!(decide(&busy, &notice("0.3.0")), Decision::Later(l) if l.contains("turn")));
+        let recent = Facts {
+            install: Install::System,
+            root_updater: true,
+            last_attempt: Some(9_000),
+            ..facts(&own)
+        };
+        assert!(matches!(decide(&recent, &notice("0.3.0")), Decision::Later(l) if l.contains("less than an hour")));
+        // The key the worker cannot read is no reason: root checks its own key.
+        let no_key = Facts {
+            install: Install::System,
+            root_updater: true,
+            key: Err("no update key is used"),
+            ..facts(&own)
+        };
+        assert_eq!(decide(&no_key, &notice("0.3.0")), Decision::Request);
+    }
+
+    #[test]
+    fn the_request_holds_the_version_and_time_only() {
+        let dir = std::env::temp_dir().join(format!("rack-autoupdate-request-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let layout = Layout::user_in(&dir);
+        let mut updater = AutoUpdate::new(&layout, opted_in(), None);
+        assert!(
+            updater.request.is_none() && !updater.root_updater,
+            "a user install never requests"
+        );
+        let path = dir.join(rack::layout::UPDATE_REQUEST_FILE);
+        updater.request = Some(path.clone());
+        updater.request("0.3.0", 1234);
+        let text = std::fs::read_to_string(&path).expect("request");
+        assert_eq!(text, r#"{"version":"0.3.0","requested_at":1234}"#);
+        let meta = std::fs::metadata(&path).expect("meta");
+        assert_eq!(
+            rack::platform::file_mode(&meta).map(|m| m & 0o777).unwrap_or(0o600),
+            0o600
+        );
+        assert_eq!(updater.last_attempt(), Some(1234), "counts as the hour's attempt");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

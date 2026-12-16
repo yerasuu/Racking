@@ -11,7 +11,17 @@ use super::{Access, Protected, clean_text, normalize_text};
 pub(super) const ESCALATION: &[&str] = &["sudo", "su", "doas", "pkexec", "run0"];
 
 /// `rack` subcommands that change who the worker is, what it may do or which binary runs: the owner's.
-pub(super) const OWNER_COMMANDS: &[&str] = &["mode", "admin", "pause", "link", "unlink", "join", "update", "publish"];
+pub(super) const OWNER_COMMANDS: &[&str] = &[
+    "mode",
+    "admin",
+    "pause",
+    "link",
+    "unlink",
+    "join",
+    "update",
+    "publish",
+    "root-update",
+];
 
 /// `rack daemon` options only the owner uses: vouching for the worker folder's instruction files,
 /// and starting an unattended `claude` child.
@@ -571,6 +581,8 @@ mod tests {
             "rack mode set open --for 1h".to_owned(),
             "rack --state /tmp/s admin pause".to_owned(),
             "rack update".to_owned(),
+            "rack root-update".to_owned(),
+            "/usr/local/bin/rack root-update".to_owned(),
             "rack link".to_owned(),
             "rack unlink a b".to_owned(),
             "rack join CODE --server http://x".to_owned(),

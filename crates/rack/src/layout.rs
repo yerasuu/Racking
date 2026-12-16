@@ -65,6 +65,13 @@ pub const UPDATE_KEY_FILE: &str = "update.pub";
 /// When the daemon last tried to apply an update the server announced, so it tries at most once an
 /// hour across restarts.
 pub const UPDATE_STATE_FILE: &str = "daemon-update.json";
+/// A system install's update request (decision #128, task #131): the worker's daemon writes it in
+/// its state directory when the server announces a newer release, and root's `rack root-update`
+/// (run by `rack-update.path`) reads it as a hint only: a version, nothing root trusts.
+pub const UPDATE_REQUEST_FILE: &str = "update-request.json";
+/// Root's own directory for `rack root-update` (its backoff record and lock). Not in the worker's
+/// state directory, whose entries the worker can rename and replace even when root owns them.
+pub const ROOT_UPDATE_DIR: &str = "/var/lib/rack-update";
 /// The worker's Claude Code settings in a system install's policy directory, root's: written by
 /// `rack install --system`, passed to the daemon's child as `--settings`.
 pub const WORKER_SETTINGS: &str = "worker-settings.json";
@@ -691,6 +698,25 @@ impl Layout {
         Ok(self.state_dir()?.join(UPDATE_STATE_FILE))
     }
 
+    /// The update request of a system install's daemon (`UPDATE_REQUEST_FILE` in the state
+    /// directory), for `rack root-update`.
+    ///
+    /// # Errors
+    ///
+    /// No config directory could be found, or the install is broken.
+    pub fn update_request(&self) -> Result<PathBuf> {
+        Ok(self.state_dir()?.join(UPDATE_REQUEST_FILE))
+    }
+
+    /// The worker's uid that `install.toml` names, in a system install.
+    #[must_use]
+    pub fn worker_uid(&self) -> Option<u32> {
+        match &self.detail {
+            Detail::System { worker_uid, .. } => Some(*worker_uid),
+            Detail::User | Detail::Broken(_) => None,
+        }
+    }
+
     /// The root-owned `--settings` of the daemon's child in a system install (`WORKER_SETTINGS` in
     /// the policy directory); `None` in the user install, where the daemon writes its own.
     #[must_use]
@@ -797,6 +823,7 @@ impl Layout {
         let mut places = vec![self.policy_dir()?.to_path_buf(), self.agent_guide()?];
         places.extend(fixed(SYSTEM_OWNER_DIR));
         places.extend(fixed(SYSTEM_SUDOERS));
+        places.extend(fixed(ROOT_UPDATE_DIR));
         // Only `rack` writes these; the agent's file tools and commands may not (`rm limits.json`
         // would undo main's limits, the log is the record of what it did, the spool and sessions
         // hold job bodies and inbox tokens).
@@ -814,6 +841,8 @@ impl Layout {
                 CHILD_TRUST_FILE,
                 CHILD_SETTINGS_FILE,
                 CHILD_RAN_MARKER,
+                UPDATE_STATE_FILE,
+                UPDATE_REQUEST_FILE,
             ]
             .iter()
             .map(|name| state.join(name)),
@@ -1360,9 +1389,19 @@ mod tests {
                 "daemon-instructions.json",
                 "daemon-child-settings.json",
                 "daemon-child.ran",
+                "daemon-update.json",
+                "update-request.json",
             ] {
                 assert!(sys.places.contains(&Path::new("/var/lib/rack").join(name)), "{name}");
             }
+            // Root's updater directory: the worker cannot write it anyway; named so no tool tries.
+            assert!(sys.places.contains(&PathBuf::from(ROOT_UPDATE_DIR)));
+            assert_eq!(
+                l.update_request().expect("request"),
+                Path::new("/var/lib/rack/update-request.json")
+            );
+            assert_eq!(l.worker_uid(), Some(super::super::system::tests::WORKER));
+            assert_eq!(Layout::user_in(Path::new("/x")).worker_uid(), None);
             assert_eq!(
                 l.worker_settings().as_deref(),
                 Some(Path::new("/etc/rack/worker-settings.json"))

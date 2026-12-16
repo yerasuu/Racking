@@ -12,6 +12,18 @@ pub fn replace_unix(new: &Path, exe: &Path) -> Result<(), String> {
     fs::rename(new, exe).map_err(|e| format!("cannot move the new binary over {}: {e}", exe.display()))
 }
 
+/// Unix, root's updater: links the current `exe` as `old` (replacing an older `old`), so the
+/// previous binary stays for one update. A hard link, so nothing is copied and `exe` is never
+/// without a file; both lie in one directory, so on one file system.
+pub fn keep_old(exe: &Path, old: &Path) -> Result<(), String> {
+    match fs::remove_file(old) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("cannot remove the previous {}: {e}", old.display())),
+    }
+    fs::hard_link(exe, old).map_err(|e| format!("cannot keep {} as {}: {e}", exe.display(), old.display()))
+}
+
 /// Windows refuses to overwrite or delete a running executable but lets it be
 /// renamed, so the old one moves aside to `old` and the new one takes its
 /// name. If that last move fails, the old one is moved back. `old` stays
@@ -84,6 +96,19 @@ mod tests {
         let missing = dir.0.join("missing");
         assert!(replace_unix(&missing, &exe).is_err());
         assert_eq!(read(&exe), "new", "a failed move leaves the binary");
+    }
+
+    #[test]
+    fn keep_old_links_the_current_binary_and_drops_an_older_one() {
+        let dir = TempDir::new();
+        let (new, exe, old) = (dir.0.join(".rack-update"), dir.0.join("rack"), dir.0.join("rack.old"));
+        fs::write(&exe, "v1").expect("exe");
+        fs::write(&old, "v0").expect("older old");
+        fs::write(&new, "v2").expect("new");
+        assert_eq!(keep_old(&exe, &old), Ok(()));
+        assert_eq!(replace_unix(&new, &exe), Ok(()));
+        assert_eq!((read(&exe).as_str(), read(&old).as_str()), ("v2", "v1"));
+        assert!(keep_old(&dir.0.join("missing"), &old).is_err());
     }
 
     #[test]

@@ -23,16 +23,16 @@ use rack::policy::{self, Policy};
 use super::accounts::Accounts;
 use super::runner::Runner;
 use super::source::Program;
-use super::{Content, Ctx, Goal, Owner, Step, When, claude_md, files, local};
+use super::{Content, Ctx, Goal, Owner, Step, When, claude_md, files, local, updater};
 
 pub(crate) const WORKER_USER: &str = "rack-worker";
 pub(crate) const WORKER_GROUP: &str = "rack";
 /// Starts with `rack`, so the protected set of `auto` covers it (`Layout::protected_sources`).
 pub(crate) const UNIT_NAME: &str = "rack-daemon.service";
 const UNIT_DIR: &str = "/etc/systemd/system";
-const POLICY_DIR: &str = "/etc/rack";
-const STATE_DIR: &str = "/var/lib/rack";
-const BIN_DIR: &str = "/usr/local/bin";
+pub(crate) const POLICY_DIR: &str = "/etc/rack";
+pub(crate) const STATE_DIR: &str = "/var/lib/rack";
+pub(crate) const BIN_DIR: &str = "/usr/local/bin";
 /// The worker's Claude Code settings (`rack policy settings` for this install), root's.
 pub(crate) const WORKER_SETTINGS: &str = "worker-settings.json";
 /// The first line of every sudoers file rack writes: a file without it is someone else's.
@@ -97,11 +97,18 @@ impl Places {
     fn home(&self) -> PathBuf {
         self.state_dir().join(WORKER_HOME)
     }
-    fn exe(&self, name: &str) -> PathBuf {
+    pub(crate) fn exe(&self, name: &str) -> PathBuf {
         self.at(BIN_DIR).join(name)
     }
     fn unit(&self) -> PathBuf {
-        self.at(UNIT_DIR).join(UNIT_NAME)
+        self.unit_named(UNIT_NAME)
+    }
+    pub(crate) fn unit_named(&self, name: &str) -> PathBuf {
+        self.at(UNIT_DIR).join(name)
+    }
+    /// A `--root` prefix: `systemctl` runs offline, with no `--now` and no `daemon-reload`.
+    pub(crate) fn is_staged(&self) -> bool {
+        self.prefix.is_some()
     }
     fn sudoers(&self) -> PathBuf {
         self.at(SYSTEM_SUDOERS)
@@ -156,6 +163,10 @@ pub(crate) struct SystemFacts {
     pub(crate) installer_version: String,
     /// Whether the worker's global instructions get the Racking section (not `--no-claude-md`).
     pub(crate) claude_md: bool,
+    /// `--update-key FILE`: the text `update.pub` gets (minisign's format), or why FILE is no key.
+    pub(crate) new_key: Option<std::result::Result<String, String>>,
+    /// `/etc/rack/update.pub` is there already: the root updater stays installed.
+    pub(crate) has_update_key: bool,
 }
 
 /// What the owner asked for.
@@ -198,6 +209,7 @@ impl SystemFacts {
         sudo: Sudo,
         runner: &dyn Runner,
         claude_md: bool,
+        update_key: Option<&Path>,
     ) -> Result<Self> {
         let prefix = root.prefix().map(Path::to_path_buf);
         let places = Places { prefix };
@@ -255,6 +267,12 @@ impl SystemFacts {
             installed_at: rfc3339(rack::policy::journal::now()),
             installer_version: env!("CARGO_PKG_VERSION").to_owned(),
             claude_md,
+            new_key: update_key.map(|path| {
+                crate::update::read_key(path)
+                    .map(|k| k.file_text())
+                    .map_err(|e| e.to_string())
+            }),
+            has_update_key: updater::key_present(&places.owner_file(rack::layout::UPDATE_KEY_FILE)),
             accounts,
             places,
         })
@@ -336,7 +354,7 @@ impl SystemFacts {
 
     /// `systemctl` for `verb UNIT`: offline (`--root=DIR`) on a staged root, where only `enable`,
     /// `disable` and `is-enabled` make sense.
-    fn systemctl(&self, verb: &[&str]) -> Vec<String> {
+    pub(crate) fn systemctl(&self, verb: &[&str]) -> Vec<String> {
         let mut args: Vec<String> = self
             .places
             .prefix
@@ -346,6 +364,11 @@ impl SystemFacts {
         args.extend(verb.iter().map(|s| (*s).to_owned()));
         args
     }
+}
+
+/// `SystemFacts::systemctl`, for the updater's steps.
+pub(crate) fn systemctl_args(f: &SystemFacts, verb: &[&str]) -> Vec<String> {
+    f.systemctl(verb)
 }
 
 fn settings(policy: Option<&Policy>, sudo: Sudo) -> std::result::Result<String, String> {
@@ -464,6 +487,9 @@ pub(crate) fn refusal(f: &SystemFacts, task: Task, force: bool) -> Option<RackEr
     }
     if let Some(why) = &f.user_daemon {
         return usage(why.clone());
+    }
+    if let Some(Err(why)) = &f.new_key {
+        return usage(format!("--update-key {why}"));
     }
     if let Some(why) = std::iter::once(&f.rack_src)
         .chain(&f.mcp_src)
@@ -601,6 +627,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                     anchor: Some(p.state_dir()),
                 });
             }
+            steps.extend(updater::install_steps(f));
             steps.push(owned(p.unit(), Content::Text(f.unit_text()), Owner::Root, 0o644));
             if p.prefix.is_none() {
                 steps.push(Step::Run {
@@ -614,6 +641,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                 args: f.systemctl(&["enable", UNIT_NAME]),
                 when: When::Always,
             });
+            steps.extend(updater::enable_steps(f));
             // The grant goes in last but one, right before install.toml, so that every step that can
             // fail has run before it; `execute` takes it out again if install.toml then fails.
             steps.push(Step::Sudoers {
@@ -648,6 +676,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
             steps.push(Step::Note {
                 text: format!("start the daemon when rack.conf is in place: sudo systemctl start {UNIT_NAME}"),
             });
+            steps.extend(updater::notes(f).into_iter().map(|text| Step::Note { text }));
             steps
         }
         Goal::Uninstall { purge } => {
@@ -669,6 +698,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
                 path: p.unit(),
                 only_if_content: None,
             });
+            steps.extend(updater::uninstall_steps(f));
             if p.prefix.is_none() {
                 steps.push(Step::Run {
                     program: "systemctl",
@@ -702,6 +732,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
             }
             if purge {
                 steps.push(Step::RemoveTree { path: p.state_dir() });
+                steps.push(updater::purge_step(f));
                 steps.push(Step::Run {
                     program: "userdel",
                     args: with_prefix(s(&[WORKER_USER])),
@@ -733,6 +764,15 @@ pub(crate) fn verify_extra(f: &SystemFacts, root: &SystemRoot, runner: &dyn Runn
     if ran.stdout.trim() != "enabled" {
         drift.push(format!("{UNIT_NAME} is not enabled ({})", ran.said()));
     }
+    if updater::wanted(f) {
+        let ran = runner.run("systemctl", &f.systemctl(&["is-enabled", updater::PATH_UNIT]))?;
+        let said = if ran.stdout.trim().is_empty() {
+            ran.said()
+        } else {
+            ran.stdout.clone()
+        };
+        drift.extend(updater::drift(f, Some(&said)));
+    }
     if let Some(why) = f.accounts.suspicious(
         WORKER_USER,
         Path::new(&format!("{STATE_DIR}/{WORKER_HOME}")),
@@ -763,6 +803,7 @@ pub(crate) fn verify_extra(f: &SystemFacts, root: &SystemRoot, runner: &dyn Runn
     if f.mcp_src.is_some() {
         root_files.push(p.exe("racking-mcp"));
     }
+    root_files.extend(updater::root_files(f));
     let trust = Trust::Root(root.clone());
     drift.extend(root_files.iter().filter_map(|path| trust.check(path)));
     Ok(drift)

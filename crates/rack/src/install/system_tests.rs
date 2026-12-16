@@ -79,6 +79,8 @@ impl Stage {
             installed_at: "2026-12-15T18:00:00Z".to_owned(),
             installer_version: "0.0.0-test".to_owned(),
             claude_md: true,
+            new_key: None,
+            has_update_key: false,
         }
     }
 
@@ -687,4 +689,229 @@ fn a_dry_run_before_the_worker_exists_says_the_section_is_missing() {
         .expect("step");
     assert_eq!(DryRun(&ctx).apply(step).expect("dry"), Outcome::Would);
     assert!(!s.at("/var/lib/rack").exists());
+}
+
+const TEST_PUB: &str = include_str!("../../../../testdata/minisign/test.pub");
+
+fn has_file(steps: &[Step], name: &str) -> bool {
+    steps
+        .iter()
+        .any(|st| matches!(st, Step::OwnedFile { path, .. } if path.ends_with(name)))
+}
+
+#[test]
+fn the_root_updater_comes_with_a_key_and_only_with_one() {
+    let s = Stage::new("updater-plan");
+    s.accounts(false);
+    let mut f = s.facts(Sudo::Actions);
+    // No key: no updater, units of an earlier install taken away, and a note saying so.
+    let none = plan(&f, Goal::Install);
+    assert!(!has_file(&none, updater::PATH_UNIT) && !has_file(&none, updater::SERVICE_UNIT));
+    assert!(!has_file(&none, "update.pub"));
+    assert!(none.iter().any(|st| matches!(
+        st,
+        Step::RemoveFile { path, .. } if path.ends_with(updater::PATH_UNIT)
+    )));
+    assert!(
+        none.iter()
+            .any(|st| matches!(st, Step::Note { text } if text.contains("no update key")))
+    );
+    // A key given: the key, root's directory and both units, enabled after the daemon's unit.
+    f.new_key = Some(Ok(TEST_PUB.to_owned()));
+    let with = plan(&f, Goal::Install);
+    assert_eq!(with, plan(&f, Goal::Install), "pure");
+    let key = position(&with, |st| {
+        matches!(
+            st,
+            Step::OwnedFile { path, owner: Owner::Root, mode: 0o644, content: Content::Text(t) }
+                if path == &s.at("/etc/rack/update.pub") && t == TEST_PUB
+        )
+    });
+    let dir = position(
+        &with,
+        |st| matches!(st, Step::OwnedDir { path, owner: Owner::Root, mode: 0o755 } if path == &s.at("/var/lib/rack-update")),
+    );
+    let service = position(
+        &with,
+        |st| matches!(st, Step::OwnedFile { path, .. } if path.ends_with(updater::SERVICE_UNIT)),
+    );
+    let path_unit = position(
+        &with,
+        |st| matches!(st, Step::OwnedFile { path, .. } if path.ends_with(updater::PATH_UNIT)),
+    );
+    let enable = position(
+        &with,
+        |st| matches!(st, Step::Run { args, .. } if args.last().is_some_and(|a| a == updater::PATH_UNIT)),
+    );
+    let sudoers = position(&with, |st| matches!(st, Step::Sudoers { .. }));
+    assert!(key < dir && dir < service && service < path_unit && path_unit < enable && enable < sudoers);
+    let Step::Run { args, .. } = &with[enable] else {
+        panic!()
+    };
+    assert_eq!(args[0], format!("--root={}", s.dir.display()), "offline on a stage");
+    assert!(!args.contains(&"--now".to_owned()));
+    assert!(
+        !with
+            .iter()
+            .any(|st| matches!(st, Step::Note { text } if text.contains("no update key")))
+    );
+    // A key already there: kept as it is (owner and mode set), the updater stays.
+    f.new_key = None;
+    f.has_update_key = true;
+    let kept = plan(&f, Goal::Install);
+    assert!(has_file(&kept, updater::PATH_UNIT));
+    assert!(kept.iter().any(|st| matches!(
+        st,
+        Step::FixMeta { path, owner: Owner::Root, mode: 0o644 } if path.ends_with("update.pub")
+    )));
+    // On the real root the path unit is started too, after daemon-reload.
+    f.places.prefix = None;
+    let real = plan(&f, Goal::Install);
+    let reload = position(
+        &real,
+        |st| matches!(st, Step::Run { args, .. } if args == &["daemon-reload"]),
+    );
+    let enable = position(
+        &real,
+        |st| matches!(st, Step::Run { args, .. } if args == &["enable", "--now", updater::PATH_UNIT]),
+    );
+    assert!(reload < enable);
+}
+
+#[test]
+fn the_unit_texts_run_root_update_hardened() {
+    let service = updater::service_unit_text();
+    for line in [
+        "Type=oneshot",
+        "User=root",
+        "ExecStart=/usr/local/bin/rack root-update",
+        "ProtectSystem=strict",
+        "ReadWritePaths=/usr/local/bin /var/lib/rack /var/lib/rack-update /etc/rack /run",
+        "PrivateTmp=yes",
+        "NoNewPrivileges=yes",
+        "TimeoutStartSec=600",
+    ] {
+        assert!(service.contains(&format!("\n{line}\n")), "{line}");
+    }
+    assert!(!service.contains("PrivateNetwork"), "it downloads from the LAN server");
+    let path = updater::path_unit_text();
+    assert!(path.contains("\nPathChanged=/var/lib/rack/update-request.json\n"));
+    assert!(path.contains("\nUnit=rack-update.service\n"));
+}
+
+#[test]
+fn a_bad_update_key_is_refused_before_anything() {
+    let s = Stage::new("updater-refuse");
+    s.accounts(false);
+    let mut f = s.facts(Sudo::Actions);
+    f.new_key = Some(Err("not a minisign public key".to_owned()));
+    let err = refusal(&f, Task::Install, false).expect("refused");
+    assert!(
+        matches!(&err, RackError::Usage(m) if m.contains("--update-key not a minisign public key")),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_updater_installs_verifies_drifts_and_uninstalls() {
+    let s = Stage::new("updater-real");
+    s.accounts(true);
+    let mut f = s.facts(Sudo::Actions);
+    f.new_key = Some(Ok(TEST_PUB.to_owned()));
+    let runner = enabled();
+    let ctx = s.ctx(&runner);
+    let steps = plan(&f, Goal::Install);
+    // A dry run first changes nothing.
+    execute(&steps, &mut DryRun(&ctx)).expect("dry");
+    assert!(!s.at("/etc/rack/update.pub").exists() && runner.calls.borrow().is_empty());
+    execute(&steps, &mut Real(&ctx)).expect("install");
+    for (path, mode) in [
+        ("/etc/rack/update.pub", 0o644),
+        ("/var/lib/rack-update", 0o755),
+        ("/etc/systemd/system/rack-update.service", 0o644),
+        ("/etc/systemd/system/rack-update.path", 0o644),
+    ] {
+        assert_eq!(mode_of(&s.at(path)), mode, "{path}");
+    }
+    assert_eq!(fs::read_to_string(s.at("/etc/rack/update.pub")).expect("key"), TEST_PUB);
+    assert!(
+        runner
+            .calls
+            .borrow()
+            .iter()
+            .any(|c| c == &format!("systemctl --root={} enable rack-update.path", s.dir.display()))
+    );
+    // A later run without --update-key sees the key and keeps everything as it is.
+    f.new_key = None;
+    f.has_update_key = true;
+    let kept = plan(&f, Goal::Install);
+    assert!(verify(&kept, &ctx).expect("verify").is_empty());
+    let extra = verify_extra(&f, &s.root(), &runner).expect("extra");
+    assert!(extra.is_empty(), "{extra:?}");
+    assert!(super::super::updater_notes(&f).is_empty());
+    // Drift: a unit removed, the key not a key, the path unit disabled.
+    fs::remove_file(s.at("/etc/systemd/system/rack-update.path")).expect("rm unit");
+    fs::write(s.at("/etc/rack/update.pub"), "not a key\n").expect("spoil key");
+    let drift = verify(&kept, &ctx).expect("verify").join("\n");
+    assert!(
+        drift.contains("missing:") && drift.contains("rack-update.path"),
+        "{drift}"
+    );
+    let disabled = Recording {
+        answers: vec![(
+            "systemctl --root=",
+            Ran {
+                code: Some(1),
+                stdout: "disabled\n".to_owned(),
+                stderr: String::new(),
+            },
+        )],
+        ..Recording::default()
+    };
+    let extra = verify_extra(&f, &s.root(), &disabled).expect("extra").join("\n");
+    assert!(extra.contains("rack-update.path is not enabled (disabled)"), "{extra}");
+    assert!(extra.contains("the update key:"), "{extra}");
+    // Without any key, --verify says so and calls it no drift.
+    let mut bare = s.facts(Sudo::Actions);
+    bare.has_update_key = false;
+    let notes = super::super::updater_notes(&bare);
+    assert!(notes.len() == 1 && notes[0].contains("the root updater"), "{notes:?}");
+    // Repair, then uninstall: the units and the .old binaries go, the key stays; --purge takes
+    // root's directory.
+    fs::write(s.at("/etc/rack/update.pub"), TEST_PUB).expect("key back");
+    execute(&kept, &mut Real(&ctx)).expect("repair");
+    fs::write(s.at("/usr/local/bin/rack.old"), b"previous").expect("old");
+    runner.calls.borrow_mut().clear();
+    let gone = plan(&f, Goal::Uninstall { purge: false });
+    let disable_daemon = position(
+        &gone,
+        |st| matches!(st, Step::Run { args, .. } if args.last().is_some_and(|a| a == UNIT_NAME)),
+    );
+    let disable_updater = position(
+        &gone,
+        |st| matches!(st, Step::Run { args, .. } if args.last().is_some_and(|a| a == updater::PATH_UNIT)),
+    );
+    assert!(disable_daemon < disable_updater);
+    execute(&gone, &mut Real(&ctx)).expect("uninstall");
+    for path in [
+        "/etc/systemd/system/rack-update.path",
+        "/etc/systemd/system/rack-update.service",
+        "/usr/local/bin/rack.old",
+    ] {
+        assert!(!s.at(path).exists(), "{path}");
+    }
+    assert!(s.at("/etc/rack/update.pub").exists(), "the key stays with /etc/rack");
+    assert!(
+        s.at("/var/lib/rack-update").is_dir(),
+        "root's record stays without --purge"
+    );
+    assert_eq!(
+        runner.calls.borrow().clone(),
+        [
+            format!("systemctl --root={} disable {UNIT_NAME}", s.dir.display()),
+            format!("systemctl --root={} disable rack-update.path", s.dir.display())
+        ]
+    );
+    execute(&plan(&f, Goal::Uninstall { purge: true }), &mut Real(&ctx)).expect("purge");
+    assert!(!s.at("/var/lib/rack-update").exists());
 }

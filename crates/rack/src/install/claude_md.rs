@@ -141,7 +141,13 @@ fn refused(path: &Path, why: &str) -> RackError {
 
 /// The directory that holds the worker's file, opened through checked descriptors, and the path
 /// of the file through it. `None` when a directory on the way is missing and `create` is false.
-fn worker_dir(place: Place, anchor: &Path, ids: (u32, u32), create: bool) -> Result<Option<(File, PathBuf)>> {
+/// Also root's way to the worker's update request (`root_update::request`).
+pub(crate) fn worker_dir(
+    place: Place,
+    anchor: &Path,
+    ids: (u32, u32),
+    create: bool,
+) -> Result<Option<(File, PathBuf)>> {
     let rel = place
         .path
         .strip_prefix(anchor)
@@ -205,8 +211,9 @@ fn worker_dir(place: Place, anchor: &Path, ids: (u32, u32), create: bool) -> Res
 }
 
 /// Reads the worker's file at `path` (a path through an open directory) as root: only a regular
-/// file of the worker's with one link, so no link or hard link makes root read another file.
-fn read_worker_file(shown: &Path, path: &Path, uid: u32) -> Result<Option<(String, u32)>> {
+/// file of the worker's with one link, so no link or hard link makes root read another file, and
+/// at most `max` bytes of it.
+pub(crate) fn read_worker_file(shown: &Path, path: &Path, uid: u32, max: u64) -> Result<Option<(String, u32)>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -227,11 +234,18 @@ fn read_worker_file(shown: &Path, path: &Path, uid: u32) -> Result<Option<(Strin
         return Err(refused(shown, "it was replaced while being opened"));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
+    file.take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| local(shown.display(), e))?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err(refused(shown, "larger than 1 MiB"));
+    if bytes.len() as u64 > max {
+        let size = if max.is_multiple_of(1 << 20) {
+            format!("{} MiB", max >> 20)
+        } else if max.is_multiple_of(1024) {
+            format!("{} KiB", max >> 10)
+        } else {
+            format!("{max} bytes")
+        };
+        return Err(refused(shown, &format!("larger than {size}")));
     }
     let text = String::from_utf8(bytes).map_err(|_| RackError::Local(format!("{} is not UTF-8", shown.display())))?;
     let mode = platform::file_mode(&meta).map_or(0o600, |m| m & 0o777);
@@ -283,7 +297,7 @@ fn read_with_mode(place: Place, ctx: &Ctx) -> Result<Option<(String, u32)>> {
         return Ok(None);
     };
     match worker_dir(place, anchor, ids, false)? {
-        Some((_dir, file)) => read_worker_file(place.path, &file, ids.0),
+        Some((_dir, file)) => read_worker_file(place.path, &file, ids.0, MAX_BYTES),
         None => Ok(None),
     }
 }

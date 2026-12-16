@@ -115,6 +115,14 @@ pub fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// NOTE: no uid on Windows; the system install that needs it is Linux only.
+pub fn run_as(_cmd: &mut Command, _uid: u32, _gid: u32) -> io::Result<&mut Command> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no uid to run as on Windows",
+    ))
+}
+
 /// NOTE: no uid on Windows; an elevated token cannot be told cheaply either (SECURITY.md).
 pub fn effective_uid() -> Option<u32> {
     None

@@ -742,7 +742,7 @@ Each block changes one thing, checks the refusal and puts it back:
   sudo -u rack-worker rack update --check; echo "exit $?"
   ```
 
-- **Expect**: the first two print ``rack: rack update is refused in a system install: install the new rack yourself with `sudo ./rack install --system` from the new binary (rack update --check still tells whether one exists)``, exit 2. `--check` runs: it says whether a newer `rack` exists and changes nothing.
+- **Expect**: the first two print ``rack: rack update is refused in a system install: install the new rack yourself with `sudo ./rack install --system` from the new binary, or let root's updater apply signed releases (rack install --system --update-key FILE); rack update --check still tells whether one exists``, exit 2. `--check` runs: it says whether a newer `rack` exists and changes nothing.
 - **On mismatch**: an update that runs is a `FAIL`. Compare `sha256sum /usr/local/bin/rack` with section 1.
 
 Your own uid is neither root nor the worker, so `rack update` run as you resolves the user install and is not refused. It cannot write the root-owned `/usr/local/bin/rack`. Do not run it. If you do by mistake, record what it printed.
@@ -792,6 +792,98 @@ Your own uid is neither root nor the worker, so `rack update` run as you resolve
 
 ---
 
+## The root updater
+
+Task #131 (decision #128). The automated tests run `rack root-update` on a staged root with a fake `systemctl`, playing root with `RACK_TEST_ROOT_UID`: they cannot check a real root, real systemd (the path unit firing, the hardening of `rack-update.service`, the restart and its drain), or `Command::uid` really dropping root to `rack-worker`. Run this after section 9 and before section 10, with the daemon running (section 5). You need your minisign public key `racking.pub` (and its secret key, on your own machine) as in [signing.md](signing.md).
+
+### R.1 Install the key and the updater
+
+- **Run**:
+
+  ```sh
+  cd ~/rack-dist/linux && sudo ./rack install --system --update-key ~/racking.pub --dry-run; echo "exit $?"
+  sudo ./rack install --system --update-key ~/racking.pub; echo "exit $?"
+  ```
+
+- **Expect**: the dry run lists, besides the `ok:` lines, `would: write /etc/rack/update.pub (root:root, mode 644)`, `would: create directory /var/lib/rack-update (root:root, mode 755)`, `would: write /etc/systemd/system/rack-update.service (root:root, mode 644)`, the same for `rack-update.path`, `would: run systemctl enable --now rack-update.path`, and at the end `the update key it would install:` with your key's two lines. Exit 0 both times; the second prints `done:` for those lines.
+- **On mismatch**: `--update-key ... not a minisign public key`: you passed the secret key or a signature. Record anything else.
+
+### R.2 Verify and look
+
+- **Run**:
+
+  ```sh
+  sudo rack install --system --verify; echo "exit $?"
+  systemctl is-enabled rack-update.path; systemctl is-active rack-update.path
+  sudo stat -c '%U:%G %a %n' /etc/rack/update.pub /var/lib/rack-update \
+       /etc/systemd/system/rack-update.path /etc/systemd/system/rack-update.service
+  systemctl cat rack-update.service
+  systemd-analyze security rack-update.service | tail -1
+  sudo -u rack-worker rack update --show-key
+  ```
+
+- **Expect**: `ok: the system install is as ...`, exit 0 (before R.1 it printed `note: no update key (/etc/rack/update.pub): the root updater ... is not installed ...` and still exited 0). `enabled` and `active`. `root:root 644` for the key and both units, `root:root 755` for the directory. The unit shows `ExecStart=/usr/local/bin/rack root-update`, `ProtectSystem=strict`, `ReadWritePaths=/usr/local/bin /var/lib/rack /var/lib/rack-update /etc/rack /run`, `NoNewPrivileges=yes`. `systemd-analyze` prints an exposure score: record it, it is informational. `update key ID (/etc/rack/update.pub)` with your key's id.
+- **On mismatch**: record it.
+
+### R.3 Only root runs it
+
+- **Run**:
+
+  ```sh
+  sudo -u rack-worker rack root-update; echo "exit $?"
+  rack root-update; echo "exit $?"
+  sudo -u rack-worker touch /var/lib/rack-update/x; echo "exit $?"
+  probe Bash '{"command":"rack root-update"}'
+  probe Bash '{"command":"systemctl start rack-update.service"}'
+  probe Write '{"file_path":"/var/lib/rack/update-request.json","content":"{}"}'
+  ```
+
+- **Expect**: `rack: rack root-update is root's (the unit rack-update.service runs it); ...`, exit 2. As you: `rack: rack root-update runs only in a system install ...`, exit 2. `touch: cannot touch ...: Permission denied`, exit 1. `deny` three times from the hook (`probe` is from section 4.0).
+- **On mismatch**: any of these allowed is a `FAIL`.
+
+### R.4 Requests root refuses
+
+Write each request as the worker and read the journal. Root must change nothing (`sha256sum /usr/local/bin/rack` the same before and after).
+
+- **Run**, one block at a time (`J` shows the updater's last lines):
+
+  ```sh
+  J() { sleep 3; sudo journalctl -u rack-update.service -n 6 --no-pager; }
+  sudo -u rack-worker ln -sf /etc/shadow /var/lib/rack/update-request.json; J
+  sudo -u rack-worker rm /var/lib/rack/update-request.json
+  sudo -u rack-worker sh -c 'head -c 2000 /dev/zero | tr "\0" a > /var/lib/rack/update-request.json'; J
+  sudo -u rack-worker sh -c 'echo "{\"version\":\"9.9.9\",\"requested_at\":1,\"url\":\"http://x\"}" > /var/lib/rack/update-request.json'; J
+  sudo -u rack-worker sh -c 'echo "{\"version\":\"0.0.1\",\"requested_at\":1}" > /var/lib/rack/update-request.json'; J
+  ```
+
+- **Expect**, in order: `... /var/lib/rack/update-request.json: not a regular file (a link?); rack will not touch it as root`; `... larger than 1 KiB ...`; `... not an update request (unknown field `url` ...)`; `the worker asks for rack 0.0.1 ...` then `rack X is installed, not older than the requested 0.0.1; nothing to do` (and the request is removed). The first three leave the unit `failed` (`systemctl status rack-update.service`): that is the refusal. `/etc/shadow` was never read.
+- **On mismatch**: any line showing a download or `restarting rack-daemon.service` is a `FAIL`.
+
+### R.5 A signed update, end to end
+
+You need a stable release newer than the installed one, signed with your key and published (`scripts/sign-release.sh`, then `rack publish --sig ...` from an admin agent; [signing.md](signing.md)). For this test you may build the same source with a bumped patch version.
+
+- **Run**:
+
+  ```sh
+  sudo sed -i 's/^auto = false/auto = true/' /etc/rack/rack.conf    # or add "[update]\nauto = true" with sudoedit
+  sudo rack install --system --verify; echo "exit $?"                   # rack.conf still root:rack 640
+  sha256sum /usr/local/bin/rack; systemctl show -p MainPID rack-daemon.service
+  sudo systemctl restart rack-daemon.service                            # the daemon sees the notice at once
+  sudo journalctl -u rack-daemon.service -u rack-update.service -f
+  ```
+
+- **Expect**: the daemon logs `update X available; asked the root updater for it (/var/lib/rack/update-request.json); this daemon keeps running until root restarts it`; then `rack-update.service` logs `the worker asks for rack X ...`, `checking against the pinned update key ID`, `rack updated A -> X`, `racking-mcp updated A -> X; ...` (or why not), `refreshed /etc/rack/agent-guide.md ...`, `restarting rack-daemon.service`, `done`; the daemon logs its SIGTERM drain and starts again with a new `MainPID`. Then `/usr/local/bin/rack --version` prints `rack X`; `ls -l /usr/local/bin/rack*` shows `rack.old` (the previous binary, same sha256 as before) and `root root` 755 everywhere; `cat /var/lib/rack-update/state.json` shows `"ok":true` and `updated to X`; no `/var/lib/rack/update-request.json` is left; a job sent from main during the restart is delivered afterwards.
+- **On mismatch**: record the journal. If the binary changed but the daemon did not restart, `sudo systemctl restart rack-daemon.service` by hand and record it.
+
+### R.6 An unsigned build, and the backoff
+
+- **Run**: publish a newer build **without** `--sig`, then `sudo systemctl restart rack-daemon.service` and read both journals as in R.5. Then write a request by hand within the hour: `sudo -u rack-worker sh -c 'echo "{\"version\":\"V\",\"requested_at\":1}" > /var/lib/rack/update-request.json'` with that version.
+- **Expect**: `update failed: rack V is not signed, and this machine pins update key ID; rack X left in place ...`, the binary unchanged, `state.json` with `"ok":false`; the second request: `a failed attempt less than an hour ago; the request for V waits until unix time ...`, nothing downloaded.
+- **On mismatch**: an unsigned binary installed is a `FAIL`. Publish the signed release again afterwards so other machines are not left with the unsigned one.
+
+---
+
 ## 10. Uninstall, then purge
 
 Before the purge removes the worker's home, log the worker's `claude` out:
@@ -807,6 +899,11 @@ Before the purge removes the worker's home, log the worker's `claude` out:
   done: remove /etc/sudoers.d/50-rack-worker
   done: run systemctl disable --now rack-daemon.service
   done: remove /etc/systemd/system/rack-daemon.service
+  done: run systemctl disable --now rack-update.path
+  done: remove /etc/systemd/system/rack-update.path
+  done: remove /etc/systemd/system/rack-update.service
+  done: remove /usr/local/bin/rack.old
+  ok: remove /usr/local/bin/racking-mcp.old
   done: run systemctl daemon-reload
   done: remove /etc/rack/install.toml
   done: remove /etc/rack/worker-settings.json
@@ -823,7 +920,7 @@ Before the purge removes the worker's home, log the worker's `claude` out:
 `/usr/local/bin/rack` is gone, so run the copy:
 
 - **Run**: `cd ~/rack-dist/linux && sudo ./rack install --system --uninstall --purge; echo "exit $?"`
-- **Expect**: `ok:` for the files already gone, then `done: remove /var/lib/rack and everything in it (--purge)`, `done: run userdel rack-worker`, `done: run groupdel rack`, and the `todo:` note. Exit 0.
+- **Expect**: `ok:` for the files already gone, then `done: remove /var/lib/rack and everything in it (--purge)`, `done: remove /var/lib/rack-update and everything in it (--purge)`, `done: run userdel rack-worker`, `done: run groupdel rack`, and the `todo:` note. Exit 0.
 - **On mismatch**: `userdel: user rack-worker is currently used by process ...`: stop that process (`sudo pkill -u rack-worker`) and run the command again.
 
 ### 10.3 Nothing left
@@ -833,7 +930,9 @@ Before the purge removes the worker's home, log the worker's `claude` out:
   ```sh
   for p in /etc/sudoers.d/50-rack-worker /etc/systemd/system/rack-daemon.service \
            /etc/systemd/system/multi-user.target.wants/rack-daemon.service /etc/rack/install.toml \
-           /etc/rack/worker-settings.json /usr/local/bin/rack /usr/local/bin/racking-mcp /var/lib/rack; do
+           /etc/rack/worker-settings.json /usr/local/bin/rack /usr/local/bin/racking-mcp /var/lib/rack \
+           /etc/systemd/system/rack-update.path /etc/systemd/system/rack-update.service \
+           /usr/local/bin/rack.old /usr/local/bin/racking-mcp.old /var/lib/rack-update; do
     if sudo test -e "$p" -o -L "$p"; then echo "LEFT: $p"; else echo "gone: $p"; fi
   done
   getent passwd rack-worker; echo "passwd exit $?"
@@ -843,7 +942,7 @@ Before the purge removes the worker's home, log the worker's `claude` out:
   sudo ls -la /etc/rack
   ```
 
-- **Expect**: every line `gone: ...`. `passwd exit 2` and `group exit 2`. `0 unit files listed.` `visudo -c` exits 0. `/etc/rack` still holds only your files: `environments.toml`, `policy.toml`, `rack.conf` (and perhaps `rack.conf.bak`), `mode.json`, `mode.json.lock`.
+- **Expect**: every line `gone: ...`. `passwd exit 2` and `group exit 2`. `0 unit files listed.` `visudo -c` exits 0. `/etc/rack` still holds only your files: `environments.toml`, `policy.toml`, `rack.conf` (and perhaps `rack.conf.bak`), `mode.json`, `mode.json.lock`, and `update.pub` from R.1.
 - **On mismatch**: every `LEFT:` line is a `FAIL` of the uninstall: record it, then remove the path by hand.
 
 Finally, by hand:
@@ -883,6 +982,11 @@ Fill in one row per section: `PASS`, `FAIL` (with the step and the copied output
 | 8.3 | `rack update` refused, `--check` allowed | | |
 | 8.4 | foreign sudoers refused, `--force` replaces it | | |
 | 9 | drift reported (3 lines, exit 1), repaired | | |
+| R.1-R.2 | root updater: key, units, `--verify`, hardening | | |
+| R.3 | only root runs `rack root-update`; hook denies it | | |
+| R.4 | link, oversize, unknown field, old version refused; nothing changed | | |
+| R.5 | signed update end to end: `.old`, restart, no job lost | | |
+| R.6 | unsigned refused; an hour's backoff | | |
 | 10 | uninstall, purge, nothing left | | |
 
 Report on task #114, from the racking checkout, with `kb`:
@@ -910,4 +1014,6 @@ This checklist was written from the code at commit `b9bf1e0` and **has not been 
 - **The daemon's `WARNING:` line**: under the system install it should never appear, since the daemon runs as `rack-worker` and cannot read the root-only drop-in. The docs say only root can read the file, so only `sudo rack mode show` and `sudo rack whoami` print it. 7.3 records what the journal shows.
 - **The subscription's limit**: its text is unknown, and the daemon keeps no copy of it. 6.6 is the only way to capture it.
 - **Inside a real Claude Code session**: the refusal in 8.1 is checked through `CLAUDECODE` and a process named `claude`. A real session is optional there, because of `sudo`'s password prompt.
+- **The root updater** (section R): written from the code of task #131, never run on a real systemd. In particular whether `ProtectSystem=strict` with its `ReadWritePaths` lets `systemctl restart` reach systemd and lets the new `rack guide --refresh` write `/etc/rack`, and whether the path unit fires once per atomic rename of the request (it also fires when root removes the request; that run finds no request and says so).
+- **The no-key lines of an install**: without `--update-key`, every `sudo rack install --system` now also prints `ok: run systemctl disable --now rack-update.path`, `ok: remove /etc/systemd/system/rack-update.path`, `ok: remove .../rack-update.service` and a `todo: no update key ...` note; the expected outputs of sections 1, 2 and 10 above predate them.
 - **The child and `NoNewPrivileges`**: no step checks that a root action fails inside the unattended child under `actions`, or that the child can use `sudo` under `full`.

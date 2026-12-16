@@ -72,7 +72,7 @@ rack update --set-key racking.pub     # writes update.pub into rack's config dir
 rack update --show-key                # update key 95546C2D8A39262F (~/.config/rack/update.pub)
 ```
 
-Compare the id with the one in the first line of your `racking.pub` (`untrusted comment: minisign public key ...`). From then on `rack update` refuses a binary whose signature does not verify against that key, is missing, or whose trusted comment names another version than the server offers (or another target or program). In a system install the key is root's file `/etc/rack/update.pub`, which root installs (`install -o root -g root -m 644 racking.pub /etc/rack/update.pub`); the worker cannot change it. `rack install --system` does not take a key yet.
+Compare the id with the one in the first line of your `racking.pub` (`untrusted comment: minisign public key ...`). From then on `rack update` refuses a binary whose signature does not verify against that key, is missing, or whose trusted comment names another version than the server offers (or another target or program). In a system install the key is root's file `/etc/rack/update.pub`, which root installs with `sudo rack install --system --update-key racking.pub` (it checks the file is a minisign public key, writes it root:root 644 and installs the root updater with it, [updating.md](updating.md#system-installs)); the worker cannot change it.
 
 The trusted comment matters: `scripts/sign-release.sh` signs with `-t "racking VERSION TARGET NAME"`, which binds the version, so an older signed binary cannot be served as a newer one. A signature made by hand without `-t` binds the bytes only; sign with the script.
 
@@ -80,7 +80,7 @@ The trusted comment matters: `scripts/sign-release.sh` signs with `-t "racking V
 
 What the first version does and does not do:
 
-- **Rotation**: generate a new key, sign new releases with it, and pin the new public key on every machine by hand (`rack update --set-key racking.pub`, which replaces the old pin; root's `/etc/rack/update.pub` in a system install). Machines still pinning the old key will reject releases signed by the new one; there is no automatic key handover, because an automatic handover signed by a stolen key would defeat the point.
+- **Rotation**: generate a new key, sign new releases with it, and pin the new public key on every machine by hand (`rack update --set-key racking.pub`, which replaces the old pin; `sudo rack install --system --update-key racking.pub` in a system install). Machines still pinning the old key will reject releases signed by the new one; there is no automatic key handover, because an automatic handover signed by a stolen key would defeat the point.
 - **Revocation**: there is no revocation list. If the key is compromised, the answer is to stop trusting it: every machine must replace the pin (which makes the old key's signatures be refused), then you publish new releases signed with the new key. Until a machine is re-pinned, it still trusts the stolen key. Nothing tells machines about the compromise automatically.
 - A lost key (not stolen) is the same operation: new key, re-pin everywhere.
 - Keep a record of which key signed which version.

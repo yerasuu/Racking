@@ -58,6 +58,11 @@ For the owner's walk-through of a first `full` install on a declared machine, se
 | `/var/lib/rack/home` | rack-worker:rack 700 | the worker's `HOME` |
 | `/etc/systemd/system/rack-daemon.service` | root:root 644 | `rack daemon` as `rack-worker`, enabled, not started |
 | `/etc/sudoers.d/50-rack-worker` | root:root 440 | the grant, put in place only after `visudo -cf` accepts it |
+| `/etc/rack/update.pub` | root:root 644 | the owner's minisign public key (`--update-key FILE`); only with it the root updater below |
+| `/etc/systemd/system/rack-update.path`, `rack-update.service` | root:root 644 | the root updater: the path unit watches the worker's request and starts `rack root-update` as root (enabled and started) |
+| `/var/lib/rack-update` | root:root 755 | the root updater's record (`state.json`, 644): its backoff, readable by the worker, not writable |
+| `/var/lib/rack/update-request.json` | rack-worker:rack 600 | the worker daemon's update request: a version and a time, a hint root checks |
+| `/usr/local/bin/rack.old`, `racking-mcp.old` | root:root 755 | the binaries before the last root update, kept until the next one |
 
 Every root file is trusted only while it is a regular file (not a link) owned by root that group and others cannot write, in directories up to `/` that are root's and that group and others cannot write.
 
@@ -163,7 +168,7 @@ sudo rack install --system --uninstall
 sudo rack install --system --uninstall --purge
 ```
 
-`--uninstall` removes the sudoers file first, then the unit (`systemctl disable --now`), `install.toml`, `worker-settings.json` and the two programs. `/etc/rack` and your files in it stay. `--purge` also deletes `/var/lib/rack` (the worker's state and home) and the user `rack-worker` and group `rack`. After `--uninstall` the machine resolves as a user install again.
+`--uninstall` removes the sudoers file first, then the unit (`systemctl disable --now`), the root updater's units and the `.old` binaries, `install.toml`, `worker-settings.json` and the two programs. `/etc/rack` and your files in it stay (`update.pub` too). `--purge` also deletes `/var/lib/rack` (the worker's state and home), `/var/lib/rack-update` and the user `rack-worker` and group `rack`. After `--uninstall` the machine resolves as a user install again.
 
 ### The global instructions and the agent guide
 
@@ -173,7 +178,10 @@ The details file is kept current. User install: `rack update` has the new binary
 
 ### Update
 
-In a system install `rack update` is refused for root and the worker's uid (the owner's uid resolves the user install and would fail anyway, since the owner cannot write `/usr/local/bin`), since it would put, as root, a binary checked only by sha256 from a LAN without TLS into `/usr/local/bin`. Fetch the new binary yourself, put it where only you can write, and run `sudo ./rack install --system` from it. `rack update --check` still works.
+In a system install `rack update` is refused for root and the worker's uid (the owner's uid resolves the user install and would fail anyway, since the owner cannot write `/usr/local/bin`), since it would put, as root, a binary checked only by sha256 from a LAN without TLS into `/usr/local/bin`. `rack update --check` and `--show-key` still work. Two ways to update:
+
+- **By hand**: fetch the new binary yourself, put it where only you can write, and run `sudo ./rack install --system` from it.
+- **The root updater** (task #131): install your minisign public key once, `sudo rack install --system --update-key racking.pub`, and set `auto = true` under `[update]` in `/etc/rack/rack.conf`. Then the worker's daemon, when the server announces a newer stable release, only writes a request (`/var/lib/rack/update-request.json`: a version and a time) and keeps working; `rack-update.path` starts `rack root-update` as root, which installs the release only if your key signed it (and it is newer than the installed one and not older than the request), runs its `--version` as the worker, keeps the previous binaries as `.old`, rewrites `agent-guide.md` and restarts `rack-daemon.service` (which drains; no job is lost). At most one update per 10 minutes, and an hour's wait after a failure. Its log: `journalctl -u rack-update.service`. Details: [updating.md](updating.md#system-installs); checking it on a real machine: [owner-checklist-system.md](owner-checklist-system.md#the-root-updater).
 
 ## Troubleshooting
 
@@ -183,8 +191,9 @@ In a system install `rack update` is refused for root and the worker's uid (the 
 - **`WARNING: ... still grants the worker every command as root (NOPASSWD: ALL)`.** The install is held to `actions` but the sudoers drop-in still says `ALL`. Run `sudo rack install --system --sudo actions`.
 - **`overlay: ignored (REASON)` or `overlay: not narrowing (REASON)`.** The worker's `limits.json` is not the worker's file, is writable by others, is damaged, asks for `open`, or does not narrow the mode in force. It is ignored; the owner's mode stands. Delete the file or let the worker rewrite it with `rack mode narrow`.
 - **`rack mode set` fails for the worker (exit 1) or says to run it with sudo.** In a system install only root sets the owner's mode; the worker may only `rack mode narrow` and `rack mode limit add`.
-- **A command run with `sudo rack ...` exits 2 and names `sudo -u rack-worker rack ...`.** In a system install root runs only the owner's commands (`mode`, `policy init|check|show|settings`, `root list|show|setup`, `install`, `join --config-dir`, `update`, `whoami`, `guide`, `help`, `version`). The rest would write into the worker's directory as root.
+- **A command run with `sudo rack ...` exits 2 and names `sudo -u rack-worker rack ...`.** In a system install root runs only the owner's commands (`mode`, `policy init|check|show|settings`, `root list|show|setup`, `install`, `join --config-dir`, `update`, `root-update`, `whoami`, `guide`, `help`, `version`). The rest would write into the worker's directory as root.
 - **A missing directory error that names the installer.** In a system install only `rack install --system` creates directories, as root with the right owners.
 - **Installer refusals (exit 2).** Not root; inside a Claude Code session; a needed program (`groupadd`, `useradd`, `usermod`, `visudo`, `systemctl`) missing; `--sudo full` without a matching, unexpired, root-owned `environments.toml`; an existing `rack-worker` that does not look like rack's (uid 0, a person's uid, a login shell, another home, membership of `sudo`, `wheel`, `admin`, `root`, `adm` or any group but `rack`); a group `rack` with a member besides `rack-worker`; a `rack` or `racking-mcp` that others could write; a `/etc/sudoers.d/50-rack-worker` rack did not write (use `--force` to replace it); your own user-level `rack daemon` serving the same agent. Nothing is changed before a refusal. If `visudo` rejects the sudoers file, nothing is installed.
+- **The root updater did nothing.** `journalctl -u rack-update.service` says why: no request; the requested version is not newer than the installed one, or a test build (stable only); `[update] auto` is off in `/etc/rack/rack.conf`; the backoff (`/var/lib/rack-update/state.json`: 10 minutes after an update, an hour after a failure); a request that is a link, not the worker's, over 1 KiB or not `{version, requested_at}`; no key at `/etc/rack/update.pub`; a binary not signed by it, or for another version. The old binaries stay on every failure.
 - **A run cut short.** `install.toml` is written last, so an install that stopped halfway leaves a user install, never a half system one. Run the command again; every step is idempotent.
 - **Tests and tooling.** A debug build honours `RACK_TEST_ROOT`; a release build never does. If a debug `rack` ignores your `/etc/rack`, that is why ([layout.md](layout.md)).

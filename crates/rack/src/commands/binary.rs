@@ -42,6 +42,13 @@ pub(crate) fn self_update(layout: &Layout, args: &[String]) -> Result<()> {
     update::update(&c, channel, &signing)
 }
 
+/// `rack root-update`: root's updater of a system install (`crate::root_update`).
+pub(crate) fn root_update(layout: &Layout, args: &[String]) -> Result<()> {
+    let opts = Opts::parse(args, &[], &[])?;
+    opts.positionals(0, "no arguments (see `rack help root-update`)")?;
+    crate::root_update::run(layout)
+}
+
 /// Why `rack update` must not replace this machine's `rack`: in a system install it would run as
 /// root (or as the worker) a binary checked by sha256 only, fetched over a LAN without TLS, into
 /// root's bin directory. The owner reinstalls instead (`sudo rack install --system` with the new
@@ -49,7 +56,8 @@ pub(crate) fn self_update(layout: &Layout, args: &[String]) -> Result<()> {
 fn update_refused(install: Install, check: bool) -> Option<&'static str> {
     (install != Install::User && !check).then_some(
         "rack update is refused in a system install: install the new rack yourself with `sudo ./rack install \
-         --system` from the new binary (rack update --check still tells whether one exists)",
+         --system` from the new binary, or let root's updater apply signed releases (rack install --system \
+         --update-key FILE); rack update --check still tells whether one exists",
     )
 }
 

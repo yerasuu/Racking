@@ -241,6 +241,17 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     imp::sync_dir(dir)
 }
 
+/// Makes `cmd` run as `uid`:`gid` with no supplementary groups (std's `setgroups(0)` before
+/// `setuid`), so a program root starts holds none of root's rights. Unix only: Windows has no uid
+/// and answers `Unsupported`; nothing there calls it, since the system install is Linux only.
+///
+/// # Errors
+///
+/// `Unsupported` on Windows.
+pub fn run_as(cmd: &mut Command, uid: u32, gid: u32) -> io::Result<&mut Command> {
+    imp::run_as(cmd, uid, gid)
+}
+
 /// The process's effective uid: the owner of `/proc/self` on Linux, else of a fresh temp file.
 /// `None` where there is no uid (Windows), or when neither can be read.
 #[must_use]
