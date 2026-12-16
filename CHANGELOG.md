@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+Additive: the server can offer the owner's update public key when an agent joins, and `crew join` pins it only after the owner confirms its key id. `scripts/sign-release.sh` fixed for minisign 2.x. See `tag-changelog/v0.3.1.md`.
+
 ## 0.3.0
 
 Racking is now crewwire and the command is `crew`; the installers migrate old installs and `rack` stays as an alias for one release. Breaking: see `tag-changelog/v0.3.0.md`.
