@@ -11,7 +11,7 @@ Racking is now crewwire and the command is `crew`; the installers migrate old in
 - Releases are signed offline with minisign; the client verifies against a pinned key. The server can announce an update and the daemon applies it after a drain; system installs use a root updater.
 
 ### Unattended worker
-- A supervised `claude -p` child with a process group, a failure breaker, a clean stop on SIGTERM and the minimum consumption by kind of job.
+- A supervised `claude -p` child with a process group, a failure breaker, a clean stop on SIGTERM and the minimum consumption by kind of job; a record of every turn and `crew daemon --status`.
 
 ### Install and deploy
 - `crew install --user` and `--system`, a global `CLAUDE.md` section that points to a guide refreshed on update, a Raspberry Pi Docker kit.
