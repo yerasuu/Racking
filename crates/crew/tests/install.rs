@@ -175,6 +175,90 @@ fn guide_refresh_rewrites_only_a_stale_file() {
     assert_eq!(both.status.code(), Some(2));
 }
 
+/// `crew guide --refresh` as `crew update` and the daemon run it, against an install under `--root`.
+fn refresh_in(r: &Root) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_crew"))
+        .args(["guide", "--refresh"])
+        .env_remove("CREW_POLICY")
+        .env_remove("CREW_STATE")
+        .env_remove("CREW_CONFIG")
+        .env("XDG_CONFIG_HOME", r.0.join(".config"))
+        .env("HOME", &r.0)
+        .output()
+        .expect("run crew")
+}
+
+#[test]
+fn guide_refresh_keeps_the_section_current_and_never_adds_one() {
+    let r = Root::new("refresh-section");
+    let md = r.0.join(".claude/CLAUDE.md");
+    fs::create_dir_all(md.parent().expect("dir")).expect("dir");
+    fs::write(
+        &md,
+        "# Owner's rules
+",
+    )
+    .expect("md");
+    let first = r.crew(&["--user"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let installed = fs::read_to_string(&md).expect("md");
+    // An older crew's wording between the markers, with the owner's text around it.
+    let begin = installed.find("<!-- crewwire:begin -->").expect("begin");
+    let end = installed.find("<!-- crewwire:end -->").expect("end") + "<!-- crewwire:end -->".len();
+    let stale = format!(
+        "{}<!-- crewwire:begin -->\nold wording\n<!-- crewwire:end -->{}after \t\n",
+        &installed[..begin],
+        &installed[end..]
+    );
+    fs::write(&md, &stale).expect("stale");
+    let o = refresh_in(&r);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(out.lines().count(), 2, "one line per file: {out}");
+    assert!(out.contains("agent-guide.md is current"), "{out}");
+    assert!(out.contains("replaced the Crewwire section in "), "{out}");
+    assert_eq!(fs::read_to_string(&md).expect("md"), format!("{installed}after \t\n"));
+    // Idempotent, and what the install itself would write.
+    let o = refresh_in(&r);
+    assert!(text(&o).contains("is current (crew "), "{}", text(&o));
+    let verify = r.crew(&["--user", "--verify"]);
+    assert!(verify.status.success(), "{}", text(&verify));
+    // Duplicated markers: refused with a line, nothing written, the details file still refreshed.
+    let twice = format!("{installed}{installed}");
+    fs::write(&md, &twice).expect("twice");
+    let o = refresh_in(&r);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("left ") && text(&o).contains("not one of each"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(fs::read_to_string(&md).expect("md"), twice);
+}
+
+#[test]
+fn an_install_without_the_section_stays_without_it_after_an_update() {
+    let r = Root::new("refresh-off");
+    let md = r.0.join(".claude/CLAUDE.md");
+    let first = r.crew(&["--user", "--no-claude-md"]);
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(!md.exists());
+    let guide = r.0.join(".config/crew/agent-guide.md");
+    fs::write(&guide, "<!-- crew 0.0.1 agent guide -->\n").expect("stale");
+    let o = refresh_in(&r);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(
+        text(&o).contains("refreshed ") && text(&o).contains("never creates it"),
+        "{}",
+        text(&o)
+    );
+    assert!(!md.exists(), "no file made");
+    fs::write(&md, "# Owner's rules, no section\n").expect("md");
+    let o = refresh_in(&r);
+    assert!(text(&o).contains("has no Crewwire section"), "{}", text(&o));
+    assert_eq!(fs::read_to_string(&md).expect("md"), "# Owner's rules, no section\n");
+}
+
 #[test]
 fn the_install_needs_one_mode_and_its_options() {
     let r = Root::new("usage");

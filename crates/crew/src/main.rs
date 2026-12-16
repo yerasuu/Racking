@@ -471,8 +471,13 @@ fn guide(layout: &Layout, args: &[String]) -> Result<()> {
         if opts.flag("changes") || opts.flag("list") || !opts.positional.is_empty() {
             return Err(CrewError::Usage("--refresh takes no other argument".to_owned()));
         }
-        let (path, refresh) = crew::guide::refresh_details(layout).map_err(CrewError::Local)?;
-        crew::outln!("{}", refresh.line(&path));
+        // Both files, each with its line, before a failure of the details file is the exit code.
+        let details = crew::guide::refresh_details(layout);
+        if let Ok((path, refresh)) = &details {
+            crew::outln!("{}", refresh.line(path));
+        }
+        crew::outln!("{}", install::refresh::line(&install::refresh::section(layout)));
+        details.map_err(CrewError::Local)?;
         return Ok(());
     }
     match (opts.flag("changes"), opts.flag("list"), opts.positional.as_slice()) {

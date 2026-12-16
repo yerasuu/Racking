@@ -12,7 +12,8 @@
 //! binaries kept as `.old`); then restarts `crew-daemon.service`, whose SIGTERM drains the running
 //! turn, and removes the request. Every step goes to stderr, which is the journal under systemd.
 //! Nothing from the request or the manifest is ever run except the verified binary's `--version`
-//! (as the worker) and its `guide --refresh` (as root, to rewrite root's details file).
+//! (as the worker) and its `guide --refresh` (as root, to rewrite root's details file and the
+//! Crewwire section of the worker's `CLAUDE.md`, through the installer's checked walk).
 
 mod backoff;
 mod request;

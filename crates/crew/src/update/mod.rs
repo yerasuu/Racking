@@ -860,16 +860,13 @@ fn run_briefly_as(exe: &Path, args: &[&str], run_as: Option<(u32, u32)>) -> std:
     Ok(out)
 }
 
-/// After an update: the new binary rewrites the details file of the global instructions
-/// (`crew guide --refresh`), since only it holds the new text. A failure leaves the update done
-/// and says so; the next `crew daemon` start or `crew install --verify` tries again.
+/// After an update: the new binary rewrites the details file of the global instructions and the
+/// Crewwire section in them (`crew guide --refresh`, one line for each), since only it holds the
+/// new text. A failure leaves the update done and says so; the next `crew daemon` start (or, for the
+/// details file, `crew install --verify`) tries again.
 fn refresh_details(exe: &Path, say: &mut dyn FnMut(&str)) {
     match run_briefly(exe, &["guide", "--refresh"]) {
-        Ok(out) => {
-            if let Some(line) = out.lines().next().filter(|l| !l.trim().is_empty()) {
-                say(line);
-            }
-        }
+        Ok(out) => out.lines().filter(|l| !l.trim().is_empty()).take(2).for_each(say),
         Err(why) => say(&format!(
             "note: the agent guide was not refreshed ({why}); run `crew guide --refresh`"
         )),

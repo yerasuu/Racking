@@ -615,7 +615,9 @@ fn the_worker_gets_the_section_in_its_own_home_and_the_details_are_roots() {
         block.contains("/etc/crew/agent-guide.md"),
         "the real path, not the stage's"
     );
-    assert!(block.contains("sudo crew install --system"));
+    // The same text root's `crew guide --refresh` keeps there (`claude_md::system_block`).
+    assert_eq!(block, super::claude_md::system_block());
+    assert!(block.contains("Managed by crew: it is replaced between these markers on update"));
     assert!(steps.iter().any(|st| matches!(
         st,
         Step::ClaudeMd { anchor: Some(a), .. } if *a == s.at("/var/lib/crew")

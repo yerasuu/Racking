@@ -396,3 +396,68 @@ fn a_full_sudoers_left_under_actions_is_shouted() {
         "{show}"
     );
 }
+
+/// `sudo crew guide --refresh` (and root's updater, which runs it): root rewrites the Crewwire
+/// section of the worker's own instructions through the checked walk, and refuses a hard link.
+/// The worker's own daemon only reporting it is a unit test (`install::claude_md`), since this
+/// test's uid is both root and the worker here.
+#[test]
+fn root_refreshes_the_section_in_the_workers_instructions() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let t = Tree::new("refresh-section");
+    t.install(t.uid, "sudo = \"actions\"\n");
+    let gid = fs::metadata(&t.root).expect("root").gid();
+    fs::write(
+        t.root.join("etc/passwd"),
+        format!(
+            "root:x:{0}:{gid}::/root:/bin/sh\ncrew-worker:x:{0}:{gid}::/var/lib/crew/home:/usr/sbin/nologin\n",
+            t.uid
+        ),
+    )
+    .expect("passwd");
+    fs::write(t.root.join("etc/group"), format!("root:x:{gid}:\ncrew:x:{gid}:\n")).expect("group");
+    let state = t.root.join("var/lib/crew");
+    let md = state.join("home/.claude/CLAUDE.md");
+    fs::create_dir_all(md.parent().expect("dir")).expect("dir");
+    chmod(&state, 0o700);
+    let stale = "worker notes\n\n<!-- crewwire:begin -->\nold wording\n<!-- crewwire:end -->\ntail\n";
+    fs::write(&md, stale).expect("md");
+    chmod(&md, 0o600);
+    let out = t.crew(&["guide", "--refresh"]);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("agent-guide.md does not exist"), "{text}");
+    assert!(text.contains("replaced the Crewwire section in "), "{text}");
+    let new = fs::read_to_string(&md).expect("md");
+    assert!(
+        new.starts_with("worker notes\n\n<!-- crewwire:begin -->\n## Crewwire\n")
+            && new.ends_with("<!-- crewwire:end -->\ntail\n"),
+        "{new}"
+    );
+    assert!(
+        new.contains("/etc/crew/agent-guide.md"),
+        "the real path, not the staging one: {new}"
+    );
+    assert_eq!(fs::metadata(&md).expect("md").mode() & 0o777, 0o600);
+    let again = t.crew(&["guide", "--refresh"]);
+    assert!(String::from_utf8_lossy(&again.stdout).contains("is current"));
+    // A hard-linked file: refused with a line, neither name written.
+    let other = t.root.join("other");
+    fs::write(&other, stale).expect("other");
+    fs::remove_file(&md).expect("rm");
+    fs::hard_link(&other, &md).expect("hard link");
+    let out = t.crew(&["guide", "--refresh"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("the Crewwire section was not refreshed") && text.contains("other hard links"),
+        "{text}"
+    );
+    assert_eq!(fs::read_to_string(&other).expect("other"), stale);
+}

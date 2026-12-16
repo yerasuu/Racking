@@ -85,8 +85,10 @@ fn watch_with(
 }
 
 /// A start of the daemon brings a details file left by an older `crew` up to this one (no
-/// network, one line read). The worker of a system install cannot write root's file: it only
-/// logs the drift, which the owner's `sudo crew install --system` repairs.
+/// network, one line read), and the Crewwire section of the global instructions with it where
+/// one is (`install::refresh`). The worker of a system install writes neither (root's file, and
+/// its own instructions that root keeps): it only logs the drift, which the owner's `sudo crew
+/// guide --refresh` (or `sudo crew install --system`) repairs.
 fn refresh_details(layout: &Layout) {
     match crew::guide::refresh_details(layout) {
         Ok((path, r @ (crew::guide::Refresh::Rewritten { .. } | crew::guide::Refresh::Stale { .. }))) => {
@@ -94,6 +96,10 @@ fn refresh_details(layout: &Layout) {
         }
         Ok(_) => {}
         Err(why) => eprintln!("crew: daemon: the agent guide: {why}"),
+    }
+    let section = crate::install::refresh::section(layout);
+    if crate::install::refresh::worth_logging(&section) {
+        eprintln!("crew: daemon: {}", crate::install::refresh::line(&section));
     }
 }
 

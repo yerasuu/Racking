@@ -202,12 +202,7 @@ fn system(opts: &Opts) -> Result<()> {
     if let Some(refused) = system::refusal(&facts, task, opts.flag("force")) {
         return Err(refused);
     }
-    let ctx = Ctx {
-        prefix: root.prefix().map(Path::to_path_buf),
-        root_uid: root.uid(),
-        root_gid: root_gid(&root),
-        runner: &runner,
-    };
+    let ctx = Ctx::for_root(&root, &runner);
     if verify {
         refresh(&facts.places.details(), 0o644);
         let mut drift = install::verify(&system::plan(&facts, Goal::Install), &ctx)?;
@@ -245,18 +240,6 @@ fn system(opts: &Opts) -> Result<()> {
 }
 
 /// root's group: 0, or on a staged root the `root` group of its `/etc/group` (a test's own gid).
-fn root_gid(root: &SystemRoot) -> u32 {
-    root.prefix()
-        .and_then(|p| std::fs::read_to_string(p.join("etc/group")).ok())
-        .and_then(|text| {
-            text.lines().find_map(|l| {
-                let f: Vec<&str> = l.split(':').collect();
-                (f.len() >= 3 && f[0] == "root").then(|| f[2].parse().ok())?
-            })
-        })
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::refuses;

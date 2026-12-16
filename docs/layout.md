@@ -94,7 +94,7 @@ The hostname and the machine id must both match, and the entry must not have exp
 | `/etc/crew/mode.json`, `environments.toml` | root:root 644 | the same |
 | `/etc/crew/worker-settings.json` | root:root 644 | the worker's Claude Code settings (`crew policy settings` for this install); also the daemon child's `--settings` (`Layout::worker_settings`), checked with `Trust::Root` |
 | `/etc/crew/agent-guide.md` | root:root 644 | the details file of the worker's global instructions (`crew::guide::details`, stamped with the version; `Layout::agent_guide`), in the protected set; only root rewrites it (`sudo crew install --system`, `sudo crew guide --refresh`) |
-| `/var/lib/crew/home/.claude/CLAUDE.md` | crew-worker, 600 when new | the worker's global instructions (`Layout::worker_claude_md`); `crew install --system` keeps a Crewwire section in it, written as root through checked directory descriptors |
+| `/var/lib/crew/home/.claude/CLAUDE.md` | crew-worker, 600 when new | the worker's global instructions (`Layout::worker_claude_md`); `crew install --system` keeps a Crewwire section in it, written as root through checked directory descriptors; root's `crew guide --refresh` replaces that section with the running version's, the worker's daemon only reports it |
 | `/etc/crew/install.toml` | root:root 644 | written last, after checking it parses with `parse_install` |
 | `/usr/local/bin/crew`, `crewwire-mcp` | root:root 755 | the programs (`bin_dir`) |
 | `/var/lib/crew` | crew-worker:crew 750 | the worker's state (`state_dir`) |

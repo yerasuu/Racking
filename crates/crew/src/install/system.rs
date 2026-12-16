@@ -652,10 +652,7 @@ pub(crate) fn plan(f: &SystemFacts, goal: Goal) -> Vec<Step> {
             if f.claude_md {
                 steps.push(Step::ClaudeMd {
                     path: p.claude_md(),
-                    block: claude_md::block(
-                        &Path::new(POLICY_DIR).join(AGENT_GUIDE_FILE),
-                        "sudo crew install --system",
-                    ),
+                    block: claude_md::system_block(),
                     anchor: Some(p.state_dir()),
                 });
             }

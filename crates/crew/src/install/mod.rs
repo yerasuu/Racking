@@ -6,15 +6,17 @@
 //! `plan` is pure: facts in, steps out. An `Executor` applies the steps: `Real` changes the
 //! machine, `DryRun` says what it would change, `Recorder` keeps the steps for tests. Whether a
 //! step still has work to do is `pending`, which `Real` (to stay idempotent), `DryRun` and
-//! `--verify` all share. Nothing here reads the environment except `Facts::gather` and
-//! `system::SystemFacts::gather`; every path comes from the `Layout` or the `--root` prefix.
-//! Other programs run only through a `runner::Runner` held by the `Ctx`.
+//! `--verify` all share. Nothing here reads the environment except `Facts::gather`,
+//! `system::SystemFacts::gather` and `refresh::section` (the home of a user install); every path
+//! comes from the `Layout` or the `--root` prefix. Other programs run only through a
+//! `runner::Runner` held by the `Ctx`.
 
 pub(crate) mod accounts;
 pub(crate) mod claude_md;
 mod files;
 mod json;
 pub(crate) mod migration;
+pub(crate) mod refresh;
 pub(crate) mod runner;
 mod source;
 pub(crate) mod system;
@@ -25,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crew::client::{CrewError, Result};
-use crew::layout::{AGENT_GUIDE_FILE, Layout};
+use crew::layout::{AGENT_GUIDE_FILE, Layout, SystemRoot};
 use crew::platform;
 
 use accounts::Accounts;
@@ -401,6 +403,27 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// For root's own steps on the system install at `root`: its prefix, root's uid, and root's
+    /// gid from the prefix's `/etc/group` (0 on the real `/`).
+    pub(crate) fn for_root(root: &SystemRoot, runner: &'a dyn Runner) -> Self {
+        let root_gid = root
+            .prefix()
+            .and_then(|p| fs::read_to_string(p.join("etc/group")).ok())
+            .and_then(|text| {
+                text.lines().find_map(|l| {
+                    let f: Vec<&str> = l.split(':').collect();
+                    (f.len() >= 3 && f[0] == "root").then(|| f[2].parse().ok())?
+                })
+            })
+            .unwrap_or(0);
+        Self {
+            prefix: root.prefix().map(Path::to_path_buf),
+            root_uid: root.uid(),
+            root_gid,
+            runner,
+        }
+    }
+
     pub(crate) fn accounts(&self) -> Accounts {
         Accounts::read(self.prefix.as_deref())
     }
@@ -624,7 +647,7 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
             if let Some(path) = &facts.claude_md {
                 steps.push(Step::ClaudeMd {
                     path: path.clone(),
-                    block: claude_md::block(&facts.details, "crew install --user"),
+                    block: claude_md::block(&facts.details),
                     anchor: None,
                 });
             }
