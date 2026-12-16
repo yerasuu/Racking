@@ -162,19 +162,77 @@ impl Default for ChildCaps {
 ///
 /// The file exists but cannot be read, or a value is out of its range.
 pub fn daemon_settings(layout: &Layout) -> Result<DaemonSettings> {
+    let Some((path, text)) = conf_text(layout)? else {
+        return Ok(DaemonSettings::default());
+    };
+    parse_daemon_settings(&text).map_err(|why| RackError::Local(format!("{}: {why}", path.display())))
+}
+
+/// The file the switches are read from, `RACK_CONFIG` if set, else the default `rack.conf`, and its
+/// text; `None` when there is no such file (or no config directory).
+fn conf_text(layout: &Layout) -> Result<Option<(PathBuf, String)>> {
     let path: PathBuf = match layout.rack_config() {
         Some(p) => p.to_path_buf(),
         None => match layout.rack_conf() {
             Ok(path) => path,
-            Err(_) => return Ok(DaemonSettings::default()),
+            Err(_) => return Ok(None),
         },
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DaemonSettings::default()),
-        Err(e) => return Err(local(&format!("read {}", path.display()), e)),
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some((path, text))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(local(&format!("read {}", path.display()), e)),
+    }
+}
+
+/// `[update]` of rack.conf (decision #128): how updates are checked and whether the daemon applies
+/// them. Read from the same file as the daemon switches.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct UpdateSettings {
+    /// `auto`: the daemon of a user install applies a newer release the server announces, signed
+    /// with the pinned key. Off unless the owner opts in.
+    pub auto: bool,
+    /// `pre`: the daemon's updates take test builds too (`rack update --pre` for the command).
+    pub pre: bool,
+    /// `require_signature`: unset, a signature is required exactly when a key is pinned.
+    pub require_signature: Option<bool>,
+}
+
+/// # Errors
+///
+/// The file exists but cannot be read, or an `[update]` key is unknown or not `true`/`false`.
+pub fn update_settings(layout: &Layout) -> Result<UpdateSettings> {
+    let Some((path, text)) = conf_text(layout)? else {
+        return Ok(UpdateSettings::default());
     };
-    parse_daemon_settings(&text).map_err(|why| RackError::Local(format!("{}: {why}", path.display())))
+    parse_update_settings(&text).map_err(|why| RackError::Local(format!("{}: {why}", path.display())))
+}
+
+fn parse_update_settings(text: &str) -> std::result::Result<UpdateSettings, String> {
+    let mut settings = UpdateSettings::default();
+    let mut in_update = false;
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_update = name.trim() == "update";
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=').filter(|_| in_update) else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim().trim_matches('"'));
+        let switch = match value {
+            "true" => true,
+            "false" => false,
+            other => return Err(format!("[update] {key} must be true or false, not `{other}`")),
+        };
+        match key {
+            "auto" => settings.auto = switch,
+            "pre" => settings.pre = switch,
+            "require_signature" => settings.require_signature = Some(switch),
+            other => return Err(format!("unknown key `{other}` in [update]")),
+        }
+    }
+    Ok(settings)
 }
 
 #[cfg(test)]
@@ -526,6 +584,29 @@ mod tests {
     /// The worker of a system install reads root's `rack.conf` only: `RACK_URL`, `RACK_TOKEN` and
     /// `RACK_CONFIG` would let it pick its own server.
     #[cfg(unix)]
+    #[test]
+    fn update_settings_come_from_their_section_only() {
+        assert_eq!(parse_update_settings("url = \"x\"\n"), Ok(UpdateSettings::default()));
+        let s = parse_update_settings(
+            "auto = true\n[daemon]\nauto = true\n[update]\nauto = true\npre = \"false\"\nrequire_signature = false\n",
+        )
+        .expect("read");
+        assert_eq!(
+            s,
+            UpdateSettings {
+                auto: true,
+                pre: false,
+                require_signature: Some(false)
+            }
+        );
+        let off = parse_update_settings("[update]\npre = true\n[other]\nauto = maybe\n").expect("other section");
+        assert!(off.pre && !off.auto && off.require_signature.is_none());
+        let err = parse_update_settings("[update]\nauto = yes\n").expect_err("bad");
+        assert!(err.contains("[update] auto must be true or false"), "{err}");
+        let err = parse_update_settings("[update]\nkey = true\n").expect_err("unknown");
+        assert!(err.contains("unknown key `key` in [update]"), "{err}");
+    }
+
     #[test]
     fn a_system_install_ignores_the_environment() {
         use crate::layout::SystemRoot;

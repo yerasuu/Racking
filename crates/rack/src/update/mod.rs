@@ -2,10 +2,12 @@
 //! publishes for this build's target, then the newest `racking-mcp` when one is
 //! installed next to `rack` (task #138); `rack publish` puts either there.
 //!
-//! Integrity rests on the SHA-256 in the origin's manifest (decision #21,
-//! option B): whoever controls the origin controls the binary. `rack publish
-//! --sig` sends a minisign signature the origin stores and shows (decision #128);
-//! `rack update` does not verify it yet.
+//! Integrity: the SHA-256 in the origin's manifest guards the transfer (decision
+//! #21, option B); the owner's minisign signature, which `rack publish --sig`
+//! sends and the origin stores and shows, is checked against the key pinned on
+//! this machine (decision #128, `verify`) before the new file ever runs. Without
+//! a pinned key whoever controls the origin controls the binary, and `rack
+//! update` says so.
 //! What this module does guarantee is that a failed update never leaves the
 //! machine without a working `rack`: the new file is checked (size, hash, and
 //! that it runs and reports the expected version) before it replaces anything.
@@ -15,6 +17,7 @@
 
 mod origin;
 mod replace;
+mod verify;
 mod version;
 
 use std::fs;
@@ -25,10 +28,13 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::client::{self, Client, RackError, Result};
+use rack::layout::{Install, Layout};
+
+use crate::client::{self, Client, RackError, Result, local};
 use origin::{Available, Release};
 pub use origin::{Channel, Program};
-use version::Version;
+pub use verify::UpdateKey;
+pub use version::Version;
 
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 /// Set by build.rs from Cargo's `TARGET`.
@@ -175,10 +181,60 @@ fn pick(available: &Available, channel: Channel) -> Option<&Release> {
     }
 }
 
-/// Updates `rack`, then `racking-mcp` next to it (task #138). A failed `rack` update
-/// stops there, before `racking-mcp`; a failed `racking-mcp` update leaves `rack`
-/// updated and says so.
-pub fn update(c: &Client, channel: Channel) -> Result<()> {
+/// How signatures count on one run (decision #128): the key pinned on this machine, if any, and
+/// `[update] require_signature` of rack.conf.
+pub struct Signing {
+    pub key: Option<UpdateKey>,
+    /// Unset: a signature is required exactly when a key is pinned.
+    pub require: Option<bool>,
+}
+
+/// What an update did, for a caller that acts on it (the daemon restarts on a new `rack`).
+pub struct Outcome {
+    /// The version `rack` was replaced with, if it was.
+    pub rack: Option<String>,
+    /// How the `racking-mcp` half went; `rack` keeps its update either way.
+    pub mcp: Result<()>,
+}
+
+/// One run of `rack update`: where it says what it does (stdout for the command, the daemon's
+/// stderr), and the one warning it gives per run.
+struct Run<'a> {
+    client: &'a Client,
+    signing: &'a Signing,
+    /// The origin serves signed binaries only (`signed_only` of the manifest).
+    signed_only: bool,
+    say: &'a mut dyn FnMut(&str),
+    warned: bool,
+}
+
+/// `rack update`: updates the running `rack`, then `racking-mcp` next to it, saying on stdout what
+/// it does; a failed `racking-mcp` update is the command's error once `rack` is updated.
+pub fn update(c: &Client, channel: Channel, signing: &Signing) -> Result<()> {
+    let current = current()?;
+    let exe = std::env::current_exe().map_err(|e| {
+        failed(
+            Program::Rack,
+            &current,
+            Failure {
+                why: format!("cannot locate the running rack: {e}"),
+                hint: "download it by hand from GET /dist/manifest",
+            },
+        )
+    })?;
+    update_at(c, channel, signing, &exe, &mut |line| rack::outln!("{line}"))?.mcp
+}
+
+/// Updates the `rack` at `exe`, then `racking-mcp` next to it (task #138). A failed `rack` update
+/// stops there, before `racking-mcp`, and is the error; a failed `racking-mcp` update leaves
+/// `rack` updated and is reported in `Outcome::mcp`. Each line it has to say goes to `say`.
+pub fn update_at(
+    c: &Client,
+    channel: Channel,
+    signing: &Signing,
+    exe: &Path,
+    say: &mut dyn FnMut(&str),
+) -> Result<Outcome> {
     let current = current()?;
     let rack = Program::Rack;
     let read_failure = |e: RackError| {
@@ -203,16 +259,6 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
             },
         )
     })?;
-    let exe = std::env::current_exe().map_err(|e| {
-        failed(
-            rack,
-            &current,
-            Failure {
-                why: format!("cannot locate the running rack: {e}"),
-                hint: "download it by hand from GET /dist/manifest",
-            },
-        )
-    })?;
     let Some(dir) = exe.parent() else {
         return Err(failed(
             rack,
@@ -223,150 +269,327 @@ pub fn update(c: &Client, channel: Channel) -> Result<()> {
             },
         ));
     };
+    let mut run = Run {
+        client: c,
+        signing,
+        signed_only: origin::signed_only(&manifest),
+        say,
+        warned: false,
+    };
+    let mut updated = None;
     if release.version <= current {
-        rack::outln!("rack {current} is up to date (available {})", release.version);
+        (run.say)(&format!("rack {current} is up to date (available {})", release.version));
     } else {
-        install_checked(c, rack, release, &exe).map_err(|f| failed(rack, &current, f))?;
-        rack::outln!("rack updated {current} -> {}", release.version);
-        refresh_details(&exe);
+        run.install_checked(rack, release, exe)
+            .map_err(|f| failed(rack, &current, f))?;
+        (run.say)(&format!("rack updated {current} -> {}", release.version));
+        refresh_details(exe, run.say);
+        updated = Some(release.version.to_string());
     }
-    update_mcp(c, &manifest, channel, dir)
+    let mcp = run.update_mcp(&manifest, channel, dir);
+    Ok(Outcome { rack: updated, mcp })
 }
 
-/// The `racking-mcp` half of `rack update`: only one installed next to `rack`, only
-/// to a newer version than the one it reports, with the checks `rack` gets.
-fn update_mcp(c: &Client, manifest: &serde_json::Value, channel: Channel, dir: &Path) -> Result<()> {
-    let mcp = Program::RackingMcp;
-    let available = origin::available(manifest, mcp, TARGET, channel).map_err(|e| {
-        RackError::Local(format!(
-            "racking-mcp update failed: {}; racking-mcp left in place (hint: ask the owner to publish it again)",
-            one_line(&e)
-        ))
-    })?;
-    let Some(release) = pick(&available, channel) else {
-        rack::outln!("racking-mcp: none published for {TARGET}, only rack was updated");
-        return Ok(());
-    };
-    let exe = dir.join(mcp.exe_name());
-    let installed = match installed_mcp(dir) {
-        Installed::Missing => {
-            rack::outln!(
-                "racking-mcp: not installed next to rack ({}), not updated; `rack install` puts it there",
-                dir.display()
-            );
+impl Run<'_> {
+    /// The `racking-mcp` half of `rack update`: only one installed next to `rack`, only
+    /// to a newer version than the one it reports, with the checks `rack` gets.
+    fn update_mcp(&mut self, manifest: &serde_json::Value, channel: Channel, dir: &Path) -> Result<()> {
+        let mcp = Program::RackingMcp;
+        let available = origin::available(manifest, mcp, TARGET, channel).map_err(|e| {
+            RackError::Local(format!(
+                "racking-mcp update failed: {}; racking-mcp left in place (hint: ask the owner to publish it again)",
+                one_line(&e)
+            ))
+        })?;
+        let Some(release) = pick(&available, channel) else {
+            (self.say)(&format!(
+                "racking-mcp: none published for {TARGET}, only rack was updated"
+            ));
+            return Ok(());
+        };
+        let exe = dir.join(mcp.exe_name());
+        let installed = match installed_mcp(dir) {
+            Installed::Missing => {
+                (self.say)(&format!(
+                    "racking-mcp: not installed next to rack ({}), not updated; `rack install` puts it there",
+                    dir.display()
+                ));
+                return Ok(());
+            }
+            Installed::Unreadable(why) => {
+                return Err(RackError::Local(format!(
+                    "racking-mcp update failed: {} does not tell its version ({why}); left in place (hint: \
+                     reinstall it with `rack install` from a new release)",
+                    exe.display()
+                )));
+            }
+            Installed::At(v) => v,
+        };
+        if release.version <= installed {
+            (self.say)(&format!(
+                "racking-mcp {installed} is up to date (available {})",
+                release.version
+            ));
             return Ok(());
         }
-        Installed::Unreadable(why) => {
+        self.install_checked(mcp, release, &exe)
+            .map_err(|f| failed(mcp, &installed, f))?;
+        (self.say)(&format!(
+            "racking-mcp updated {installed} -> {}; MCP servers already running keep the old one until their \
+             client restarts them",
+            release.version
+        ));
+        Ok(())
+    }
+
+    /// Downloads `release` of `program` next to `exe`, checks it and puts it in place of `exe`;
+    /// removes the download when anything fails, so the old binary stays as it was.
+    fn install_checked(&mut self, program: Program, release: &Release, exe: &Path) -> std::result::Result<(), Failure> {
+        let Some(dir) = exe.parent() else {
+            return Err(Failure {
+                why: format!("{} has no directory", exe.display()),
+                hint: "run rack from its install path",
+            });
+        };
+        self.before_download(program, release)?;
+        // Same directory as the executable, so the final rename never crosses file systems.
+        let tmp = dir.join(format!(
+            ".{program}-update-{}{}",
+            std::process::id(),
+            std::env::consts::EXE_SUFFIX
+        ));
+        let result = self.install(program, release, exe, &tmp);
+        if result.is_err()
+            && let Err(e) = fs::remove_file(&tmp)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("rack: could not remove {}: {e}", tmp.display());
+        }
+        result
+    }
+
+    /// Whether `release` may be installed at all, as far as signatures go, before a byte of it is
+    /// downloaded: without a pinned key only when nothing asks for a signature (with the run's one
+    /// warning), with a key only signed, unless the owner set `require_signature = false`.
+    fn before_download(&mut self, program: Program, release: &Release) -> std::result::Result<(), Failure> {
+        const PIN: &str = "pin the owner's key with `rack update --set-key FILE` (docs/signing.md)";
+        match (&self.signing.key, self.signing.require, release.signature.is_some()) {
+            (None, Some(true), _) => Err(Failure {
+                why: "rack.conf sets [update] require_signature = true but no update key is pinned".to_owned(),
+                hint: PIN,
+            }),
+            (None, _, _) if self.signed_only => Err(Failure {
+                why: "the server publishes signed binaries only, and no update key is pinned here to check them"
+                    .to_owned(),
+                hint: PIN,
+            }),
+            (None, _, _) => {
+                if !self.warned {
+                    self.warned = true;
+                    (self.say)(
+                        "warning: no update key is pinned (rack update --set-key FILE): this update is checked by \
+                         the server's sha256 only, not by the owner's signature",
+                    );
+                }
+                Ok(())
+            }
+            (Some(_), _, true) => Ok(()),
+            (Some(key), Some(false), false) => {
+                (self.say)(&format!(
+                    "warning: {program} {} is not signed; installed on its sha256 only, since rack.conf sets \
+                     [update] require_signature = false (pinned key {})",
+                    release.version,
+                    key.id()
+                ));
+                Ok(())
+            }
+            (Some(key), _, false) => Err(Failure {
+                why: format!(
+                    "{program} {} is not signed, and this machine pins update key {}",
+                    release.version,
+                    key.id()
+                ),
+                hint: "ask the owner to sign it (docs/signing.md) and publish it again with `rack publish --sig`",
+            }),
+        }
+    }
+
+    /// Checks the downloaded file against the manifest's signature with the pinned key, before
+    /// anything runs it.
+    fn verify(&self, program: Program, release: &Release, tmp: &Path) -> std::result::Result<(), Failure> {
+        let (Some(key), Some(signature)) = (&self.signing.key, &release.signature) else {
+            return Ok(());
+        };
+        let bytes = fs::read(tmp).map_err(|e| Failure {
+            why: format!("cannot read {}: {e}", tmp.display()),
+            hint: "check the permissions of the install directory",
+        })?;
+        let expect = verify::Expect {
+            program,
+            version: &release.version,
+            target: TARGET,
+        };
+        verify::verify(key, &bytes, signature, &expect).map_err(|why| Failure {
+            why: format!("signature refused: {why}"),
+            hint: "do not run it; ask the owner to check the server and publish the signed binary again",
+        })
+    }
+
+    fn install(
+        &mut self,
+        program: Program,
+        release: &Release,
+        exe: &Path,
+        tmp: &Path,
+    ) -> std::result::Result<(), Failure> {
+        const REPUBLISH: &str = "retry; if it repeats, ask the owner to publish the binary again";
+        origin::fetch(self.client, TARGET, release, tmp).map_err(|e| Failure {
+            why: format!("download: {}", one_line(&e)),
+            hint: REPUBLISH,
+        })?;
+        let size = fs::metadata(tmp).map(|m| m.len()).map_err(|e| Failure {
+            why: format!("cannot read {}: {e}", tmp.display()),
+            hint: REPUBLISH,
+        })?;
+        if size != release.size {
+            return Err(Failure {
+                why: format!("downloaded {size} bytes, the manifest says {}", release.size),
+                hint: REPUBLISH,
+            });
+        }
+        let sha = client::sha256_file(tmp).map_err(|e| Failure {
+            why: one_line(&e),
+            hint: REPUBLISH,
+        })?;
+        if sha != release.sha256 {
+            return Err(Failure {
+                why: format!("sha256 {sha} differs from the manifest's {}", release.sha256),
+                hint: "do not run it; ask the owner to check the service and publish again",
+            });
+        }
+        self.verify(program, release, tmp)?;
+        // The running binary's permissions are the ones that work here (executable on Unix).
+        let perms = fs::metadata(exe).map(|m| m.permissions()).map_err(|e| Failure {
+            why: format!("cannot read {}: {e}", exe.display()),
+            hint: "check the permissions of the install directory",
+        })?;
+        fs::set_permissions(tmp, perms).map_err(|e| Failure {
+            why: format!("cannot make {} executable: {e}", tmp.display()),
+            hint: "check the permissions of the install directory",
+        })?;
+        let reported = reported_version(program, tmp).map_err(|why| Failure {
+            why: format!("the new binary does not run: {why}"),
+            hint: "it may be built for another platform; ask the owner to publish the right target",
+        })?;
+        if reported != release.version {
+            return Err(Failure {
+                why: format!(
+                    "the new binary reports {reported}, the manifest says {}",
+                    release.version
+                ),
+                hint: "ask the owner to publish the binary with its own version",
+            });
+        }
+        let replaced = if rack::platform::RUNNING_EXE_LOCKED {
+            let old = exe.with_file_name(format!("{program}.old"));
+            replace::replace_windows(tmp, exe, &old)
+        } else {
+            replace::replace_unix(tmp, exe)
+        };
+        replaced.map_err(|why| Failure {
+            why,
+            hint: "check the permissions of the install directory",
+        })
+    }
+}
+
+/// The update key pinned on this machine (`Layout::update_key`), if any. It must pass the rule of
+/// the owner's files (`Layout::owner_writes`: mode 600 in a user install, root's in a system one),
+/// since whoever can rewrite it decides which binaries pass. No config directory: none pinned.
+///
+/// # Errors
+///
+/// The file exists but fails that rule, cannot be read, or is not a minisign public key.
+pub fn pinned_key(layout: &Layout) -> Result<Option<UpdateKey>> {
+    let Ok(path) = layout.update_key() else {
+        return Ok(None);
+    };
+    match fs::metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(local(&format!("read the update key {}", path.display()), e)),
+        Ok(meta) if !meta.is_file() => {
             return Err(RackError::Local(format!(
-                "racking-mcp update failed: {} does not tell its version ({why}); left in place (hint: reinstall \
-                 it with `rack install` from a new release)",
-                exe.display()
+                "the update key {} is not a file",
+                path.display()
             )));
         }
-        Installed::At(v) => v,
-    };
-    if release.version <= installed {
-        rack::outln!("racking-mcp {installed} is up to date (available {})", release.version);
-        return Ok(());
+        Ok(_) => {}
     }
-    install_checked(c, mcp, release, &exe).map_err(|f| failed(mcp, &installed, f))?;
-    rack::outln!(
-        "racking-mcp updated {installed} -> {}; MCP servers already running keep the old one until their client \
-         restarts them",
-        release.version
-    );
+    if let Some(why) = layout.owner_writes().check(&path) {
+        return Err(RackError::Local(format!("the update key cannot be trusted: {why}")));
+    }
+    read_key(&path).map(Some)
+}
+
+/// A minisign public key file, at most `verify::KEY_MAX_BYTES`.
+fn read_key(path: &Path) -> Result<UpdateKey> {
+    let shown = path.display();
+    let file = fs::File::open(path).map_err(|e| local(&format!("read the update key {shown}"), e))?;
+    let mut text = String::new();
+    file.take(verify::KEY_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| RackError::Local(format!("{shown}: not a minisign public key ({e})")))?;
+    if text.len() as u64 > verify::KEY_MAX_BYTES {
+        return Err(RackError::Local(format!(
+            "{shown}: over {} bytes, not a minisign public key",
+            verify::KEY_MAX_BYTES
+        )));
+    }
+    UpdateKey::parse(&text).map_err(|why| RackError::Local(format!("{shown}: {why}")))
+}
+
+/// `rack update --set-key FILE`: pins the owner's minisign public key for this user's install
+/// (mode 600, atomically). A system install's key is root's file, which root puts there.
+pub fn set_key(layout: &Layout, file: &Path) -> Result<()> {
+    let path = layout.update_key()?;
+    if layout.install() != Install::User {
+        return Err(RackError::Usage(format!(
+            "rack update --set-key is for a user install; in a system install the key is root's {}: as root, \
+             `install -o root -g root -m 644 FILE {}`",
+            path.display(),
+            path.display()
+        )));
+    }
+    let key = read_key(file).map_err(|e| match e {
+        RackError::Local(m) => RackError::Usage(format!("--set-key {m}")),
+        other => other,
+    })?;
+    let before = pinned_key(layout).ok().flatten();
+    if let Some(dir) = path.parent() {
+        layout.dirs().check(dir)?;
+    }
+    rack::policy::journal::write_private(&path, &key.file_text()).map_err(RackError::Local)?;
+    let replaced = match before {
+        Some(old) if old.id() != key.id() => format!(" (it replaces key {})", old.id()),
+        Some(_) => " (the same key as before)".to_owned(),
+        None => String::new(),
+    };
+    rack::outln!("pinned update key {} in {}{replaced}", key.id(), path.display());
     Ok(())
 }
 
-/// Downloads `release` of `program` next to `exe`, checks it and puts it in place of `exe`;
-/// removes the download when anything fails, so the old binary stays as it was.
-fn install_checked(c: &Client, program: Program, release: &Release, exe: &Path) -> std::result::Result<(), Failure> {
-    let Some(dir) = exe.parent() else {
-        return Err(Failure {
-            why: format!("{} has no directory", exe.display()),
-            hint: "run rack from its install path",
-        });
-    };
-    // Same directory as the executable, so the final rename never crosses file systems.
-    let tmp = dir.join(format!(
-        ".{program}-update-{}{}",
-        std::process::id(),
-        std::env::consts::EXE_SUFFIX
-    ));
-    let result = install(c, program, release, exe, &tmp);
-    if result.is_err()
-        && let Err(e) = fs::remove_file(&tmp)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        eprintln!("rack: could not remove {}: {e}", tmp.display());
+/// `rack update --show-key`: the pinned key's id, or that none is pinned.
+pub fn show_key(layout: &Layout) -> Result<()> {
+    let path = layout.update_key()?;
+    match pinned_key(layout)? {
+        Some(key) => rack::outln!("update key {} ({})", key.id(), path.display()),
+        None => rack::outln!(
+            "no update key pinned ({}): rack update checks the server's sha256 only; pin the owner's key with \
+             `rack update --set-key FILE`",
+            path.display()
+        ),
     }
-    result
-}
-
-fn install(
-    c: &Client,
-    program: Program,
-    release: &Release,
-    exe: &Path,
-    tmp: &Path,
-) -> std::result::Result<(), Failure> {
-    const REPUBLISH: &str = "retry; if it repeats, ask the owner to publish the binary again";
-    origin::fetch(c, TARGET, release, tmp).map_err(|e| Failure {
-        why: format!("download: {}", one_line(&e)),
-        hint: REPUBLISH,
-    })?;
-    let size = fs::metadata(tmp).map(|m| m.len()).map_err(|e| Failure {
-        why: format!("cannot read {}: {e}", tmp.display()),
-        hint: REPUBLISH,
-    })?;
-    if size != release.size {
-        return Err(Failure {
-            why: format!("downloaded {size} bytes, the manifest says {}", release.size),
-            hint: REPUBLISH,
-        });
-    }
-    let sha = client::sha256_file(tmp).map_err(|e| Failure {
-        why: one_line(&e),
-        hint: REPUBLISH,
-    })?;
-    if sha != release.sha256 {
-        return Err(Failure {
-            why: format!("sha256 {sha} differs from the manifest's {}", release.sha256),
-            hint: "do not run it; ask the owner to check the service and publish again",
-        });
-    }
-    // The running binary's permissions are the ones that work here (executable on Unix).
-    let perms = fs::metadata(exe).map(|m| m.permissions()).map_err(|e| Failure {
-        why: format!("cannot read {}: {e}", exe.display()),
-        hint: "check the permissions of the install directory",
-    })?;
-    fs::set_permissions(tmp, perms).map_err(|e| Failure {
-        why: format!("cannot make {} executable: {e}", tmp.display()),
-        hint: "check the permissions of the install directory",
-    })?;
-    let reported = reported_version(program, tmp).map_err(|why| Failure {
-        why: format!("the new binary does not run: {why}"),
-        hint: "it may be built for another platform; ask the owner to publish the right target",
-    })?;
-    if reported != release.version {
-        return Err(Failure {
-            why: format!(
-                "the new binary reports {reported}, the manifest says {}",
-                release.version
-            ),
-            hint: "ask the owner to publish the binary with its own version",
-        });
-    }
-    let replaced = if rack::platform::RUNNING_EXE_LOCKED {
-        let old = exe.with_file_name(format!("{program}.old"));
-        replace::replace_windows(tmp, exe, &old)
-    } else {
-        replace::replace_unix(tmp, exe)
-    };
-    replaced.map_err(|why| Failure {
-        why,
-        hint: "check the permissions of the install directory",
-    })
+    Ok(())
 }
 
 /// What `rack publish` sends besides the file.
@@ -539,14 +762,16 @@ fn run_briefly(exe: &Path, args: &[&str]) -> std::result::Result<String, String>
 /// After an update: the new binary rewrites the details file of the global instructions
 /// (`rack guide --refresh`), since only it holds the new text. A failure leaves the update done
 /// and says so; the next `rack daemon` start or `rack install --verify` tries again.
-fn refresh_details(exe: &Path) {
+fn refresh_details(exe: &Path, say: &mut dyn FnMut(&str)) {
     match run_briefly(exe, &["guide", "--refresh"]) {
         Ok(out) => {
             if let Some(line) = out.lines().next().filter(|l| !l.trim().is_empty()) {
-                rack::outln!("{line}");
+                say(line);
             }
         }
-        Err(why) => rack::outln!("note: the agent guide was not refreshed ({why}); run `rack guide --refresh`"),
+        Err(why) => say(&format!(
+            "note: the agent guide was not refreshed ({why}); run `rack guide --refresh`"
+        )),
     }
 }
 
@@ -666,6 +891,7 @@ mod tests {
             file: "rack".to_owned(),
             size: 1,
             sha256: "0".repeat(64),
+            signature: None,
         }
     }
 

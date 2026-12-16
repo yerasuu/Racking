@@ -2,7 +2,7 @@
 
 Decision #128: releases are signed **offline by the owner** with [minisign](https://jedisct1.github.io/minisign/) (ed25519). The private key never goes to GitHub or CI. CI builds and publishes **unsigned** binaries; you download them, check CI's checksums, sign them on your own machine and publish binary plus signature to the Racking server.
 
-Status of the first version: the signing side (this page, `scripts/sign-release.sh`, the CI assets) exists. `rack publish --sig FILE.minisig` is being added in a separate change, and the client side (`rack update` verifying a signature against a pinned public key) comes in a later task. Until both land, signatures are produced and checked by you with `minisign` but **no client enforces them yet**.
+Status: the signing side (this page, `scripts/sign-release.sh`, the CI assets), `rack publish --sig FILE.minisig` and the client side exist: `rack update` (and `rack daemon` when the owner turned on automatic updates) verifies the signature against the public key pinned on the machine. **A machine enforces signatures only once its key is pinned** (below); until then it checks the server's SHA-256 only and says so.
 
 ## 1. Generate the key (once)
 
@@ -65,20 +65,29 @@ Run them yourself, or add `--publish` to the script to run them in order, stoppi
 
 ## How clients get the public key
 
-Not implemented yet: a later task adds the client side. The plan is that each machine **pins** `racking.pub` by hand (a file or config entry written by the owner, never fetched from the server or GitHub), and `rack update` refuses a binary whose signature does not verify against it. Until then the key is distributed by you, out of band.
+Each machine **pins** `racking.pub` by hand, never fetched from the server or GitHub. Copy the file to the machine out of band (a USB stick, a password manager, `scp` from your own machine) and run, as the user whose `rack` it is:
+
+```sh
+rack update --set-key racking.pub     # writes update.pub into rack's config directory, mode 600
+rack update --show-key                # update key 95546C2D8A39262F (~/.config/rack/update.pub)
+```
+
+Compare the id with the one in the first line of your `racking.pub` (`untrusted comment: minisign public key ...`). From then on `rack update` refuses a binary whose signature does not verify against that key, is missing, or whose trusted comment names another version than the server offers (or another target or program). In a system install the key is root's file `/etc/rack/update.pub`, which root installs (`install -o root -g root -m 644 racking.pub /etc/rack/update.pub`); the worker cannot change it. `rack install --system` does not take a key yet.
+
+The trusted comment matters: `scripts/sign-release.sh` signs with `-t "racking VERSION TARGET NAME"`, which binds the version, so an older signed binary cannot be served as a newer one. A signature made by hand without `-t` binds the bytes only; sign with the script.
 
 ## 7. Rotation and revocation
 
 What the first version does and does not do:
 
-- **Rotation**: generate a new key, sign new releases with it, and reinstall the pinned public key on every machine by hand. Machines still pinning the old key will reject releases signed by the new one; there is no automatic key handover, because an automatic handover signed by a stolen key would defeat the point.
+- **Rotation**: generate a new key, sign new releases with it, and pin the new public key on every machine by hand (`rack update --set-key racking.pub`, which replaces the old pin; root's `/etc/rack/update.pub` in a system install). Machines still pinning the old key will reject releases signed by the new one; there is no automatic key handover, because an automatic handover signed by a stolen key would defeat the point.
 - **Revocation**: there is no revocation list. If the key is compromised, the answer is to stop trusting it: every machine must replace the pin (which makes the old key's signatures be refused), then you publish new releases signed with the new key. Until a machine is re-pinned, it still trusts the stolen key. Nothing tells machines about the compromise automatically.
 - A lost key (not stolen) is the same operation: new key, re-pin everywhere.
 - Keep a record of which key signed which version.
 
 ## What an attacker can and cannot do
 
-Assuming clients verify against a pinned key (the later task); before it, the "cannot" column does not hold for clients.
+For machines that pinned the key (`rack update --set-key`); for a machine without one, the "cannot" column does not hold.
 
 | Attacker holds | Can | Cannot |
 |---|---|---|
@@ -87,4 +96,4 @@ Assuming clients verify against a pinned key (the later task); before it, the "c
 | The LAN | Read and modify traffic between a machine and the server, block updates | Make a client accept a binary without a valid signature |
 | The offline private key and its password | Sign any binary | Nothing is left: rotate (section 7) |
 
-Not covered: a signed but vulnerable old version can be replayed (no rollback protection in the first version beyond `rack update` installing only newer versions), and a compromised machine that holds the pin.
+Not covered: a signed but vulnerable old version stays installable where a machine runs an even older one (`rack update` installs only newer versions, and the signed trusted comment names the version, so an old binary cannot pass for a new one, but the server can withhold the newest); a release signed without the `racking VERSION ...` comment is bound only by its bytes; and a compromised machine that holds the pin (in a user install, anything running as the user can replace `update.pub`).

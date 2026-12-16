@@ -175,6 +175,10 @@ pub fn notify_service(_socket: &std::ffi::OsStr, _message: &str) -> io::Result<(
     ))
 }
 
+pub fn reexec(_exe: &Path, _args: &[std::ffi::OsString]) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "Windows cannot replace a running process")
+}
+
 pub fn open_terminal() -> io::Result<(File, File)> {
     Ok((File::open("CONIN$")?, OpenOptions::new().write(true).open("CONOUT$")?))
 }

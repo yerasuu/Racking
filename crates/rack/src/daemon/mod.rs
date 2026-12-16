@@ -10,7 +10,9 @@
 //!
 //! SIGTERM or SIGINT stops it cleanly (`shutdown`): no new deliveries, the child's current turn
 //! gets up to a minute to finish (a second signal cuts that short), the child is stopped, the jobs
-//! of its turns get honest receipts, the spool stays as it is, and it exits 0.
+//! of its turns get honest receipts, the spool stays as it is, and it exits 0. An update the server
+//! announces, applied when the owner opted in (`autoupdate`), ends it the same way, and the new
+//! binary starts in its place (`Ended::Updated`).
 //!
 //! It runs at user level only: everything lives under the user's config directory, and it refuses
 //! to start as root. Job bodies in the spool are another agent's data: never run, never printed;
@@ -27,7 +29,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use rack::client::{Client, RackError, Result, job_id, local};
-use rack::config::{ChildCaps, ChildUse};
+use rack::config::{ChildCaps, ChildUse, UpdateSettings};
 use rack::layout::{Install, Layout};
 use rack::platform::{self, effective_uid};
 use rack::policy::mode_store::ModeStore;
@@ -37,13 +39,14 @@ use crate::policy_cmd::Files;
 use crate::watch::{Backoff, Outage, is_retryable};
 use shutdown::{Drain, Shutdown};
 
+mod autoupdate;
 mod child;
 mod handoff;
 mod notify;
 mod service;
 mod shutdown;
 
-pub use service::{EXIT_TEMPFAIL, Failure, HTTP_TIMEOUT};
+pub use service::{EXIT_TEMPFAIL, EXIT_UPDATED, Failure, HTTP_TIMEOUT, supervised};
 
 /// What the server waits at most per call (`limits.wait_max_secs`).
 const WAIT_SECS: u64 = 55;
@@ -89,6 +92,24 @@ pub struct Daemon<'a> {
     /// `daemon_child` (or `--child`) and the child's caps from `[daemon.child]`.
     pub child: ChildUse,
     pub child_caps: ChildCaps,
+    /// `[update]` of rack.conf: whether it applies the updates the server announces.
+    pub update: UpdateSettings,
+}
+
+/// How `Daemon::run` ended well.
+pub enum Ended {
+    /// `--once`, `--timeout` or a stop signal.
+    Stopped,
+    /// `exe` was replaced by `rack` `version` and the daemon drained: start it in its place.
+    Updated { exe: PathBuf, version: String },
+}
+
+/// Why the daemon drains.
+#[derive(Clone, Copy)]
+enum Stop<'a> {
+    Signal,
+    /// An update to this version was installed.
+    Update(&'a str),
 }
 
 /// One answer of `GET /deliveries/wait`. Jobs stay raw JSON so the spool keeps every field the
@@ -100,6 +121,8 @@ struct Batch {
     server_id: Option<String>,
     #[serde(default)]
     paused: bool,
+    #[serde(default)]
+    update: Option<autoupdate::Notice>,
 }
 
 #[derive(Deserialize)]
@@ -116,6 +139,8 @@ struct WhoAmI {
     features: Vec<String>,
     #[serde(default)]
     version: Option<String>,
+    #[serde(default)]
+    update: Option<autoupdate::Notice>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,7 +167,7 @@ fn crash_at(point: Fault, injected: Option<Fault>) {
 impl Daemon<'_> {
     /// Runs until `--once`, `--timeout`, a stop signal or a failure; the failure carries the exit
     /// code the service manager sees (`service::Failure`).
-    pub fn run(&self) -> std::result::Result<(), Failure> {
+    pub fn run(&self) -> std::result::Result<Ended, Failure> {
         refuse_root(effective_uid()).map_err(Failure::fatal)?;
         self.layout.dirs().check(self.config_dir)?;
         // Held until the process ends; the OS releases it even on a kill.
@@ -161,7 +186,7 @@ impl Daemon<'_> {
                 // Nothing is spooled or running yet: nothing to drain.
                 None => {
                     eprintln!("rack: daemon: stopped by a signal before it started");
-                    return Ok(());
+                    return Ok(Ended::Stopped);
                 }
                 Some(Ok(me)) => break me,
                 Some(Err(e)) if is_retryable(&e) => {
@@ -169,7 +194,7 @@ impl Daemon<'_> {
                         if shutdown.requested() {
                             eprintln!("rack: daemon: stopped by a signal before it started");
                         }
-                        return Ok(());
+                        return Ok(Ended::Stopped);
                     }
                 }
                 Some(Err(e)) => return Err(e.into()),
@@ -198,16 +223,39 @@ impl Daemon<'_> {
             .notify
             .then(|| notify::Notify::new(notified, me.admin || me.role.as_deref() == Some("main")));
         let mut paused = false;
+        let exe = autoupdate::running_exe();
+        let mut updater = autoupdate::AutoUpdate::new(self.layout, self.update, exe.clone());
+        let mut notice = me.update.clone();
         // Jobs a previous run spooled but did not hand off go first, before the first wait.
         let mut next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
         loop {
             if shutdown.requested() {
-                return self.drain(&mut handoff, &mut service, &self.ctx(&me, paused), &spool, &shutdown);
+                let ctx = self.ctx(&me, paused);
+                self.drain(&mut handoff, &mut service, &ctx, &spool, &shutdown, Stop::Signal);
+                return Ok(Ended::Stopped);
+            }
+            if let autoupdate::Next::Restart { version } =
+                updater.consider(self.client, notice.as_ref(), handoff.busy())
+                && let Some(exe) = &exe
+            {
+                let ctx = self.ctx(&me, paused);
+                self.drain(
+                    &mut handoff,
+                    &mut service,
+                    &ctx,
+                    &spool,
+                    &shutdown,
+                    Stop::Update(&version),
+                );
+                return Ok(Ended::Updated {
+                    exe: exe.clone(),
+                    version,
+                });
             }
             service.alive();
             pruner.maybe_pass(self.client, &spool);
             let Some(timeout) = self.wait_secs(next_due) else {
-                return Ok(());
+                return Ok(Ended::Stopped);
             };
             // A signal during the long poll leaves it behind: the jobs it would bring are not
             // confirmed, so the server keeps listing them for the next start.
@@ -217,6 +265,7 @@ impl Daemon<'_> {
             };
             let round = batch.and_then(|batch| {
                 paused = batch.paused;
+                notice.clone_from(&batch.update);
                 self.store_all(&mut spool, &batch, injected)
             });
             match round {
@@ -234,15 +283,16 @@ impl Daemon<'_> {
             }
             next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
             if self.mode == Mode::Once {
-                return Ok(());
+                return Ok(Ended::Stopped);
             }
         }
     }
 
-    /// The stop on SIGTERM or SIGINT: no new deliveries; the child's current turn gets up to
-    /// `shutdown::DRAIN` to finish, a second signal or the turn deadline ending the wait sooner,
-    /// with `WATCHDOG=1` all along; then the child is stopped (its guard first, then its process
-    /// group), the jobs its turns named get their receipts, and the spool is left as it is.
+    /// The stop on SIGTERM or SIGINT, or after an update: no new deliveries; the child's current
+    /// turn gets up to `shutdown::DRAIN` to finish, a (further) signal or the turn deadline ending
+    /// the wait sooner, with `WATCHDOG=1` all along; then the child is stopped (its guard first,
+    /// then its process group), the jobs its turns named get their receipts, and the spool is left
+    /// as it is.
     fn drain(
         &self,
         handoff: &mut handoff::Handoff,
@@ -250,34 +300,58 @@ impl Daemon<'_> {
         ctx: &handoff::Ctx,
         spool: &Spool,
         shutdown: &Shutdown,
-    ) -> std::result::Result<(), Failure> {
+        stop: Stop<'_>,
+    ) {
         service.stopping();
         let started = Instant::now();
         // The stop's requests must not hold it for the usual 75 s each.
         let quick = self.client.clone().with_timeout(shutdown::REQUEST_LIMIT);
         let ctx = handoff::Ctx { client: &quick, ..*ctx };
+        let (stopping, cut_by, reasons, stopped) = match stop {
+            Stop::Signal => (
+                "stopping on a signal".to_owned(),
+                "a second signal",
+                [
+                    "the daemon stops on a signal",
+                    "the daemon stops on a second signal, its turn cut short",
+                    "the daemon stops on a signal, its turn still running after the drain",
+                ],
+                "stopped on a signal".to_owned(),
+            ),
+            Stop::Update(version) => (
+                format!("stopping for the update to rack {version}"),
+                "a signal",
+                [
+                    "the daemon stops for an update",
+                    "the daemon stops for an update and a signal, its turn cut short",
+                    "the daemon stops for an update, its turn still running after the drain",
+                ],
+                format!("stopped for the update to rack {version}"),
+            ),
+        };
         if handoff.busy() {
             eprintln!(
-                "rack: daemon: stopping on a signal: no new deliveries; the child's turn gets up to {} s to finish \
-                 (a second signal cuts it short)",
+                "rack: daemon: {stopping}: no new deliveries; the child's turn gets up to {} s to finish ({cut_by} \
+                 cuts it short)",
                 shutdown::DRAIN.as_secs()
             );
         } else {
-            eprintln!("rack: daemon: stopping on a signal: no new deliveries");
+            eprintln!("rack: daemon: {stopping}: no new deliveries");
         }
+        // An update's drain was asked by no signal, so its first signal counts as a stop's second.
+        let asked = u32::from(matches!(stop, Stop::Update(_)));
         let why = loop {
             service.alive();
             handoff.watch_child(&ctx, spool, journal::now());
-            match shutdown::decide(shutdown.requests(), started.elapsed(), handoff.busy()) {
+            match shutdown::decide(shutdown.requests() + asked, started.elapsed(), handoff.busy()) {
                 Drain::Wait => std::thread::sleep(shutdown::SLICE),
-                Drain::Idle => break "the daemon stops on a signal",
-                Drain::Cut => break "the daemon stops on a second signal, its turn cut short",
-                Drain::TimedOut => break "the daemon stops on a signal, its turn still running after the drain",
+                Drain::Idle => break reasons[0],
+                Drain::Cut => break reasons[1],
+                Drain::TimedOut => break reasons[2],
             }
         };
         handoff.shut_down(&ctx, spool, why, shutdown::SETTLE);
-        eprintln!("rack: daemon: stopped on a signal; the spool is kept");
-        Ok(())
+        eprintln!("rack: daemon: {stopped}; the spool is kept");
     }
 
     /// `GET path` on a thread of its own, so a stop signal is seen within `shutdown::SLICE`

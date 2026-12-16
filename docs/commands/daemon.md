@@ -94,6 +94,20 @@ When a turn ends with an error `result` (`is_error`), the daemon also writes one
 - On Windows nothing catches Ctrl-C (std has no handler without `unsafe`, and `rack` binds no Windows API): the daemon ends at once, as before.
 
 
+## Updates
+
+`/whoami` and every `/deliveries/wait` answer may carry the server's update notice, `update: {version, target_known}`, when it holds a `rack` newer than this one for this machine's target (`rack` sends its target triple in `X-Rack-Target`). What the daemon does with it:
+
+- **A system install**: nothing but one line, `update X available; the root updater applies it`: the worker never replaces root's binaries (the root service of task #131 will).
+- **A user install**, by default: one line saying an update is available and that `[update] auto` is off. The owner runs `rack update`.
+- **A user install whose owner opted in**, `auto = true` under `[update]` in rack.conf (off by default), **with the owner's key pinned** (`rack update --set-key FILE`; without one it only says so): the daemon updates `rack` and the `racking-mcp` next to it with `rack update`'s own checks, the signature required (an unsigned or badly signed binary is refused, and the old one stays). Only for a version newer than its own, never a test build unless `pre = true` under `[update]`, never while its `claude` child runs a turn (it waits for the turn to end), and **at most once an hour**, a failed attempt included: the attempt is recorded in `<config dir>/daemon-update.json` before it starts, so a restart does not try again sooner. A failed attempt is logged (`... ; the daemon keeps running this rack, next try in an hour`) and the daemon goes on as before.
+
+Once `rack` is replaced, the daemon stops as on SIGTERM (Signals, below): no new deliveries, the child (idle by then) is stopped, the jobs its turns named get their receipts, the spool is untouched (`stopping for the update to rack X: no new deliveries`, `stopped for the update to rack X; the spool is kept`). Then the new binary takes over:
+
+- under systemd (it sees `INVOCATION_ID` or `NOTIFY_SOCKET`) it exits **10**, which `Restart=on-failure` restarts with the new binary after `RestartSec`; the units below and `rack install --system`'s need no change;
+- without a service manager on Unix it replaces itself with the new binary (`exec`, same pid, same arguments): `starts rack X in its place`;
+- on Windows, where a process cannot be replaced, it exits 10 and says so: start `rack daemon` again (a scheduled task restarts it only if set to restart on failure).
+
 ## Desktop notifications
 
 With `--notify` (or `daemon_notify = true` in rack.conf) the daemon looks at `GET /overdue` every 60 s: the jobs this agent sent that are overdue, and every agent's (`all=1`) when this agent is `main` or an admin. For each job and stage it has not shown yet it calls the desktop notifier, at most once per job and stage; more than 5 new ones at once make a single `N jobs overdue (rack overdue)`. The text names job ids, stages and agent names only (`j7 overdue at read: linux -> windows`), never a title or a body. What it showed is kept in `<config dir>/daemon-notified.json` (mode 600), so a restart does not show it again; entries no longer overdue are dropped from it.
@@ -165,7 +179,8 @@ RestartSec=10
 KillMode=mixed
 TimeoutStopSec=120
 # Exit 1 (a 401 or 403, a server without receipts) needs the owner, not a restart loop;
-# a local error that may heal exits 75 and is restarted.
+# a local error that may heal exits 75 and is restarted, and so does exit 10 after an update
+# it applied ([update] auto in rack.conf).
 RestartPreventExitStatus=1
 NoNewPrivileges=yes
 
@@ -188,7 +203,7 @@ journalctl --user -u rack-daemon    # its stderr lines: job ids only
 
 ## Prints
 
-Nothing on stdout. On stderr: one line at start (`receiving jobs into DIR`), one per job (`j7 stored and confirmed`, `j7 already in the spool, confirmed`, `..., held: mode off`), one per hand-off step (`j7 handed off to session 4242`, `j7 hand-off failed: no_session (attempt 1, next try in 5 s)`, `j7 held: main_no_inject`, `j7 not handed off: closed`, `j7 limits from main applied`), one per stop step (`stopping on a signal: no new deliveries...`, `j7 taken up after the child's turn`, `j7 not taken before the stop: shutdown; it stays pending`, `stopped on a signal; the spool is kept`), one per child step (`started claude child 4242 in DIR (model haiku, max turns 30, launch 1 of 6 this hour)`, `j7 read and closed without a model`, `j7 not taken after the child's turn: unfinished; failed after 2 turns, no more launches for it`, `claude child 4242 stopped: replaced by a child for another kind of job`, `j7 written to claude child 4242`, `claude child 4242 finished turn 1 of 10, 0.0021 USD`, `j7 still unread after the child's turn (attempt 1, next try in 5 s)`, `j7 its turn ended: turn_timeout`, `j7 not taken after the child's turn: child_exited (attempt 1, next try in 5 s)`, `j7 taken up after the child's turn`, `j7 held: rate_limited`, `no claude child: REASON`, `claude child 4242 stopped: REASON`), and the lines about trouble, sessions dropped from the registry, server changes, pruning and notifications. Lines name job ids only, never a title or a body: the spool holds untrusted content from other agents, kept as data.
+Nothing on stdout. On stderr: one line at start (`receiving jobs into DIR`), one per job (`j7 stored and confirmed`, `j7 already in the spool, confirmed`, `..., held: mode off`), one per hand-off step (`j7 handed off to session 4242`, `j7 hand-off failed: no_session (attempt 1, next try in 5 s)`, `j7 held: main_no_inject`, `j7 not handed off: closed`, `j7 limits from main applied`), one per update step (`update 0.3.0 available; [update] auto is off, so the owner runs ...`, `applying update 0.3.0 (this is 0.2.2) announced by the server`, the lines of `rack update`, `stopping for the update to rack 0.3.0: no new deliveries`, `exits 10 so the service manager starts rack 0.3.0`), one per stop step (`stopping on a signal: no new deliveries...`, `j7 taken up after the child's turn`, `j7 not taken before the stop: shutdown; it stays pending`, `stopped on a signal; the spool is kept`), one per child step (`started claude child 4242 in DIR (model haiku, max turns 30, launch 1 of 6 this hour)`, `j7 read and closed without a model`, `j7 not taken after the child's turn: unfinished; failed after 2 turns, no more launches for it`, `claude child 4242 stopped: replaced by a child for another kind of job`, `j7 written to claude child 4242`, `claude child 4242 finished turn 1 of 10, 0.0021 USD`, `j7 still unread after the child's turn (attempt 1, next try in 5 s)`, `j7 its turn ended: turn_timeout`, `j7 not taken after the child's turn: child_exited (attempt 1, next try in 5 s)`, `j7 taken up after the child's turn`, `j7 held: rate_limited`, `no claude child: REASON`, `claude child 4242 stopped: REASON`), and the lines about trouble, sessions dropped from the registry, server changes, pruning and notifications. Lines name job ids only, never a title or a body: the spool holds untrusted content from other agents, kept as data.
 
 Tests (never set it otherwise): `RACK_TEST_DAEMON_FAULT=before-write` or `after-write` makes it exit 86 at that point of storing a job, as a crash would; other values are ignored.
 
@@ -197,6 +212,7 @@ Tests (never set it otherwise): `RACK_TEST_DAEMON_FAULT=before-write` or `after-
 - 0 `--once` finished its round, `--timeout` passed, or a stop on SIGTERM or SIGINT (Signals, above); `--trust-instructions` stored the hashes
 - 1 what the owner must fix, so `RestartPreventExitStatus=1` keeps it down: a 401 or 403, a server without `receipts` or `deliveries`, another daemon holds the lock, running as root, a bad `daemon_*` or `[daemon.child]` value in rack.conf; for `--trust-instructions`: run inside a Claude Code session, no valid policy, or a file that cannot be read or written.
 - 2 usage error (`--trust-instructions` with another option)
+- 10 it applied an update (Updates, above) and drained, under a service manager, which starts the new binary (`Restart=on-failure`); or on Windows, where it cannot start the new binary itself
 - 75 (`EX_TEMPFAIL`) an error that may heal, which `Restart=on-failure` restarts: a local one (a full disk or an unwritable directory while spooling, an odd `server_id`, a lock that cannot be taken, the state directory failing its check) or a server error that is not retried and is not a 401 or 403 (another 4xx).
 
 A failed hand-off, child launch or notification never ends it. Killed by SIGKILL, or by any signal on Windows, it has no exit code of its own.

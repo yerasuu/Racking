@@ -9,6 +9,7 @@
 //!
 //! `Failure`: the exit code, so `Restart=on-failure` with `RestartPreventExitStatus=1` restarts
 //! what may heal (`EXIT_TEMPFAIL`, 75) and leaves to the owner what will not (`EXIT_FATAL`, 1).
+//! After an update (`EXIT_UPDATED`, 10) the same rule starts the new binary.
 
 use std::ffi::OsString;
 use std::time::Duration;
@@ -32,6 +33,19 @@ pub const EXIT_FATAL: u8 = 1;
 /// `EX_TEMPFAIL` of sysexits.h: a local failure that may heal (a full disk while spooling, an odd
 /// server id, an unreadable directory, a lock that cannot be taken), restarted by `on-failure`.
 pub const EXIT_TEMPFAIL: u8 = 75;
+
+/// The exit after an update the daemon applied (`autoupdate`), under a service manager: not 0,
+/// so `Restart=on-failure` starts the new binary, and not 75, so the log tells it from a failure.
+pub const EXIT_UPDATED: u8 = 10;
+
+/// Whether a service manager runs the daemon and restarts it on a non-zero exit: systemd sets
+/// `INVOCATION_ID` for every unit it starts (and `NOTIFY_SOCKET` for `Type=notify`). Otherwise
+/// the daemon starts the new binary itself after an update.
+pub fn supervised() -> bool {
+    ["INVOCATION_ID", SOCKET_VAR]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
 
 /// Why `Daemon::run` ended, and with which exit code.
 #[derive(Debug)]
@@ -139,6 +153,10 @@ mod tests {
         assert_eq!(code(RackError::Usage("x".to_owned())), 2);
         assert_eq!(Failure::fatal(RackError::Local("root".to_owned())).code, EXIT_FATAL);
         assert_eq!(EXIT_TEMPFAIL, 75, "EX_TEMPFAIL, which the unit does not prevent");
+        assert_eq!(
+            EXIT_UPDATED, 10,
+            "restarted by on-failure, told apart from 1, 2, 3, 75 and 86"
+        );
     }
 
     #[cfg(unix)]

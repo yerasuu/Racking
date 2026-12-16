@@ -349,6 +349,13 @@ pub fn notify_service(socket: &std::ffi::OsStr, message: &str) -> io::Result<()>
     imp::notify_service(socket, message)
 }
 
+/// Replaces this process with `exe ARGS` (Unix `exec`: same pid, so a supervisor that watches it
+/// keeps watching), after a daemon has updated its own binary. Returns only on failure; on Windows
+/// always, with `Unsupported`, since std has no way to replace a process there.
+pub fn reexec(exe: &Path, args: &[std::ffi::OsString]) -> io::Error {
+    imp::reexec(exe, args)
+}
+
 /// The controlling terminal, for reading and writing, so a question is answered by the person at it
 /// and never by stdin (a script or an agent): `/dev/tty`, or `CONIN$` and `CONOUT$` on Windows.
 ///

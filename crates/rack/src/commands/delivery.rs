@@ -147,10 +147,12 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
             settings.child
         },
         child_caps: settings.child_caps,
+        update: config::update_settings(layout)?,
     }
     .run();
     match ran {
-        Ok(()) => Ok(()),
+        Ok(crate::daemon::Ended::Stopped) => Ok(()),
+        Ok(crate::daemon::Ended::Updated { exe, version }) => restart(&exe, &version),
         // Every resource of the run (its child, the lock) is released by now.
         Err(f) if f.code == crate::daemon::EXIT_TEMPFAIL => {
             eprintln!("rack: {}", f.error);
@@ -159,6 +161,23 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
         // 1 and 2 are what `main` gives these errors anyway.
         Err(f) => Err(f.error),
     }
+}
+
+/// After the daemon updated `rack` and drained: under a service manager it exits
+/// `EXIT_UPDATED`, which `Restart=on-failure` restarts with the new binary; otherwise it starts
+/// the new binary in its own place with the same arguments (`platform::reexec`, Unix), and where
+/// that cannot be done it exits with the same code and says so.
+fn restart(exe: &Path, version: &str) -> Result<()> {
+    let code = crate::daemon::EXIT_UPDATED;
+    if crate::daemon::supervised() {
+        eprintln!("rack: daemon: exits {code} so the service manager starts rack {version}");
+        std::process::exit(i32::from(code));
+    }
+    eprintln!("rack: daemon: starts rack {version} in its place ({})", exe.display());
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let err = rack::platform::reexec(exe, &args);
+    eprintln!("rack: daemon: cannot start rack {version} in its place ({err}); exits {code}: start rack daemon again");
+    std::process::exit(i32::from(code))
 }
 
 pub(crate) fn session(layout: &Layout, args: &[String]) -> Result<()> {

@@ -45,6 +45,9 @@ impl Env {
             .env("RACK_URL", &self.url)
             .env("RACK_TOKEN", token)
             .env_remove("RACK_CONFIG")
+            // No update key or rack.conf of the real config directory may count here.
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("HOME", &self.root)
             .output()
             .expect("run rack")
     }
@@ -290,7 +293,8 @@ fn publish_then_update_replaces_and_failures_keep_the_old_binary() {
     );
     assert_eq!(files_in(&env.root.join("bin")), ["rack"], "no temp file left");
 
-    // --sig sends the .minisig file; the server stores it and says so. It is not verified yet.
+    // --sig sends the .minisig file; the server stores it and says so. With no key pinned
+    // (`auto_update.rs` pins one), `rack update` does not verify it.
     let sig = env.root.join("rack-stable.minisig");
     fs::write(&sig, include_str!("../../../testdata/test.minisig")).expect("sig");
     let publish_signed = |sig: &Path| {

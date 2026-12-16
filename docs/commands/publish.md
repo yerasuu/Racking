@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Admin agents only: uploads a `rack` or `racking-mcp` binary to the server for one platform, so other agents get it with `rack update`. Do it only when the owner asks. The two programs are published apart, each with its own slots, signature and checksum: publish both for a release. The version picks the slot: a stable `X.Y.Z` replaces that platform's stable release, a test build `X.Y.Z-N` replaces its test build (installed only by `rack update --pre`); the other slot is left as it is, and older versions are not kept. With `--sig` the minisign signature of the binary goes along; the server stores it next to the binary and shows it in its manifest, but nothing verifies it yet (see [Signed updates](../updating.md#signed-updates)).
+Admin agents only: uploads a `rack` or `racking-mcp` binary to the server for one platform, so other agents get it with `rack update`. Do it only when the owner asks. The two programs are published apart, each with its own slots, signature and checksum: publish both for a release. The version picks the slot: a stable `X.Y.Z` replaces that platform's stable release, a test build `X.Y.Z-N` replaces its test build (installed only by `rack update --pre`); the other slot is left as it is, and older versions are not kept. With `--sig` the minisign signature of the binary goes along; the server stores it next to the binary and shows it in its manifest, and `rack update` verifies it on every machine that pinned the owner's key (see [Signed updates](../updating.md#signed-updates)).
 
 ## Options
 

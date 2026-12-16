@@ -58,6 +58,13 @@ pub const CHILD_STATE_FILE: &str = "daemon-child.json";
 pub const CHILD_TRUST_FILE: &str = "daemon-instructions.json";
 pub const CHILD_SETTINGS_FILE: &str = "daemon-child-settings.json";
 pub const CHILD_RAN_MARKER: &str = "daemon-child.ran";
+/// The owner's minisign public key that updates must be signed with (decision #128), in the policy
+/// directory: the user's own (`rack update --set-key`), root's `/etc/rack/update.pub` in a system
+/// install. Pinned by hand, never fetched from the server.
+pub const UPDATE_KEY_FILE: &str = "update.pub";
+/// When the daemon last tried to apply an update the server announced, so it tries at most once an
+/// hour across restarts.
+pub const UPDATE_STATE_FILE: &str = "daemon-update.json";
 /// The worker's Claude Code settings in a system install's policy directory, root's: written by
 /// `rack install --system`, passed to the daemon's child as `--settings`.
 pub const WORKER_SETTINGS: &str = "worker-settings.json";
@@ -665,6 +672,23 @@ impl Layout {
     /// No config directory could be found, or the install is broken.
     pub fn notified_file(&self) -> Result<PathBuf> {
         Ok(self.state_dir()?.join(NOTIFIED_FILE))
+    }
+
+    /// The pinned update key (`UPDATE_KEY_FILE` in the policy directory): checked with
+    /// `owner_writes` before it is trusted.
+    ///
+    /// # Errors
+    ///
+    /// No config directory could be found, or the install is broken.
+    pub fn update_key(&self) -> Result<PathBuf> {
+        Ok(self.policy_dir()?.join(UPDATE_KEY_FILE))
+    }
+
+    /// # Errors
+    ///
+    /// No config directory could be found, or the install is broken.
+    pub fn update_state(&self) -> Result<PathBuf> {
+        Ok(self.state_dir()?.join(UPDATE_STATE_FILE))
     }
 
     /// The root-owned `--settings` of the daemon's child in a system install (`WORKER_SETTINGS` in

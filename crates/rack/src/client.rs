@@ -315,7 +315,8 @@ pub struct Client {
     http: ureq::Agent,
     base: String,
     auth: String,
-    /// `rack_version` sent as `X-Rack-Version` (with `X-Rack-Os`) on every request, once set.
+    /// `rack_version` sent as `X-Rack-Version` (with `X-Rack-Os` and `X-Rack-Target`) on every
+    /// request, once set.
     version: Option<String>,
     /// `X-Rack-Client` sent on every request once set: `daemon` for `rack daemon`.
     label: Option<&'static str>,
@@ -337,8 +338,9 @@ impl Client {
         })
     }
 
-    /// Makes every request carry `X-Rack-Version: version` and `X-Rack-Os`, which the
-    /// server shows in `GET /agents`; riding on requests already made costs no extra round trip.
+    /// Makes every request carry `X-Rack-Version: version`, `X-Rack-Os` and `X-Rack-Target` (the
+    /// target triple this build was made for), which the server shows in `GET /agents` and uses
+    /// for its update notice; riding on requests already made costs no extra round trip.
     #[must_use]
     pub fn identified(mut self, version: &str) -> Self {
         self.version = Some(version.to_owned());
@@ -364,7 +366,7 @@ impl Client {
     }
 
     /// The headers every request carries: the token, the label once `labelled`, and once
-    /// `identified` version and OS.
+    /// `identified` version, OS and target.
     fn headers<B>(&self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         let req = req.header("Authorization", &self.auth);
         let req = match self.label {
@@ -374,7 +376,8 @@ impl Client {
         match &self.version {
             Some(v) => req
                 .header("X-Rack-Version", v)
-                .header("X-Rack-Os", std::env::consts::OS),
+                .header("X-Rack-Os", std::env::consts::OS)
+                .header("X-Rack-Target", env!("RACK_TARGET")),
             None => req,
         }
     }

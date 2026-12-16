@@ -112,7 +112,9 @@ Config: RACK_URL and RACK_TOKEN, or RACK_CONFIG=FILE, or the default file
                                                  version changed; --refresh: rewrite a stale agent-guide.md.
                                                  Needs no server, token or config
   rack update [--check] [--pre]                  install the newest rack the server publishes, and
-                                                 racking-mcp next to it; --pre: test builds (X.Y.Z-N) too
+                                                 racking-mcp next to it; --pre: test builds (X.Y.Z-N) too;
+                                                 signed by the pinned key, when one is
+  rack update --set-key FILE | --show-key        pin the owner's minisign public key for updates, or show it
   rack install --user [--dry-run] [--verify] [--uninstall [--purge]] [--root DIR] [--no-claude-md]
                                                  put rack, racking-mcp and the wake hooks in the user's
                                                  own directories, and a Racking section in ~/.claude/CLAUDE.md

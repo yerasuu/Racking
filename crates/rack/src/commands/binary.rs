@@ -9,8 +9,20 @@ use crate::update;
 use crate::{Opts, connect};
 
 pub(crate) fn self_update(layout: &Layout, args: &[String]) -> Result<()> {
-    let opts = Opts::parse(args, &[], &["check", "pre"])?;
-    opts.positionals(0, "no arguments besides --check and --pre")?;
+    let opts = Opts::parse(args, &["set-key"], &["check", "pre", "show-key"])?;
+    opts.positionals(0, "no arguments besides options (see `rack help update`)")?;
+    let key_options = [opts.value("set-key").is_some(), opts.flag("show-key")];
+    if key_options.contains(&true) {
+        if key_options == [true, true] || opts.flag("check") || opts.flag("pre") {
+            return Err(RackError::Usage(
+                "--set-key FILE and --show-key take no other option".to_owned(),
+            ));
+        }
+        return match opts.value("set-key") {
+            Some(file) => update::set_key(layout, Path::new(file)),
+            None => update::show_key(layout),
+        };
+    }
     let channel = if opts.flag("pre") {
         update::Channel::Pre
     } else {
@@ -21,10 +33,13 @@ pub(crate) fn self_update(layout: &Layout, args: &[String]) -> Result<()> {
     }
     let c = connect(layout)?;
     if opts.flag("check") {
-        update::check(&c, channel)
-    } else {
-        update::update(&c, channel)
+        return update::check(&c, channel);
     }
+    let signing = update::Signing {
+        key: update::pinned_key(layout)?,
+        require: rack::config::update_settings(layout)?.require_signature,
+    };
+    update::update(&c, channel, &signing)
 }
 
 /// Why `rack update` must not replace this machine's `rack`: in a system install it would run as

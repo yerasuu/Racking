@@ -52,14 +52,14 @@ Internal note for people changing the code; not a command, so it is not in `rack
 | `commands/delivery.rs` | `watch`, `listen`, `daemon`, `session`. |
 | `commands/links.rs` | `link`, `join`, `links`, `unlink`. |
 | `commands/local.rs` | `mode`, `policy`, `root`: this machine's controls, no server needed. |
-| `commands/binary.rs` | `update` (refused in a system install), `publish`. |
+| `commands/binary.rs` | `update` (refused in a system install but `--check` and `--show-key`), `--set-key`, `publish`. |
 | `commands/install.rs` | `install`: `--user` and `--system`, their options and refusals. |
 | `mode_cmd/`, `policy_cmd.rs`, `root_cmd.rs` | The work behind `rack mode` (`narrow.rs`: `rack mode narrow` and the worker's overlay), `rack policy` (`Files`) and `rack root`. |
 | `pairing.rs` | Pairing codes, fingerprints, the terminal confirmation, writing `rack.conf`. |
-| `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications, the service manager (`service.rs`: `sd_notify` and the exit codes), the stop on SIGTERM or SIGINT (`shutdown.rs`: the signal count and the drain's decision; `Handoff::shut_down` stops the child through `ChildSlot::stop` and settles its jobs); `daemon/child/` its own `claude` child (caps, the limit matcher in `limit.rs`, the pinned instruction files in `trust.rs`, what a job costs in `plan.rs`: level 0 without a model, the plan by kind of job, escalation, the appended system prompt). |
+| `daemon/` | `rack daemon`: the spool, the hand-off to a session, desktop notifications, the service manager (`service.rs`: `sd_notify` and the exit codes), the stop on SIGTERM or SIGINT (`shutdown.rs`: the signal count and the drain's decision; `Handoff::shut_down` stops the child through `ChildSlot::stop` and settles its jobs), the updates the server announces (`autoupdate.rs`: applied with `update::update_at` when the owner opted in, then the same drain and a restart); `daemon/child/` its own `claude` child (caps, the limit matcher in `limit.rs`, the pinned instruction files in `trust.rs`, what a job costs in `plan.rs`: level 0 without a model, the plan by kind of job, escalation, the appended system prompt). |
 | `session.rs`, `listen.rs`, `watch.rs` | The session registry, a session's inbox, the watch loop. |
 | `install/` | `rack install`: the pure plan, the executors (`Real`, `DryRun`, `Recorder`) and the file writes (`mod.rs`, `files.rs`, `json.rs`); the system install (`system.rs`, `accounts.rs`), the Racking section of the global `CLAUDE.md` (`claude_md.rs`: pure edits between the markers, and root's descriptor-checked walk into the worker's home) and the `Runner` every other program goes through (`runner.rs`). |
-| `pull.rs`, `state.rs`, `update/` | Jobs to `kb` entries, local cursors, `rack update`. |
+| `pull.rs`, `state.rs`, `update/` | Jobs to `kb` entries, local cursors, `rack update` (`update/verify.rs`: the owner's minisign signature against the pinned `update.pub`, decision #128). |
 
 A new command needs its dispatch arm and `USAGE` line in `main.rs`, its function in a `commands/` module (a `pub(crate) fn` named after the command; `update` is `self_update`), its `COMMANDS` entry and `docs/commands/<name>.md`; `guide.rs`'s tests read `main.rs` and every file of `commands/` to check all of it.
 

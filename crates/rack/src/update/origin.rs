@@ -87,6 +87,9 @@ pub struct Release {
     pub size: u64,
     /// Lowercase hex.
     pub sha256: String,
+    /// The `.minisig` text published with the binary (decision #128), as the origin shows it;
+    /// checked against the pinned key before the binary runs (`verify`).
+    pub signature: Option<String>,
 }
 
 /// What the origin offers one target. `pre` is read only for `Channel::Pre`, so
@@ -120,6 +123,8 @@ struct Entry {
     file: String,
     size: u64,
     sha256: String,
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 /// The origin's manifest, read once per command and handed to `available` per program.
@@ -171,6 +176,12 @@ pub fn support(client: &Client) -> Result<Support> {
         signatures: manifest.get("signed_only").is_some_and(serde_json::Value::is_boolean),
         programs: manifest.get("programs").is_some_and(serde_json::Value::is_object),
     })
+}
+
+/// Whether the origin serves signed binaries only (`[updates] signed_only` of the server): then
+/// no client should install without checking a signature.
+pub fn signed_only(manifest: &serde_json::Value) -> bool {
+    manifest.get("signed_only").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
 /// Downloads `release` for `target` into `dest`. The caller checks size and
@@ -229,6 +240,7 @@ fn release(entry: &Entry, program: Program, channel: Channel) -> Result<Release>
         file: entry.file.clone(),
         size: entry.size,
         sha256: entry.sha256.to_ascii_lowercase(),
+        signature: entry.signature.clone(),
     })
 }
 
@@ -262,6 +274,17 @@ mod tests {
         assert_eq!((release.file.as_str(), release.size), ("rack", 10));
         assert_eq!(release.sha256, "ab".repeat(32));
         assert!(release.channel == Channel::Stable);
+        assert_eq!(release.signature, None);
+        let signed = parse_manifest(
+            manifest(json!({"version": "0.2.0", "file": "rack", "size": 10, "sha256": sha, "signature": "SIG"})),
+            Program::Rack,
+            LINUX,
+            Channel::Stable,
+        )
+        .expect("valid");
+        assert_eq!(signed.stable.and_then(|r| r.signature).as_deref(), Some("SIG"));
+        assert!(signed_only(&json!({"signed_only": true})));
+        assert!(!signed_only(&json!({"signed_only": false})) && !signed_only(&json!({})));
 
         let none = parse_manifest(
             json!({"version": null, "targets": {}}),

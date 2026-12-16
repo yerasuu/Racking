@@ -340,6 +340,11 @@ fn send_abstract(_sock: &std::os::unix::net::UnixDatagram, _name: &[u8], _messag
     ))
 }
 
+pub fn reexec(exe: &Path, args: &[std::ffi::OsString]) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    Command::new(exe).args(args).exec()
+}
+
 pub fn open_terminal() -> io::Result<(File, File)> {
     Ok((
         File::open("/dev/tty")?,
