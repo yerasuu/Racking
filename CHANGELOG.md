@@ -1,11 +1,12 @@
 # Changelog
 
+## 0.3.3
+
+Additive: the user install and `crew guide --refresh` rename the old `RACK_*` exports in the shell startup files to `CREW_*` and report any other line. See `tag-changelog/v0.3.3.md`.
+
 ## 0.3.2
 
 Fix: the root updater's failure to start the new binary is retried once and now says which step was refused, with the uid, gid and file facts. See `tag-changelog/v0.3.2.md`.
-
-### Added
-- The user install (`crew install --user`, `crew guide --refresh` after an update and at daemon start) renames simple `export RACK_X=...` lines in the shell startup files to `CREW_X`, the old config path to the new one, and reports every other line by file and line.
 
 ## 0.3.1
 
