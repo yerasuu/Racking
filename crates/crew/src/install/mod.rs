@@ -18,6 +18,7 @@ mod json;
 pub(crate) mod migration;
 pub(crate) mod refresh;
 pub(crate) mod runner;
+pub(crate) mod shell_env;
 mod source;
 pub(crate) mod system;
 mod updater;
@@ -88,6 +89,12 @@ pub(crate) struct Legacy {
     /// The folder the daemon's record of trusted instructions names, when it is under the old
     /// directory: only the owner can pin them again.
     pub(crate) stale_trust: Option<String>,
+    /// The home directory whose shell startup files are looked at.
+    pub(crate) home: PathBuf,
+    /// The shell startup files with old `RACK_*` assignments the install renames (`shell_env`).
+    pub(crate) shell: Vec<PathBuf>,
+    /// What the owner must change by hand in them: one line each.
+    pub(crate) shell_todo: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,6 +212,7 @@ impl Facts {
             .map(|name| self.config_dir.join(name))
             .collect();
         let stale_trust = crew::renamed::stale_trust(&self.config_dir.join(crew::layout::CHILD_TRUST_FILE), &renames);
+        let (shell, shell_todo) = shell_env::gather(home);
         Legacy {
             hooks_dir,
             bins,
@@ -212,6 +220,9 @@ impl Facts {
             stale,
             renames,
             stale_trust,
+            home: home.to_path_buf(),
+            shell,
+            shell_todo,
         }
     }
 
@@ -336,6 +347,12 @@ pub(crate) enum Step {
         /// Where the file is until the migration's moves have run, for a dry run to look at.
         before: Option<PathBuf>,
         renames: Vec<crew::renamed::Rename>,
+    },
+    /// Rename the old `RACK_*` variables a shell startup file of the user sets (`shell_env`), keeping
+    /// it once as it was (`*.before-crew`); nothing when none is left there to rename.
+    ShellEnv {
+        path: PathBuf,
+        home: PathBuf,
     },
     /// Make the old program `link` an alias of `target` beside it for the release after the rename
     /// (`platform::make_alias`): replaced, never deleted, so whatever runs the old name keeps working.
@@ -546,6 +563,12 @@ impl Step {
                 path.display(),
                 crew::renamed::BACKUP_SUFFIX
             ),
+            Step::ShellEnv { path, .. } => format!(
+                "rename the old RACK_* variables set in {} to their CREW_* names (as it was: {}{})",
+                path.display(),
+                path.display(),
+                shell_env::BACKUP_SUFFIX
+            ),
             Step::Alias { link, target } => format!(
                 "make {} an alias of {} (its old name, kept for one release)",
                 link.display(),
@@ -655,6 +678,10 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
                 before: None,
                 renames: facts.legacy.renames.clone(),
             }));
+            steps.extend(facts.legacy.shell.iter().map(|path| Step::ShellEnv {
+                path: path.clone(),
+                home: facts.legacy.home.clone(),
+            }));
             for (name, content) in scripts {
                 steps.push(Step::WriteFile {
                     path: facts.hook_path(name),
@@ -701,6 +728,13 @@ pub(crate) fn plan(facts: &Facts, goal: Goal) -> Vec<Step> {
                 });
             }
             steps.extend(trust_todo(facts).map(|text| Step::Note { text }));
+            steps.extend(
+                facts
+                    .legacy
+                    .shell_todo
+                    .iter()
+                    .map(|text| Step::Note { text: text.clone() }),
+            );
             steps
         }
         Goal::Uninstall { purge } => {
@@ -863,6 +897,7 @@ pub(crate) fn pending(step: &Step, ctx: &Ctx) -> Result<Option<String>> {
         Step::Alias { link, target } => (!platform::is_alias(link, target))
             .then(|| format!("not an alias of {}: {}", target.display(), link.display())),
         Step::RenamePaths { path, before, renames } => migration::rename_pending(path, before.as_deref(), renames)?,
+        Step::ShellEnv { path, home } => shell_env::pending(path, home),
         Step::Run { .. }
         | Step::OwnedDir { .. }
         | Step::OwnedFile { .. }
@@ -984,6 +1019,7 @@ fn perform(step: &Step, ctx: &Ctx) -> Result<()> {
             platform::make_alias(link, target).map_err(|e| local(format!("alias {}", link.display()), e))
         }
         Step::RenamePaths { path, renames, .. } => migration::rename_paths(path, renames),
+        Step::ShellEnv { path, home } => shell_env::rewrite(path, home).map(|_| ()),
         Step::Run { .. }
         | Step::OwnedDir { .. }
         | Step::OwnedFile { .. }

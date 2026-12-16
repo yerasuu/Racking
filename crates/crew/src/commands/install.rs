@@ -90,6 +90,9 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
         if let Some(todo) = install::trust_todo(&facts) {
             crew::outln!("note: {todo}");
         }
+        for todo in &facts.legacy.shell_todo {
+            crew::outln!("note: {todo}");
+        }
         return report_drift(&drift, "user", "crew install --user");
     }
     let goal = if uninstall {

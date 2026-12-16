@@ -71,6 +71,85 @@ fn install_verify_and_uninstall_under_a_root() {
 }
 
 #[test]
+fn the_install_renames_the_old_variables_in_the_shell_startup_files() {
+    let r = Root::new("shell");
+    let rc = r.0.join(".bashrc");
+    let old = "export RACK_CONFIG=\"$HOME/.config/rack/rack.conf\"\nexport RACK_TOKEN=s3cr3t\nunset RACK_URL\n";
+    fs::write(&rc, old).expect("rc");
+    fs::set_permissions(&rc, fs::Permissions::from_mode(0o600)).expect("mode");
+    let conf = r.0.join(".config/crew/crew.conf");
+    fs::create_dir_all(conf.parent().expect("dir")).expect("dir");
+    fs::write(&conf, "token = \"t\"\n").expect("conf");
+
+    let dry = r.crew(&["--user", "--dry-run"]);
+    assert!(dry.status.success(), "{}", text(&dry));
+    let out = text(&dry);
+    assert!(out.contains("would: rename the old RACK_* variables set in "), "{out}");
+    assert!(
+        out.contains("todo: ") && out.contains(".bashrc:3: RACK_URL is set in a way"),
+        "{out}"
+    );
+    assert!(!out.contains("s3cr3t"), "{out}");
+    assert_eq!(fs::read_to_string(&rc).expect("rc"), old, "a dry run wrote it");
+
+    let first = r.crew(&["--user"]);
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(
+        text(&first).contains("done: rename the old RACK_* variables set in "),
+        "{}",
+        text(&first)
+    );
+    assert_eq!(
+        fs::read_to_string(&rc).expect("rc"),
+        "export CREW_CONFIG=\"$HOME/.config/crew/crew.conf\"\nexport CREW_TOKEN=s3cr3t\nunset RACK_URL\n"
+    );
+    assert_eq!(
+        fs::read_to_string(r.0.join(".bashrc.before-crew")).expect("backup"),
+        old
+    );
+    assert_eq!(fs::metadata(&rc).expect("rc").permissions().mode() & 0o777, 0o600);
+    let verify = r.crew(&["--user", "--verify"]);
+    assert!(verify.status.success(), "{}", text(&verify));
+    assert!(text(&verify).contains("note: ") && text(&verify).contains(".bashrc:3: RACK_URL"));
+
+    // Drift: an old line put back is reported by --verify and renamed by the next install.
+    fs::write(&rc, "export RACK_REPO=r\n").expect("rc");
+    let verify = r.crew(&["--user", "--verify"]);
+    assert!(!verify.status.success(), "{}", text(&verify));
+    assert!(
+        text(&verify).contains("1 old RACK_* variable(s) to rename in "),
+        "{}",
+        text(&verify)
+    );
+    assert!(r.crew(&["--user"]).status.success());
+    assert_eq!(fs::read_to_string(&rc).expect("rc"), "export CREW_REPO=r\n");
+    assert_eq!(
+        fs::read_to_string(r.0.join(".bashrc.before-crew")).expect("backup"),
+        old
+    );
+}
+
+#[test]
+fn guide_refresh_renames_the_old_variables_and_is_quiet_after() {
+    let r = Root::new("refresh-shell");
+    let fish = r.0.join(".config/fish/config.fish");
+    fs::create_dir_all(fish.parent().expect("dir")).expect("dir");
+    fs::write(&fish, "set -gx RACK_URL http://127.0.0.1:1\r\n").expect("fish");
+    let o = refresh_in(&r);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(out.lines().count(), 3, "{out}");
+    assert!(out.contains("config.fish: renamed 1 old variable(s) to their CREW_* names, line 1 (RACK_URL)"));
+    assert!(!out.contains("127.0.0.1"), "{out}");
+    assert_eq!(
+        fs::read_to_string(&fish).expect("fish"),
+        "set -gx CREW_URL http://127.0.0.1:1\r\n"
+    );
+    let o = refresh_in(&r);
+    assert_eq!(String::from_utf8_lossy(&o.stdout).lines().count(), 2, "{}", text(&o));
+}
+
+#[test]
 fn the_global_instructions_section_from_the_command_line() {
     let r = Root::new("claudemd");
     let md = r.0.join(".claude/CLAUDE.md");

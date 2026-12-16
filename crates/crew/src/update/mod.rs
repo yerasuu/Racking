@@ -938,13 +938,22 @@ fn spawn_facts(exe: &Path, run_as: Option<(u32, u32)>, first: &io::Error, second
     facts
 }
 
+/// The most lines of the new `crew guide --refresh` an update repeats: the details file, the
+/// Crewwire section, and the shell startup files' lines (`install::shell_env`).
+const REFRESH_LINES: usize = 16;
+
 /// After an update: the new binary rewrites the details file of the global instructions and the
-/// Crewwire section in them (`crew guide --refresh`, one line for each), since only it holds the
+/// Crewwire section in them (`crew guide --refresh`, one line for each, then any line about the old
+/// variables in the shell startup files), since only it holds the
 /// new text. A failure leaves the update done and says so; the next `crew daemon` start (or, for the
 /// details file, `crew install --verify`) tries again.
 fn refresh_details(exe: &Path, say: &mut dyn FnMut(&str)) {
     match run_briefly(exe, &["guide", "--refresh"]) {
-        Ok(out) => out.lines().filter(|l| !l.trim().is_empty()).take(2).for_each(say),
+        Ok(out) => out
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(REFRESH_LINES)
+            .for_each(say),
         Err(why) => say(&format!(
             "note: the agent guide was not refreshed ({why}); run `crew guide --refresh`"
         )),

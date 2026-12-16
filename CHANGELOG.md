@@ -4,6 +4,9 @@
 
 Fix: the root updater's failure to start the new binary is retried once and now says which step was refused, with the uid, gid and file facts. See `tag-changelog/v0.3.2.md`.
 
+### Added
+- The user install (`crew install --user`, `crew guide --refresh` after an update and at daemon start) renames simple `export RACK_X=...` lines in the shell startup files to `CREW_X`, the old config path to the new one, and reports every other line by file and line.
+
 ## 0.3.1
 
 Additive: the server can offer the owner's update public key when an agent joins, and `crew join` pins it only after the owner confirms its key id. `scripts/sign-release.sh` fixed for minisign 2.x. See `tag-changelog/v0.3.1.md`.

@@ -7,6 +7,9 @@
 //! (the daemon, `crew update`) rewrites it. A system install's worker file is rewritten only by
 //! root, through the descriptor-checked walk of the installer; the worker's own daemon only says
 //! that it is stale.
+//!
+//! The same runs rename the old `RACK_*` variables in the user install's shell startup files
+//! (`shell`, `super::shell_env`); never for a system install or as root.
 
 use std::path::{Path, PathBuf};
 
@@ -23,10 +26,21 @@ pub(crate) type Outcome = std::result::Result<(PathBuf, Section), String>;
 /// Refreshes the section of this machine's install, with the user install's home from the
 /// environment (as `crew install --user` finds it).
 pub(crate) fn section(layout: &Layout) -> Outcome {
-    let home = std::env::var_os(platform::HOME_VAR)
+    section_with(layout, user_home().as_deref())
+}
+
+/// The user install's home, as `crew install --user` finds it.
+fn user_home() -> Option<PathBuf> {
+    std::env::var_os(platform::HOME_VAR)
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    section_with(layout, home.as_deref())
+        .filter(|p| p.is_absolute())
+}
+
+/// The third part of the refresh: the old `RACK_*` variables in the user's shell startup files
+/// (`shell_env`), one line per change or per line left by hand; nothing when there is none, and
+/// nothing for a system install or root.
+pub(crate) fn shell(layout: &Layout) -> Vec<String> {
+    super::shell_env::refresh(layout, user_home().as_deref())
 }
 
 fn section_with(layout: &Layout, home: Option<&Path>) -> Outcome {

@@ -106,7 +106,7 @@ The user `crew-worker` (system uid, `nologin`, home `/var/lib/crew/home`) and th
 
 ## From before the rename
 
-The names were `rack`, `/etc/rack`, `/var/lib/rack`, `rack-worker` and `rack.conf` before decision #135. `crew::legacy` holds every old name in one place; `crew::migrate` copies an old user config directory, and `install/migration.rs` plans the in-place move of a system install (steps through the same `Step` executors, each checking its own precondition, so `--dry-run`, `--verify` and a resumed run all work). `/etc/rack/install.toml` without `/etc/crew/install.toml` resolves as a broken install. The protected set also lists the old names. See [updating.md](updating.md#the-rename-from-rack-to-crew).
+The names were `rack`, `/etc/rack`, `/var/lib/rack`, `rack-worker` and `rack.conf` before decision #135. `crew::legacy` holds every old name in one place; `crew::migrate` copies an old user config directory, `install/shell_env.rs` renames the old `RACK_*` variables (`crew::legacy::VARS`) in the user's shell startup files, and `install/migration.rs` plans the in-place move of a system install (steps through the same `Step` executors, each checking its own precondition, so `--dry-run`, `--verify` and a resumed run all work). `/etc/rack/install.toml` without `/etc/crew/install.toml` resolves as a broken install. The protected set also lists the old names. See [updating.md](updating.md#the-rename-from-rack-to-crew).
 
 ## A broken install
 

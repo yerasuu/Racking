@@ -1,7 +1,8 @@
 //! The names from before the rename of Racking to crewwire (decision #135), kept for one release so
 //! an old install reaches the new version: `rack` runs as an alias of `crew`, `RACK_*` variables
 //! are read when their `CREW_*` twin is unset, an old user config directory is copied to the new
-//! one (`migrate`), and the system installer moves an old system install (`install::migration`).
+//! one (`migrate`), the system installer moves an old system install (`install::migration`), and
+//! the user install renames the old variables in the shell startup files (`install::shell_env`).
 //! Every old name the client still knows lives here, so dropping the alias is one deletion.
 
 use std::ffi::OsString;
@@ -123,6 +124,36 @@ pub fn var_os_with(name: &str, env: &dyn Fn(&str) -> Option<OsString>, warn: &mu
     Some(value)
 }
 
+/// The old names of the variables an owner sets for `crew`, `crewwire-mcp` and the hooks, each
+/// read (`var_os`, the hooks' own fallback) when its new name (`new_name`) is unset. The one list
+/// `crew install --user` and `crew guide --refresh` rename in the shell startup files: the prefix
+/// alone is not enough, since `RACK_ENV` and other `RACK_*` names belong to Ruby's Rack.
+pub const VARS: &[&str] = &[
+    "RACK_URL",
+    "RACK_TOKEN",
+    CONFIG_VAR,
+    "RACK_POLICY",
+    "RACK_STATE",
+    "RACK_REPO",
+    "RACK_MCP_ROOT",
+    "RACK_WAKE_SECS",
+];
+
+/// The old variable naming the client config file, whose value may be the old file itself.
+pub const CONFIG_VAR: &str = "RACK_CONFIG";
+
+/// The name an old variable has now (`RACK_X` is `CREW_X`, `RACKING_X` is `CREWWIRE_X`), the
+/// inverse of `old_name`; `None` for any other name and for the test hooks, which have none.
+#[must_use]
+pub fn new_name(old: &str) -> Option<String> {
+    let new = if let Some(rest) = old.strip_prefix("RACKING_") {
+        format!("CREWWIRE_{rest}")
+    } else {
+        format!("CREW_{}", old.strip_prefix("RACK_")?)
+    };
+    (old_name(&new).as_deref() == Some(old)).then_some(new)
+}
+
 /// The spelling `name` had before the rename, if it had one.
 #[must_use]
 pub fn old_name(name: &str) -> Option<String> {
@@ -156,6 +187,19 @@ mod tests {
         assert_eq!(mcp_version_name(Some("/b/.racking-mcp-update-7.exe")), "racking-mcp");
         assert_eq!(mcp_version_name(Some("/b/crewwire-mcp")), "crewwire-mcp");
         assert_eq!(mcp_version_name(None), "crewwire-mcp");
+    }
+
+    #[test]
+    fn every_listed_variable_has_a_new_name_that_maps_back() {
+        for old in VARS {
+            let new = new_name(old).expect("a new name");
+            assert!(new.starts_with("CREW_"), "{new}");
+            assert_eq!(old_name(&new).as_deref(), Some(*old));
+        }
+        assert_eq!(new_name("RACKING_MCP_TOOLS").as_deref(), Some("CREWWIRE_MCP_TOOLS"));
+        assert_eq!(new_name("RACK_TEST_ROOT"), None);
+        assert_eq!(new_name("HOME"), None);
+        assert!(!VARS.contains(&"RACK_ENV"), "Ruby's Rack");
     }
 
     #[test]

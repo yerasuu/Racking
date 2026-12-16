@@ -86,7 +86,8 @@ fn watch_with(
 
 /// A start of the daemon brings a details file left by an older `crew` up to this one (no
 /// network, one line read), and the Crewwire section of the global instructions with it where
-/// one is (`install::refresh`). The worker of a system install writes neither (root's file, and
+/// one is (`install::refresh`), and renames the old `RACK_*` variables in the user's shell
+/// startup files (`install::shell_env`). The worker of a system install writes neither (root's file, and
 /// its own instructions that root keeps): it only logs the drift, which the owner's `sudo crew
 /// guide --refresh` (or `sudo crew install --system`) repairs.
 fn refresh_details(layout: &Layout) {
@@ -100,6 +101,9 @@ fn refresh_details(layout: &Layout) {
     let section = crate::install::refresh::section(layout);
     if crate::install::refresh::worth_logging(&section) {
         eprintln!("crew: daemon: {}", crate::install::refresh::line(&section));
+    }
+    for line in crate::install::refresh::shell(layout) {
+        eprintln!("crew: daemon: {line}");
     }
 }
 

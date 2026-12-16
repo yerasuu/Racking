@@ -477,6 +477,9 @@ fn guide(layout: &Layout, args: &[String]) -> Result<()> {
             crew::outln!("{}", refresh.line(path));
         }
         crew::outln!("{}", install::refresh::line(&install::refresh::section(layout)));
+        for line in install::refresh::shell(layout) {
+            crew::outln!("{line}");
+        }
         details.map_err(CrewError::Local)?;
         return Ok(());
     }
