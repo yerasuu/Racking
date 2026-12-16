@@ -15,6 +15,11 @@ sha2 = "0.10"
 # Same version and features as racking-server, so the lockfile gains no new crate.
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 
+# The daemon's SIGTERM and SIGINT handler (platform::shutdown_flag), with no `unsafe` of rack's own.
+# Same version and features as racking-server, so the lockfile gains no new crate.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.5"
+
 [dev-dependencies]
 racking-server = { path = "../racking-server" }
 

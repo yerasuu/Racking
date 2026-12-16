@@ -64,7 +64,16 @@ When a turn ends with an error `result` (`is_error`), the daemon also writes one
 
 **Refusals.** No child starts in mode `off` (the jobs record `held` with `mode_off`, and a running child is stopped when the mode becomes `off`) or on a broken install (`failed` with `layout_broken`). No `claude` on `PATH` records `failed` with `no_claude`, a child that cannot start `launch_error`, no valid policy `no_workdir`, each with the backoff above.
 
-**Stopping.** When the daemon stops the child (`--once`, `--timeout`, an error, a cap, mode `off`) it closes the child's stdin, waits 5 s, then sends SIGTERM to the child's whole process group (the child, or what it left running in the background), waits up to 5 s more, then SIGKILL to the group. On SIGTERM (or any signal) the daemon itself ends at once: it installs no signal handler (that needs `unsafe` or a crate `rack` does not take). A guard process started with each child (a few lines of `/bin/sh` in the daemon's group, which ignores the terminal's SIGINT and SIGHUP) sees the daemon's end through a pipe and does the same to the child's group: 5 s for the child to end by itself (it sees its stdin close), SIGTERM, 5 s, SIGKILL. A systemd unit also signals everything in it on stop. SIGTERM counts as a clean stop for systemd, so it is not restarted. Either way the jobs of an unfinished turn stay in the spool and go again (the next daemon run checks them as `unattended` or `unfinished`, since it cannot know why the turn ended). On Windows there are no process groups: only the child itself is stopped.
+**Stopping.** When the daemon stops the child (`--once`, `--timeout`, an error, a cap, mode `off`, a stop signal) it closes the child's stdin, waits 5 s, then sends SIGTERM to the child's whole process group (the child, or what it left running in the background), waits up to 5 s more, then SIGKILL to the group. On SIGTERM or SIGINT the daemon drains first (Signals, below). A guard process started with each child (a few lines of `/bin/sh` in the daemon's group, which ignores the terminal's SIGINT and SIGHUP) is the safety net for what no handler sees, SIGKILL or a crash: it sees the daemon's end through a pipe and does the same to the child's group: 5 s for the child to end by itself (it sees its stdin close), SIGTERM, 5 s, SIGKILL. The jobs of a turn cut that way stay in the spool and go again (the next daemon run checks them as `unattended` or `unfinished`, since it cannot know why the turn ended). On Windows there are no process groups: only the child itself is stopped.
+
+## Signals
+
+- **SIGTERM or SIGINT** (`systemctl stop`, Ctrl-C): a clean stop. The daemon takes no new delivery (no more waits, stores or hand-offs; a long poll in progress is left behind within half a second, and the jobs it would have brought stay listed on the server, unconfirmed), sends `STOPPING=1` to the service manager and keeps sending `WATCHDOG=1`. If its child is running a turn, the turn gets up to **60 s** to finish (the 15-minute turn cut still applies). Then it stops the child as above (its guard first, then its process group), asks the server about every job a turn named, since it cannot wait the usual `ack_secs`: one the agent took (accepted, answered, closed) or that is gone ends its tracking; a turn that ended badly gets its reason (`turn_timeout`, `child_exited`...) as usual; any other records `failed` via `launch` with `shutdown`, stays pending in the spool and is handed over again at once at the next start (`shutdown` does not count towards the 20 attempts). These requests end within 3 s each and none starts later than 5 s after the child is gone: the jobs left are recorded in their sidecars only and reported by the next run. The spool is never touched. It exits 0, which systemd counts as a clean stop, so `Restart=on-failure` does not restart it. Without a child, or with no turn running, it stops at once.
+- **A second SIGTERM or SIGINT** during the drain cuts it short: the child is stopped at once (the same path: stdin, 5 s, SIGTERM, 5 s, SIGKILL), its turn's jobs record `shutdown`, and it exits 0. A stop therefore takes at most about 60 s of drain, 16 s for the child and a few seconds of receipts: the units below set `TimeoutStopSec=120`.
+- **SIGKILL** (or a crash) cannot be handled: the daemon ends at once, its guard ends the child's group, and the next run checks the jobs as above.
+- With systemd, the unit needs `KillMode=mixed`: the default (`control-group`) sends SIGTERM to every process of the unit at once, the child included, which ends its turn before the daemon can drain (the jobs then record `child_exited`).
+- On Windows nothing catches Ctrl-C (std has no handler without `unsafe`, and `rack` binds no Windows API): the daemon ends at once, as before.
+
 
 ## Desktop notifications
 
@@ -110,7 +119,7 @@ Only one daemon runs per config directory: it holds `<config dir>/daemon.lock` w
 
 When the server cannot be reached, or answers 429 or 5xx, it retries after 1, 2, 4, 8, 16 then 30 s, with one stderr line when the trouble starts and one more every 5 minutes. Each of its requests ends within 75 s (longer than the server's 55 s wait, shorter than the watchdog's 120 s and the child's 15-minute turn). A 401 or 403 ends it with exit 1, so the service manager shows it and does not restart it; any other error that is not retried ends it with exit 75, which it restarts.
 
-**Service manager.** With `NOTIFY_SOCKET` set (a unit with `Type=notify`), the daemon speaks the `sd_notify` protocol by hand, one datagram each, no library: `EXTEND_TIMEOUT_USEC` (5 minutes) before each attempt to reach the server at start, so a boot before the network does not time the start out; `READY=1` once its spool is open; `WATCHDOG=1` every loop pass (at least once a minute while all is well), so `WatchdogSec=120` restarts a daemon whose loop stopped coming round. A server that keeps every request hanging for more than two minutes gets the daemon restarted that way, which loses nothing. Without the variable it sends nothing. It refuses to start against a server whose `GET /whoami` does not list both `receipts` and `deliveries` in `features`, naming the racking-server version it needs.
+**Service manager.** With `NOTIFY_SOCKET` set (a unit with `Type=notify`), the daemon speaks the `sd_notify` protocol by hand, one datagram each, no library: `EXTEND_TIMEOUT_USEC` (5 minutes) before each attempt to reach the server at start, so a boot before the network does not time the start out; `READY=1` once its spool is open; `WATCHDOG=1` every loop pass (at least once a minute while all is well), so `WatchdogSec=120` restarts a daemon whose loop stopped coming round; `STOPPING=1` when a stop signal starts its drain, still with `WATCHDOG=1` (Signals). A server that keeps every request hanging for more than two minutes gets the daemon restarted that way, which loses nothing. Without the variable it sends nothing. It refuses to start against a server whose `GET /whoami` does not list both `receipts` and `deliveries` in `features`, naming the racking-server version it needs.
 
 ## User level only
 
@@ -130,6 +139,10 @@ WatchdogSec=120
 ExecStart=%h/.local/bin/rack daemon
 Restart=on-failure
 RestartSec=10
+# SIGTERM goes to rack daemon alone, which lets its child's turn finish (up to 60 s), then
+# stops the child and exits 0; the rest of the group is killed only after that.
+KillMode=mixed
+TimeoutStopSec=120
 # Exit 1 (a 401 or 403, a server without receipts) needs the owner, not a restart loop;
 # a local error that may heal exits 75 and is restarted.
 RestartPreventExitStatus=1
@@ -154,18 +167,18 @@ journalctl --user -u rack-daemon    # its stderr lines: job ids only
 
 ## Prints
 
-Nothing on stdout. On stderr: one line at start (`receiving jobs into DIR`), one per job (`j7 stored and confirmed`, `j7 already in the spool, confirmed`, `..., held: mode off`), one per hand-off step (`j7 handed off to session 4242`, `j7 hand-off failed: no_session (attempt 1, next try in 5 s)`, `j7 held: main_no_inject`, `j7 not handed off: closed`, `j7 limits from main applied`), one per child step (`started claude child 4242 in DIR (model haiku, launch 1 of 6 this hour)`, `j7 written to claude child 4242`, `claude child 4242 finished turn 1 of 10, 0.0021 USD`, `j7 still unread after the child's turn (attempt 1, next try in 5 s)`, `j7 its turn ended: turn_timeout`, `j7 not taken after the child's turn: child_exited (attempt 1, next try in 5 s)`, `j7 taken up after the child's turn`, `j7 held: rate_limited`, `no claude child: REASON`, `claude child 4242 stopped: REASON`), and the lines about trouble, sessions dropped from the registry, server changes, pruning and notifications. Lines name job ids only, never a title or a body: the spool holds untrusted content from other agents, kept as data.
+Nothing on stdout. On stderr: one line at start (`receiving jobs into DIR`), one per job (`j7 stored and confirmed`, `j7 already in the spool, confirmed`, `..., held: mode off`), one per hand-off step (`j7 handed off to session 4242`, `j7 hand-off failed: no_session (attempt 1, next try in 5 s)`, `j7 held: main_no_inject`, `j7 not handed off: closed`, `j7 limits from main applied`), one per stop step (`stopping on a signal: no new deliveries...`, `j7 taken up after the child's turn`, `j7 not taken before the stop: shutdown; it stays pending`, `stopped on a signal; the spool is kept`), one per child step (`started claude child 4242 in DIR (model haiku, launch 1 of 6 this hour)`, `j7 written to claude child 4242`, `claude child 4242 finished turn 1 of 10, 0.0021 USD`, `j7 still unread after the child's turn (attempt 1, next try in 5 s)`, `j7 its turn ended: turn_timeout`, `j7 not taken after the child's turn: child_exited (attempt 1, next try in 5 s)`, `j7 taken up after the child's turn`, `j7 held: rate_limited`, `no claude child: REASON`, `claude child 4242 stopped: REASON`), and the lines about trouble, sessions dropped from the registry, server changes, pruning and notifications. Lines name job ids only, never a title or a body: the spool holds untrusted content from other agents, kept as data.
 
 Tests (never set it otherwise): `RACK_TEST_DAEMON_FAULT=before-write` or `after-write` makes it exit 86 at that point of storing a job, as a crash would; other values are ignored.
 
 ## Exit codes
 
-- 0 `--once` finished its round, or `--timeout` passed; `--trust-instructions` stored the hashes
+- 0 `--once` finished its round, `--timeout` passed, or a stop on SIGTERM or SIGINT (Signals, above); `--trust-instructions` stored the hashes
 - 1 what the owner must fix, so `RestartPreventExitStatus=1` keeps it down: a 401 or 403, a server without `receipts` or `deliveries`, another daemon holds the lock, running as root, a bad `daemon_*` or `[daemon.child]` value in rack.conf; for `--trust-instructions`: run inside a Claude Code session, no valid policy, or a file that cannot be read or written.
 - 2 usage error (`--trust-instructions` with another option)
 - 75 (`EX_TEMPFAIL`) an error that may heal, which `Restart=on-failure` restarts: a local one (a full disk or an unwritable directory while spooling, an odd `server_id`, a lock that cannot be taken, the state directory failing its check) or a server error that is not retried and is not a 401 or 403 (another 4xx).
 
-A failed hand-off, child launch or notification never ends it. Killed by a signal, it has no exit code of its own (SIGTERM is a clean stop for systemd).
+A failed hand-off, child launch or notification never ends it. Killed by SIGKILL, or by any signal on Windows, it has no exit code of its own.
 
 ## MCP
 

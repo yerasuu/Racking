@@ -308,6 +308,9 @@ pub struct Listing {
     pub paused: bool,
 }
 
+/// Cloning is cheap: the clones share one connection pool (`ureq::Agent`). The daemon gives one to
+/// the thread of its long poll, so a stop signal never waits for the poll to end.
+#[derive(Clone)]
 pub struct Client {
     http: ureq::Agent,
     base: String,

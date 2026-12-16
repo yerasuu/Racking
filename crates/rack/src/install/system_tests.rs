@@ -225,6 +225,8 @@ fn sudoers_and_unit_follow_the_grant() {
         "WatchdogSec=120",
         "Restart=on-failure",
         "RestartPreventExitStatus=1",
+        "KillMode=mixed",
+        "TimeoutStopSec=120",
     ] {
         assert!(f.unit_text().contains(&format!("\n{line}\n")), "{line}");
     }

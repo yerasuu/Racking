@@ -316,13 +316,26 @@ pub fn group_alive(pgid: u32) -> bool {
 
 /// A small `/bin/sh` that ends the group `pgid` (5 s of grace, SIGTERM, 5 s, SIGKILL) once its stdin
 /// reaches its end, that is once every holder of the pipe's other end is gone: the caller keeps
-/// the `Child`'s stdin open for as long as the group may run, so a caller killed by any signal
-/// (std cannot catch one without `unsafe`) still takes the group with it. The caller kills the
-/// guard first when it ends the group itself. It ignores SIGINT and SIGHUP, not SIGTERM. `None`
-/// on Windows, or when `/bin/sh` or the system's `kill` cannot be found or started.
+/// the `Child`'s stdin open for as long as the group may run, so a caller that dies without
+/// stopping the group (SIGKILL, a crash, a signal it does not catch) still takes the group with it.
+/// The caller kills the guard first when it ends the group itself. It ignores SIGINT and SIGHUP,
+/// not SIGTERM. `None` on Windows, or when `/bin/sh` or the system's `kill` cannot be found or
+/// started.
 #[must_use]
 pub fn group_guard(pgid: u32) -> Option<std::process::Child> {
     imp::group_guard(pgid)
+}
+
+/// A flag that SIGTERM and SIGINT set from now on, instead of ending the process (`signal-hook`,
+/// which keeps the handler async-signal-safe: it only stores `true`). Each signal sets it again,
+/// so a caller that resets it after reading it sees a second one. On Windows a flag nothing sets:
+/// std offers no Ctrl-C handler without `unsafe`, so Ctrl-C still ends the process at once there.
+///
+/// # Errors
+///
+/// A handler could not be registered; the signals keep their default action.
+pub fn shutdown_flag() -> io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    imp::shutdown_flag()
 }
 
 /// Sends `message` (`READY=1`, `WATCHDOG=1`...) as one datagram to the service manager's

@@ -311,6 +311,10 @@ impl SystemFacts {
              ExecStart={BIN_DIR}/rack daemon\n\
              Restart=on-failure\n\
              RestartSec=10\n\
+             # SIGTERM goes to rack daemon alone, which lets its child's turn finish (up to 60 s), then\n\
+             # stops the child and exits 0; the rest of the group is killed only after that.\n\
+             KillMode=mixed\n\
+             TimeoutStopSec=120\n\
              # Exit 1 (a 401 or 403, a server without receipts) needs the owner, not a restart loop;\n\
              # a local error that may heal exits 75 and is restarted.\n\
              RestartPreventExitStatus=1\n\

@@ -19,9 +19,14 @@
 //! `child_exited`, `budget`...; `unfinished` when the agent only read it, `unattended` when it did
 //! not even read it) and it goes again. Once named in a turn, a job the agent read is no longer
 //! skipped as read: only taken, closed or gone ends its tracking.
+//!
+//! A stop signal (`shutdown`) cannot wait `ack_secs`: `Handoff::shut_down` asks the server at once
+//! about every job a turn named, and one not taken yet records `failed` with `shutdown` and is due
+//! again at the next start, without counting towards `MAX_FAILURES`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -113,6 +118,7 @@ const TURN_CODES: &[&str] = &[
     "layout_broken",
     "write_error",
     "stopped",
+    "shutdown",
 ];
 
 /// One `POST /jobs/{id}/handoff`.
@@ -203,6 +209,23 @@ impl Attempts {
             ok: true,
             error: Some(reason),
         })
+    }
+
+    /// The daemon stopped on a signal before it could tell whether the agent took a job a turn
+    /// named: pending again and due at once at the next start. Not a failure of the job's, so it
+    /// does not count towards `MAX_FAILURES`; the receipt says `shutdown`.
+    pub fn interrupted(&mut self) -> Receipt {
+        self.attempt += 1;
+        self.track = Track::Pending;
+        self.error = Some("shutdown".to_owned());
+        self.turn_end = None;
+        self.next_at = 0;
+        Receipt {
+            attempt: self.attempt,
+            via: "launch",
+            ok: false,
+            error: Some("shutdown"),
+        }
     }
 
     /// Limits from main that could not be applied: stop for good, since a hand-off would let
@@ -327,29 +350,9 @@ impl Handoff {
     /// Hands every due job to a session or the child, or records why not. Returns when the next
     /// job falls due.
     pub fn pass(&mut self, ctx: &Ctx, spool: &Spool, now: u64) -> Option<u64> {
-        let mut next: Option<u64> = None;
-        let mut soon = |t: u64| next = Some(next.map_or(t, |n| n.min(t)));
         let hold = ctx.hold();
-        if let Some(child) = self.child.as_mut() {
-            if hold == Some("mode_off") {
-                child.stop("mode off", "mode_off");
-            }
-            for end in child.poll(now) {
-                match end.until {
-                    Some(until) => {
-                        rate_limited(ctx, spool, &end.jobs, until);
-                        soon(until);
-                    }
-                    None => {
-                        turn_ended(spool, &end.jobs, end.code, now);
-                        soon(now);
-                    }
-                }
-            }
-            if child.busy() {
-                soon(now + TURN_POLL_SECS);
-            }
-        }
+        let mut next = self.poll_child(ctx, spool, hold, now);
+        let mut soon = |t: u64| next = Some(next.map_or(t, |n| n.min(t)));
         let mut due = Vec::new();
         for id in spool.job_ids() {
             let attempts = load(&spool.attempts_path(&id));
@@ -413,7 +416,7 @@ impl Handoff {
             // A child reads a job first and may die before it answers: once a turn named it, being
             // read is not enough, only accepted (or answered and closed) is.
             let launched = attempts.launched || attempts.track == Track::Launched;
-            let taken = closed(&job) || parsed.state == "accepted";
+            let taken = taken(&job);
             if taken || (read && !launched) {
                 attempts.track = Track::Skipped;
                 save(&path, &attempts);
@@ -583,6 +586,58 @@ impl Handoff {
         next
     }
 
+    /// Reads what the child wrote (turn ends into the sidecars, its caps and the turn deadline),
+    /// stopping it in mode `off`; returns when it needs looking at again.
+    fn poll_child(&mut self, ctx: &Ctx, spool: &Spool, hold: Option<&str>, now: u64) -> Option<u64> {
+        let child = self.child.as_mut()?;
+        let mut next: Option<u64> = None;
+        let mut soon = |t: u64| next = Some(next.map_or(t, |n| n.min(t)));
+        if hold == Some("mode_off") {
+            child.stop("mode off", "mode_off");
+        }
+        for end in child.poll(now) {
+            match end.until {
+                Some(until) => {
+                    rate_limited(ctx, spool, &end.jobs, until);
+                    soon(until);
+                }
+                None => {
+                    turn_ended(spool, &end.jobs, end.code, now);
+                    soon(now);
+                }
+            }
+        }
+        if child.busy() {
+            soon(now + TURN_POLL_SECS);
+        }
+        next
+    }
+
+    /// Whether the child runs a turn now.
+    pub fn busy(&self) -> bool {
+        self.child.as_ref().is_some_and(ChildSlot::busy)
+    }
+
+    /// While the daemon drains after a stop signal: follows the child's turn (its end, the turn
+    /// deadline, mode `off`) and hands nothing over.
+    pub fn watch_child(&mut self, ctx: &Ctx, spool: &Spool, now: u64) {
+        self.poll_child(ctx, spool, ctx.hold(), now);
+    }
+
+    /// The end of a stop on a signal: stops the child through its usual path (a turn still
+    /// running ends with `shutdown`), then settles every job a turn named. No request starts
+    /// later than `settle` after the child is gone; the jobs left are recorded in their sidecars
+    /// only.
+    pub fn shut_down(&mut self, ctx: &Ctx, spool: &Spool, why: &str, settle: Duration) {
+        if let Some(child) = self.child.as_mut() {
+            child.stop(why, "shutdown");
+        }
+        let settle_by = Instant::now() + settle;
+        let now = journal::now();
+        self.poll_child(ctx, spool, None, now);
+        settle_launched(ctx, spool, now, settle_by);
+    }
+
     /// Applies limits from main before the hand-off, or notes limits from anyone else; `false`
     /// when the job must not be handed off (main's limits were refused).
     fn limits(&self, ctx: &Ctx, job: &Job, attempts: &mut Attempts, path: &Path) -> bool {
@@ -708,10 +763,82 @@ fn turn_ended(spool: &Spool, jobs: &[String], code: &'static str, now: u64) {
 /// The failure code of a launched job the server says was not taken: why its turn ended when the
 /// daemon knows (`turn_end`), else `unfinished` when the agent read it, `unattended` when not.
 fn untaken_code(turn_end: Option<&str>, read: bool) -> &'static str {
-    match turn_end.and_then(|end| TURN_CODES.iter().find(|c| **c == end)) {
+    match turn_code(turn_end) {
         Some(code) => code,
         None if read => "unfinished",
         None => "unattended",
+    }
+}
+
+/// `turn_end` as one of `TURN_CODES`.
+fn turn_code(turn_end: Option<&str>) -> Option<&'static str> {
+    turn_end.and_then(|end| TURN_CODES.iter().find(|c| **c == end).copied())
+}
+
+/// Whether the server's record says the agent took the job: accepted, or closed (done, answered...).
+fn taken(job: &Value) -> bool {
+    closed(job) || job["state"] == "accepted"
+}
+
+/// The jobs a child's turn named, when the daemon stops on a signal: what the server says now,
+/// since the check after `ack_secs` will not come. Taken (or gone) ends the tracking; a turn that
+/// ended badly fails with its code, as the check would have; anything else is `interrupted`
+/// (`shutdown`). No request starts after `settle_by` or once one failed: those jobs are recorded
+/// in their sidecars only, and the next start goes on from there.
+fn settle_launched(ctx: &Ctx, spool: &Spool, now: u64, settle_by: Instant) {
+    let mut online = true;
+    for id in spool.job_ids() {
+        let path = spool.attempts_path(&id);
+        let mut attempts = load(&path);
+        if attempts.track != Track::Launched {
+            continue;
+        }
+        online = online && Instant::now() < settle_by;
+        let job = if online {
+            match ctx.client.get::<Value>(&format!("/jobs/{id}?peek=1")) {
+                Ok(job) => Some(job),
+                Err(RackError::Api { status: 404, .. }) => {
+                    attempts.track = Track::Skipped;
+                    save(&path, &attempts);
+                    eprintln!("rack: daemon: {id} not handed off: gone from the server");
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("rack: daemon: cannot ask the server about the child's jobs ({e}); they stay pending");
+                    online = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if job.as_ref().is_some_and(taken) {
+            attempts.track = Track::Skipped;
+            save(&path, &attempts);
+            eprintln!("rack: daemon: {id} taken up after the child's turn");
+            continue;
+        }
+        let receipts = match turn_code(attempts.turn_end.take().as_deref()).filter(|c| *c != "shutdown") {
+            Some(code) => attempts.fail("launch", code, now),
+            None => vec![attempts.interrupted()],
+        };
+        save(&path, &attempts);
+        let code = receipts.first().and_then(|r| r.error).unwrap_or("shutdown");
+        let what = if attempts.track == Track::GaveUp {
+            format!("gave up after {MAX_FAILURES} attempts")
+        } else {
+            "it stays pending".to_owned()
+        };
+        let sent = online && Instant::now() < settle_by;
+        if sent {
+            for receipt in &receipts {
+                ctx.post(&id, receipt);
+            }
+        }
+        eprintln!(
+            "rack: daemon: {id} not taken before the stop: {code}; {what}{}",
+            if sent { "" } else { " (receipt not sent)" }
+        );
     }
 }
 
@@ -791,6 +918,33 @@ mod tests {
         let ok = a.handed_off();
         assert_eq!((ok.attempt, ok.ok, a.track), (3, true, Track::HandedOff));
         assert!(a.held.is_none());
+    }
+
+    /// A stop on a signal is no failure of the job's: it does not bring `gave_up` nearer, and the
+    /// job is due at once at the next start, still marked as named in a turn.
+    #[test]
+    fn a_job_interrupted_by_a_stop_is_pending_at_once_and_not_counted() {
+        let mut a = Attempts::default();
+        a.fail("launch", "unattended", 100);
+        a.launched(500);
+        a.turn_end = Some("shutdown".to_owned());
+        let receipt = a.interrupted();
+        assert_eq!(
+            receipt,
+            Receipt {
+                attempt: 3,
+                via: "launch",
+                ok: false,
+                error: Some("shutdown")
+            }
+        );
+        assert_eq!((a.track, a.failures, a.next_at), (Track::Pending, 1, 0));
+        assert!(a.launched && a.turn_end.is_none());
+        assert_eq!(a.error.as_deref(), Some("shutdown"));
+        assert_eq!(turn_code(Some("shutdown")), Some("shutdown"));
+        assert_eq!(turn_code(Some("made_up")), None);
+        assert!(taken(&json!({"state": "accepted"})) && taken(&json!({"state": "done"})));
+        assert!(!taken(&json!({"state": "received", "kind": "task"})));
     }
 
     #[test]

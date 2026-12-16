@@ -465,10 +465,10 @@ fn the_subscription_limit_holds_the_jobs_and_pauses_launches() {
     assert_eq!(env.launches(), 1, "no launch during the pause, also after a restart");
 }
 
-/// SIGTERM ends the daemon at once (std cannot catch it without `unsafe`); its guard process then
-/// ends the child's process group, background jobs included.
+/// SIGKILL cannot be caught: the daemon ends at once, and its guard process ends the child's
+/// process group, background jobs included.
 #[test]
-fn sigterm_to_the_daemon_ends_the_child() {
+fn sigkill_to_the_daemon_still_ends_the_child_through_its_guard() {
     let env = Env::new(
         &format!("sleep 300 </dev/null >/dev/null 2>&1 & echo $! > bg\n  {OK_TURN}"),
         "",
@@ -479,17 +479,9 @@ fn sigterm_to_the_daemon_ends_the_child() {
         .spawn()
         .expect("daemon");
     let id = env.send_task("Long work");
-    let start = Instant::now();
-    while env.read("stdin").is_empty() {
-        assert!(start.elapsed() < Duration::from_secs(30), "the turn never arrived");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    env.wait_for_turn();
     let child = env.read("pid");
-    let killed = Command::new("kill")
-        .args(["-TERM", &daemon.id().to_string()])
-        .status()
-        .expect("kill");
-    assert!(killed.success());
+    signal(daemon.id(), "-KILL");
     let _ = daemon.wait();
     let start = Instant::now();
     while !gone(&child) {
@@ -513,4 +505,215 @@ fn sigterm_to_the_daemon_ends_the_child() {
         env.spool().join(format!("{id}.json")).exists(),
         "the job stays in the spool"
     );
+}
+
+/// The turn of the fake: what `turn.sh` in the root says, when it is there, then a normal result.
+fn scripted_turn() -> String {
+    format!("[ -f ../turn.sh ] && . ../turn.sh\n  {OK_TURN}")
+}
+
+impl Env {
+    /// `rack daemon ARGS` in the background, its stderr into `daemon.err`.
+    fn spawn_daemon(&self, args: &[&str], notify: Option<&Path>) -> std::process::Child {
+        let mut all = vec!["daemon"];
+        all.extend_from_slice(args);
+        let mut cmd = self.command(WINDOWS, &all);
+        cmd.stderr(fs::File::create(self.root.join("daemon.err")).expect("stderr file"));
+        if let Some(socket) = notify {
+            cmd.env("NOTIFY_SOCKET", socket);
+        }
+        cmd.spawn().expect("daemon")
+    }
+
+    fn wait_for_turn(&self) {
+        let start = Instant::now();
+        while self.read("stdin").is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(30), "the turn never arrived");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// `turn.sh` for the fake: sourced in each turn, in the worker folder.
+    fn turn_script(&self, text: &str) {
+        fs::write(self.root.join("turn.sh"), text).expect("turn.sh");
+    }
+}
+
+fn signal(pid: u32, which: &str) {
+    let sent = Command::new("kill")
+        .args([which, &pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(sent.success(), "kill {which} {pid}");
+}
+
+/// The daemon's exit status within `limit`, or the test fails (and kills it).
+fn exit_within(daemon: &mut std::process::Child, limit: Duration) -> std::process::ExitStatus {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = daemon.try_wait().expect("try_wait") {
+            return status;
+        }
+        if start.elapsed() > limit {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!("the daemon did not exit within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether a guard process (`platform::group_guard`) still runs for the group `pgid`.
+fn guard_alive(pgid: &str) -> bool {
+    let pgid = pgid.trim();
+    fs::read_dir("/proc").expect("/proc").flatten().any(|entry| {
+        let args = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let args: Vec<&[u8]> = args.split(|b| *b == 0).collect();
+        args.windows(2)
+            .any(|w| w[0] == b"rack-group-guard" && w[1] == pgid.as_bytes())
+    })
+}
+
+/// SIGTERM in the middle of a turn: no new delivery, the turn finishes (the agent accepts the job),
+/// the child and its guard are stopped, the daemon exits 0, and the next start finds the job done.
+#[test]
+fn sigterm_lets_the_running_turn_finish_then_stops_cleanly() {
+    let env = Env::new(&scripted_turn(), "");
+    env.trust();
+    let rack = env!("CARGO_BIN_EXE_rack");
+    env.turn_script(&format!(
+        "sleep 3\nid=$(printf '%s' \"$line\" | grep -o 'j[0-9][0-9]*' | head -n 1)\n\
+         RACK_URL='{}' RACK_TOKEN='{WINDOWS}' XDG_CONFIG_HOME='{}' RACK_STATE='{}' '{rack}' accept \"$id\" \
+         >/dev/null 2>&1\n",
+        env.url,
+        env.root.join("config").display(),
+        env.root.join("state.json").display(),
+    ));
+    let mut daemon = env.spawn_daemon(&["--child", "--timeout", "120"], None);
+    let id = env.send_task("Finish before the stop");
+    env.wait_for_turn();
+    let child = env.read("pid");
+    assert!(guard_alive(&child), "a guard runs with the child");
+    let start = Instant::now();
+    signal(daemon.id(), "-TERM");
+    let status = exit_within(&mut daemon, Duration::from_secs(40));
+    let err = env.read("daemon.err");
+    assert_eq!(status.code(), Some(0), "a clean stop: {err}");
+    assert!(
+        start.elapsed() >= Duration::from_secs(1),
+        "it waited for the turn: {err}"
+    );
+    assert!(err.contains("the child's turn gets up to 60 s to finish"), "{err}");
+    assert!(err.contains(&format!("{id} taken up after the child's turn")), "{err}");
+    assert!(err.contains("stopped on a signal; the spool is kept"), "{err}");
+    assert!(gone(&child), "no child left: {err}");
+    assert!(!guard_alive(&child), "no guard left: {err}");
+    assert_eq!(env.read("exits").lines().count(), 1, "the child saw its stdin close");
+    assert_eq!(env.get(&format!("/jobs/{id}?peek=1"), LINUX)["state"], "accepted");
+    assert_eq!(env.attempts(&id)["track"], "skipped");
+
+    let spooled = env.spool().join(format!("{id}.json"));
+    assert!(spooled.exists(), "the spool is intact");
+    let err = env.once(&["--child"]);
+    assert!(!err.contains("written to claude child"), "{err}");
+    assert_eq!(env.launches(), 1, "nothing to hand over again");
+    assert!(spooled.exists());
+}
+
+/// A second signal during the drain does not wait for the turn: the child is stopped at once, the
+/// job records `failed` with `shutdown` and stays pending, and the next start hands it over again.
+#[test]
+fn a_second_signal_cuts_the_drain_and_the_job_stays_pending_with_shutdown() {
+    let env = Env::new(&scripted_turn(), "");
+    env.trust();
+    env.turn_script("[ -f ../slow ] && sleep 120\n");
+    fs::write(env.root.join("slow"), "").expect("slow");
+    let mut daemon = env.spawn_daemon(&["--child", "--timeout", "300"], None);
+    let id = env.send_task("Too slow for the stop");
+    env.wait_for_turn();
+    let child = env.read("pid");
+    signal(daemon.id(), "-TERM");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        daemon.try_wait().expect("try_wait").is_none(),
+        "it drains: {}",
+        env.read("daemon.err")
+    );
+    assert!(!gone(&child), "the turn runs on");
+    let start = Instant::now();
+    signal(daemon.id(), "-INT");
+    let status = exit_within(&mut daemon, Duration::from_secs(30));
+    let err = env.read("daemon.err");
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(20), "{err}");
+    assert!(err.contains("stopped: the daemon stops on a second signal"), "{err}");
+    assert!(
+        err.contains(&format!("{id} not taken before the stop: shutdown; it stays pending")),
+        "{err}"
+    );
+    assert!(gone(&child), "{err}");
+    assert!(!guard_alive(&child), "{err}");
+
+    let a = env.attempts(&id);
+    assert_eq!(
+        (
+            a["track"].as_str(),
+            a["error"].as_str(),
+            a["failures"].as_u64(),
+            a["next_at"].as_u64()
+        ),
+        (Some("pending"), Some("shutdown"), Some(0), Some(0)),
+        "{a}"
+    );
+    let d = env.delivery(&id);
+    assert_eq!(
+        (d["handoff_via"].as_str(), d["handoff_error"].as_str()),
+        (Some("launch"), Some("shutdown")),
+        "{d} {err}"
+    );
+    assert!(env.spool().join(format!("{id}.json")).exists(), "the spool is intact");
+
+    fs::remove_file(env.root.join("slow")).expect("fast again");
+    let err = env.once(&["--child"]);
+    assert!(err.contains(&format!("{id} written to claude child")), "{err}");
+    assert_eq!(env.launches(), 2);
+}
+
+/// An idle daemon in its long poll stops within a couple of seconds of SIGINT, exits 0, and tells
+/// the service manager `STOPPING=1` after its last `WATCHDOG=1`.
+#[test]
+fn a_signal_ends_the_long_poll_at_once_and_says_stopping() {
+    use std::os::unix::net::UnixDatagram;
+    let env = Env::new(OK_TURN, "");
+    let socket = env.root.join("notify.sock");
+    let manager = UnixDatagram::bind(&socket).expect("bind");
+    manager
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("timeout");
+    let mut daemon = env.spawn_daemon(&["--timeout", "120"], Some(&socket));
+    let mut got = Vec::new();
+    while !got.iter().any(|m| m == "WATCHDOG=1") {
+        let mut buf = [0u8; 256];
+        let n = manager.recv(&mut buf).expect("a datagram");
+        got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    assert!(got.iter().any(|m| m == "READY=1"), "{got:?}");
+    // In the server's wait by now, which lasts up to 55 s.
+    std::thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    signal(daemon.id(), "-INT");
+    let status = exit_within(&mut daemon, Duration::from_secs(10));
+    let err = env.read("daemon.err");
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}: {err}", start.elapsed());
+    assert!(err.contains("stopping on a signal: no new deliveries"), "{err}");
+    let mut rest = Vec::new();
+    manager
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .expect("timeout");
+    let mut buf = [0u8; 256];
+    while let Ok(n) = manager.recv(&mut buf) {
+        rest.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    assert_eq!(rest.first().map(String::as_str), Some("STOPPING=1"), "{rest:?}");
 }

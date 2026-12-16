@@ -162,6 +162,12 @@ pub fn group_guard(_pgid: u32) -> Option<std::process::Child> {
     None
 }
 
+/// NOTE: std has no Ctrl-C handler without `unsafe` and `rack` binds no Windows API, so nothing
+/// sets this flag: Ctrl-C or a stop ends the daemon at once, as before.
+pub fn shutdown_flag() -> io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    Ok(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+}
+
 pub fn notify_service(_socket: &std::ffi::OsStr, _message: &str) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

@@ -8,6 +8,10 @@
 //! overdue (`notify`). The only thing it ever launches is its own `claude` child, when the owner
 //! turned it on (`child`, phase 3).
 //!
+//! SIGTERM or SIGINT stops it cleanly (`shutdown`): no new deliveries, the child's current turn
+//! gets up to a minute to finish (a second signal cuts that short), the child is stopped, the jobs
+//! of its turns get honest receipts, the spool stays as it is, and it exits 0.
+//!
 //! It runs at user level only: everything lives under the user's config directory, and it refuses
 //! to start as root. Job bodies in the spool are another agent's data: never run, never printed;
 //! the stderr lines name job ids only.
@@ -15,9 +19,11 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use rack::client::{Client, RackError, Result, job_id, local};
@@ -29,11 +35,13 @@ use rack::policy::{journal, mode};
 
 use crate::policy_cmd::Files;
 use crate::watch::{Backoff, Outage, is_retryable};
+use shutdown::{Drain, Shutdown};
 
 mod child;
 mod handoff;
 mod notify;
 mod service;
+mod shutdown;
 
 pub use service::{EXIT_TEMPFAIL, Failure, HTTP_TIMEOUT};
 
@@ -132,8 +140,8 @@ fn crash_at(point: Fault, injected: Option<Fault>) {
 }
 
 impl Daemon<'_> {
-    /// Runs until `--once`, `--timeout` or a failure; the failure carries the exit code the service
-    /// manager sees (`service::Failure`).
+    /// Runs until `--once`, `--timeout`, a stop signal or a failure; the failure carries the exit
+    /// code the service manager sees (`service::Failure`).
     pub fn run(&self) -> std::result::Result<(), Failure> {
         refuse_root(effective_uid()).map_err(Failure::fatal)?;
         self.layout.dirs().check(self.config_dir)?;
@@ -142,20 +150,29 @@ impl Daemon<'_> {
         if let Some(warning) = self.layout.sudoers_overgrant() {
             eprintln!("rack: daemon: {warning}");
         }
+        let shutdown = Shutdown::install();
         let mut service = service::Notify::from_env();
         let mut backoff = Backoff::new();
         let mut outage = Outage::default();
         // A machine often boots before its network or the server: wait for it instead of exiting.
         let me = loop {
             service.starting();
-            match self.whoami() {
-                Ok(me) => break me,
-                Err(e) if is_retryable(&e) => {
-                    if !self.pause(&e, &mut backoff, &mut outage) {
+            match self.interruptible::<WhoAmI>("/whoami".to_owned(), &shutdown) {
+                // Nothing is spooled or running yet: nothing to drain.
+                None => {
+                    eprintln!("rack: daemon: stopped by a signal before it started");
+                    return Ok(());
+                }
+                Some(Ok(me)) => break me,
+                Some(Err(e)) if is_retryable(&e) => {
+                    if !self.pause(&e, &mut backoff, &mut outage, &shutdown) {
+                        if shutdown.requested() {
+                            eprintln!("rack: daemon: stopped by a signal before it started");
+                        }
                         return Ok(());
                     }
                 }
-                Err(e) => return Err(e.into()),
+                Some(Err(e)) => return Err(e.into()),
             }
         };
         if let Some(missing) = self.lacks(&me) {
@@ -184,25 +201,31 @@ impl Daemon<'_> {
         // Jobs a previous run spooled but did not hand off go first, before the first wait.
         let mut next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
         loop {
+            if shutdown.requested() {
+                return self.drain(&mut handoff, &mut service, &self.ctx(&me, paused), &spool, &shutdown);
+            }
             service.alive();
             pruner.maybe_pass(self.client, &spool);
             let Some(timeout) = self.wait_secs(next_due) else {
                 return Ok(());
             };
-            let round = self
-                .client
-                .get::<Batch>(&format!("/deliveries/wait?timeout={timeout}"))
-                .and_then(|batch| {
-                    paused = batch.paused;
-                    self.store_all(&mut spool, &batch, injected)
-                });
+            // A signal during the long poll leaves it behind: the jobs it would bring are not
+            // confirmed, so the server keeps listing them for the next start.
+            let Some(batch) = self.interruptible::<Batch>(format!("/deliveries/wait?timeout={timeout}"), &shutdown)
+            else {
+                continue;
+            };
+            let round = batch.and_then(|batch| {
+                paused = batch.paused;
+                self.store_all(&mut spool, &batch, injected)
+            });
             match round {
                 Ok(()) => {
                     backoff = Backoff::new();
                     outage = Outage::default();
                 }
                 Err(e) if is_retryable(&e) => {
-                    self.pause(&e, &mut backoff, &mut outage);
+                    self.pause(&e, &mut backoff, &mut outage, &shutdown);
                     continue;
                 }
                 // A bad token (401) or a refusal (403) will not heal by waiting: the service manager sees
@@ -212,6 +235,79 @@ impl Daemon<'_> {
             next_due = self.after_round(&mut handoff, notify.as_mut(), &me, paused, &spool);
             if self.mode == Mode::Once {
                 return Ok(());
+            }
+        }
+    }
+
+    /// The stop on SIGTERM or SIGINT: no new deliveries; the child's current turn gets up to
+    /// `shutdown::DRAIN` to finish, a second signal or the turn deadline ending the wait sooner,
+    /// with `WATCHDOG=1` all along; then the child is stopped (its guard first, then its process
+    /// group), the jobs its turns named get their receipts, and the spool is left as it is.
+    fn drain(
+        &self,
+        handoff: &mut handoff::Handoff,
+        service: &mut service::Notify,
+        ctx: &handoff::Ctx,
+        spool: &Spool,
+        shutdown: &Shutdown,
+    ) -> std::result::Result<(), Failure> {
+        service.stopping();
+        let started = Instant::now();
+        // The stop's requests must not hold it for the usual 75 s each.
+        let quick = self.client.clone().with_timeout(shutdown::REQUEST_LIMIT);
+        let ctx = handoff::Ctx { client: &quick, ..*ctx };
+        if handoff.busy() {
+            eprintln!(
+                "rack: daemon: stopping on a signal: no new deliveries; the child's turn gets up to {} s to finish \
+                 (a second signal cuts it short)",
+                shutdown::DRAIN.as_secs()
+            );
+        } else {
+            eprintln!("rack: daemon: stopping on a signal: no new deliveries");
+        }
+        let why = loop {
+            service.alive();
+            handoff.watch_child(&ctx, spool, journal::now());
+            match shutdown::decide(shutdown.requests(), started.elapsed(), handoff.busy()) {
+                Drain::Wait => std::thread::sleep(shutdown::SLICE),
+                Drain::Idle => break "the daemon stops on a signal",
+                Drain::Cut => break "the daemon stops on a second signal, its turn cut short",
+                Drain::TimedOut => break "the daemon stops on a signal, its turn still running after the drain",
+            }
+        };
+        handoff.shut_down(&ctx, spool, why, shutdown::SETTLE);
+        eprintln!("rack: daemon: stopped on a signal; the spool is kept");
+        Ok(())
+    }
+
+    /// `GET path` on a thread of its own, so a stop signal is seen within `shutdown::SLICE`
+    /// whatever the request waits for. `None` on a signal: the request is left behind, and ends
+    /// with the process.
+    fn interruptible<T: DeserializeOwned + Send + 'static>(
+        &self,
+        path: String,
+        shutdown: &Shutdown,
+    ) -> Option<Result<T>> {
+        let client = self.client.clone();
+        let (tx, rx) = mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("rack-daemon-request".to_owned())
+            .spawn(move || {
+                let _ = tx.send(client.get::<T>(&path));
+            });
+        if let Err(e) = started {
+            return Some(Err(local("start a request thread", e)));
+        }
+        loop {
+            match rx.recv_timeout(shutdown::SLICE) {
+                Ok(answer) => return Some(answer),
+                Err(RecvTimeoutError::Timeout) if shutdown.requested() => return None,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Some(Err(RackError::Local(
+                        "a request's thread ended without an answer".to_owned(),
+                    )));
+                }
             }
         }
     }
@@ -287,17 +383,25 @@ impl Daemon<'_> {
     }
 
     /// Reports `e` when the trouble starts and every 5 minutes, then sleeps the next backoff
-    /// delay, cut at the deadline. `false` once the deadline has passed.
-    fn pause(&self, e: &RackError, backoff: &mut Backoff, outage: &mut Outage) -> bool {
+    /// delay, cut at the deadline or a stop signal. `false` once the deadline has passed or a
+    /// signal came.
+    fn pause(&self, e: &RackError, backoff: &mut Backoff, outage: &mut Outage, shutdown: &Shutdown) -> bool {
         if outage.should_report(Instant::now()) {
             eprintln!("rack: daemon: {e}; retrying");
         }
         let delay = backoff.next_delay();
-        std::thread::sleep(
-            self.deadline
-                .map_or(delay, |d| delay.min(d.saturating_duration_since(Instant::now()))),
-        );
-        self.deadline.is_none_or(|d| Instant::now() < d)
+        let until = Instant::now()
+            + self
+                .deadline
+                .map_or(delay, |d| delay.min(d.saturating_duration_since(Instant::now())));
+        while !shutdown.requested() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(shutdown::SLICE));
+        }
+        self.deadline.is_none_or(|d| Instant::now() < d) && !shutdown.requested()
     }
 
     /// Who this agent is and the server's id.

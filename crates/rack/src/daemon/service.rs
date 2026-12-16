@@ -3,7 +3,8 @@
 //! `Notify`: the `sd_notify` protocol by hand (`platform::notify_service`, no dependency): with
 //! `NOTIFY_SOCKET` set (a unit with `Type=notify`), `EXTEND_TIMEOUT_USEC` while it waits for the
 //! server at start, `READY=1` once the spool is open, then `WATCHDOG=1` every loop pass, so
-//! `WatchdogSec=` restarts a daemon whose loop stopped coming round. Without the variable it
+//! `WatchdogSec=` restarts a daemon whose loop stopped coming round, and `STOPPING=1` when a stop
+//! signal starts its drain (`shutdown`), which still sends `WATCHDOG=1`. Without the variable it
 //! sends nothing.
 //!
 //! `Failure`: the exit code, so `Restart=on-failure` with `RestartPreventExitStatus=1` restarts
@@ -96,6 +97,11 @@ impl Notify {
         self.send("WATCHDOG=1");
     }
 
+    /// A stop signal came: the daemon drains, then exits.
+    pub fn stopping(&mut self) {
+        self.send("STOPPING=1");
+    }
+
     fn send(&mut self, message: &str) {
         let Some(socket) = &self.socket else {
             return;
@@ -149,13 +155,17 @@ mod tests {
         notify.starting();
         notify.ready();
         notify.alive();
+        notify.stopping();
         let mut got = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let mut buf = [0u8; 256];
             let n = server.recv(&mut buf).expect("datagram");
             got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
         }
-        assert_eq!(got, ["EXTEND_TIMEOUT_USEC=300000000", "READY=1", "WATCHDOG=1"]);
+        assert_eq!(
+            got,
+            ["EXTEND_TIMEOUT_USEC=300000000", "READY=1", "WATCHDOG=1", "STOPPING=1"]
+        );
         assert!(!notify.warned);
         let mut gone = Notify::at(Some(dir.join("gone.sock").into_os_string()));
         gone.alive();

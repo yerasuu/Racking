@@ -301,6 +301,15 @@ pub fn group_guard(pgid: u32) -> Option<std::process::Child> {
         .ok()
 }
 
+pub fn shutdown_flag() -> io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for signal in [SIGTERM, SIGINT] {
+        signal_hook::flag::register(signal, std::sync::Arc::clone(&flag))?;
+    }
+    Ok(flag)
+}
+
 pub fn notify_service(socket: &std::ffi::OsStr, message: &str) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixDatagram;
@@ -491,6 +500,23 @@ mod tests {
         } else {
             assert_eq!(parent_pid(std::process::id()), None);
             assert!(process_args(std::process::id()).is_empty());
+        }
+    }
+
+    /// A real SIGTERM, then SIGINT, to this test process: each sets the flag, and neither ends the
+    /// process any more.
+    #[test]
+    fn sigterm_and_sigint_set_the_shutdown_flag_instead_of_ending_the_process() {
+        use std::sync::atomic::Ordering;
+        let flag = shutdown_flag().expect("register");
+        assert!(!flag.load(Ordering::SeqCst));
+        for signal in ["-TERM", "-INT"] {
+            assert!(kill(signal, &std::process::id().to_string()), "{signal}");
+            let start = std::time::Instant::now();
+            while !flag.swap(false, Ordering::SeqCst) {
+                assert!(start.elapsed() < Duration::from_secs(5), "{signal} never set the flag");
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
