@@ -3,7 +3,7 @@
 #
 #   scripts/sign-release.sh VERSION [--dir DIR] [--key FILE] [--pub FILE] [--dry-run] [--publish]
 #
-# VERSION      X.Y.Z (a leading v is accepted)
+# VERSION      X.Y.Z, or a test build X.Y.Z-N (published in the pre slot); a leading v is accepted
 # --dir DIR    the downloaded release assets (default ./release-VERSION; `gh release download vX.Y.Z -D DIR`)
 # --key FILE   minisign secret key (default ~/.minisign/crewwire.key, or the older ~/.minisign/racking.key when only
 #              that one exists); the password is asked once, see below
@@ -45,7 +45,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$version" ] || { usage >&2; exit 2; }
 version=${version#v}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "VERSION must be a stable X.Y.Z, got '$version'"
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || die "VERSION must be X.Y.Z or a test build X.Y.Z-N, got '$version'"
 [ -n "$dir" ] || dir="./release-$version"
 [ "$dry" = 0 ] || [ "$publish" = 0 ] || die "--dry-run and --publish exclude each other"
 
