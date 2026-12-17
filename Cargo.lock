@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "crewwire-cli"
-version = "0.3.2"
+version = "0.3.3-1"
 dependencies = [
  "crewwire-server",
  "minisign-verify",
@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "crewwire-mcp"
-version = "0.3.2"
+version = "0.3.3-1"
 dependencies = [
  "crewwire-cli",
  "crewwire-server",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "crewwire-server"
-version = "0.3.2"
+version = "0.3.3-1"
 dependencies = [
  "rusqlite",
  "serde",
