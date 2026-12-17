@@ -22,7 +22,7 @@ Without a key, `crew update` works as before, checking the sha256 only, and prin
 [update]
 require_signature = true   # default: true when a key is pinned, false when none is
 auto = false               # crew daemon applies updates the server announces (user install, key pinned)
-pre = false                # the daemon's updates take test builds X.Y.Z-N too
+pre = false                # the daemon's updates (a system install: root's updater) take test builds X.Y.Z-N too
 ```
 
 `auto` is the owner's opt-in for `crew daemon` ([daemon](daemon.md#updates)); the command itself ignores `auto` and `pre`.

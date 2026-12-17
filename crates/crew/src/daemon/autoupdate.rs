@@ -12,11 +12,12 @@
 //! (`Ended::Updated`).
 //!
 //! A system install's binaries are root's (task #131): there the daemon never downloads or replaces
-//! anything. Under the same rules (`auto`, strictly newer, not during a turn, once an hour), for a
-//! stable release only and only when root's updater is installed (a key at `/etc/crew/update.pub`),
-//! it writes a request, `{version, requested_at}` and nothing else, to `UPDATE_REQUEST_FILE` in its
+//! anything. Under the same rules (`auto`, strictly newer, a test build only with `[update] pre =
+//! true`, not during a turn, once an hour) and only when root's updater is installed (a key at
+//! `/etc/crew/update.pub`), it writes a request, `{version, requested_at}` and nothing else, to `UPDATE_REQUEST_FILE` in its
 //! state directory and keeps working. Root's `crew root-update` (started by `crew-update.path`)
-//! treats it as a hint, verifies and installs the signed release itself, then restarts this unit,
+//! treats it as a hint, decides from its own crew.conf (a test build only with `pre` there too),
+//! verifies and installs the signed release itself, then restarts this unit,
 //! which drains through the SIGTERM path: the daemon is never down while it waits, and no job is
 //! lost.
 
@@ -153,9 +154,9 @@ fn decide_system(f: &Facts<'_>, notice: &Notice, version: &Version) -> Decision 
             "update {version} available, but the server does not know this machine's target; not requested"
         ));
     }
-    if version.is_prerelease() {
+    if version.is_prerelease() && !f.settings.pre {
         return Decision::Skip(format!(
-            "test build {version} available; the root updater takes stable releases only"
+            "test build {version} available; [update] pre is off, so the root updater is not asked for it"
         ));
     }
     if !f.settings.auto {
@@ -517,7 +518,7 @@ mod tests {
         };
         assert_eq!(decide(&f, &notice("0.3.0")), Decision::Request);
         assert_eq!(decide(&f, &notice("0.2.2")), Decision::Ignore, "not newer");
-        assert!(matches!(decide(&f, &notice("0.3.0-1")), Decision::Skip(l) if l.contains("stable releases only")));
+        assert!(matches!(decide(&f, &notice("0.3.0-1")), Decision::Skip(l) if l.contains("pre is off")));
         let off = Facts {
             settings: UpdateSettings::default(),
             ..f
@@ -553,6 +554,54 @@ mod tests {
     }
 
     #[test]
+    fn a_system_install_requests_a_test_build_only_with_pre() {
+        let own = v("0.2.2");
+        let stable_only = Facts {
+            install: Install::System,
+            root_updater: true,
+            ..facts(&own)
+        };
+        assert!(matches!(decide(&stable_only, &notice("0.3.0-1")), Decision::Skip(l) if l.contains("pre is off")));
+        assert_eq!(decide(&stable_only, &notice("0.3.0")), Decision::Request);
+        let pre = Facts {
+            settings: UpdateSettings {
+                pre: true,
+                ..opted_in()
+            },
+            install: Install::System,
+            root_updater: true,
+            ..facts(&own)
+        };
+        assert_eq!(decide(&pre, &notice("0.3.0-1")), Decision::Request);
+        assert_eq!(decide(&pre, &notice("0.3.0")), Decision::Request);
+        assert_eq!(decide(&pre, &notice("0.2.2-1")), Decision::Ignore, "not newer");
+        // `pre` changes nothing else: no root updater, auto off, a turn running.
+        let no_root = Facts {
+            root_updater: false,
+            ..pre
+        };
+        assert!(matches!(decide(&no_root, &notice("0.3.0-1")), Decision::Skip(l) if l.contains("no root updater")));
+        let off = Facts {
+            settings: UpdateSettings {
+                pre: true,
+                ..UpdateSettings::default()
+            },
+            ..pre
+        };
+        assert!(matches!(decide(&off, &notice("0.3.0-1")), Decision::Skip(l) if l.contains("auto is off")));
+        let busy = Facts { busy: true, ..pre };
+        assert!(matches!(decide(&busy, &notice("0.3.0-1")), Decision::Later(l) if l.contains("turn")));
+        // An installed test build moves on to its stable release without `pre`.
+        let testing = v("0.3.0-1");
+        let f = Facts {
+            install: Install::System,
+            root_updater: true,
+            ..facts(&testing)
+        };
+        assert_eq!(decide(&f, &notice("0.3.0")), Decision::Request);
+    }
+
+    #[test]
     fn the_request_holds_the_version_and_time_only() {
         let dir = std::env::temp_dir().join(format!("crew-autoupdate-request-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -568,6 +617,12 @@ mod tests {
         updater.request("0.3.0", 1234);
         let text = std::fs::read_to_string(&path).expect("request");
         assert_eq!(text, r#"{"version":"0.3.0","requested_at":1234}"#);
+        updater.request("0.3.1-2", 1234);
+        let text = std::fs::read_to_string(&path).expect("request");
+        assert_eq!(
+            text, r#"{"version":"0.3.1-2","requested_at":1234}"#,
+            "the same two fields"
+        );
         let meta = std::fs::metadata(&path).expect("meta");
         assert_eq!(
             crew::platform::file_mode(&meta).map(|m| m & 0o777).unwrap_or(0o600),

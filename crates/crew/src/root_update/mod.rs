@@ -1,13 +1,15 @@
 //! `crew root-update` (decision #128, task #131): root's updater of a system install. The worker's
 //! daemon never replaces a binary there (they are root's, in `/usr/local/bin`); when the server
-//! announces a newer stable release and the owner opted in, it only writes a request, a version and
-//! a time, to `UPDATE_REQUEST_FILE` in its state directory. `crew-update.path` starts
+//! announces a newer release (a test build `X.Y.Z-N` only with `[update] pre = true`) and the owner
+//! opted in, it only writes a request, a version and a time, to `UPDATE_REQUEST_FILE` in its state
+//! directory. `crew-update.path` starts
 //! `crew-update.service`, which runs this as root.
 //!
 //! What root does, strictly: reads the request through the checked walk (`request`), as a hint;
-//! decides from its own files (`decide`: newer than the installed crew, stable, `[update] auto` in
-//! root's crew.conf, `backoff`); downloads and checks the release with `crew update`'s machinery in
-//! its root mode (`update::update_as_root`: the pinned `/etc/crew/update.pub` and a valid signature
+//! decides from its own files (`decide`: newer than the installed crew, `[update] auto` in root's
+//! crew.conf, a test build only with `[update] pre = true` there, `backoff`); downloads and checks
+//! the release with `crew update`'s machinery in its root mode, on the channel root's `pre` picks
+//! (`update::update_as_root`: the pinned `/etc/crew/update.pub` and a valid signature
 //! always, a version not below the requested one, `--version` run as the worker, the previous
 //! binaries kept as `.old`); then restarts `crew-daemon.service`, whose SIGTERM drains the running
 //! turn, and removes the request. Every step goes to stderr, which is the journal under systemd.
@@ -22,13 +24,14 @@ use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use crew::client::{CrewError, Result};
+use crew::config::UpdateSettings;
 use crew::layout::{Install, Layout, ROOT_UPDATE_DIR, SystemRoot, Trust};
 use crew::policy::journal;
 
 use crate::install::accounts::Accounts;
 use crate::install::runner::{PathRunner, Runner};
 use crate::install::system::{UNIT_NAME, WORKER_USER};
-use crate::update::{self, AsRoot, Signing, Version};
+use crate::update::{self, AsRoot, Channel, Signing, Version};
 use backoff::State;
 use request::Request;
 
@@ -86,24 +89,27 @@ enum Verdict {
     Done(String),
     /// Not now (the backoff); the request stays, and the daemon's next request starts the unit again.
     Wait(String),
-    Apply,
+    /// Install from this channel: `Pre` only with `[update] pre = true` in root's crew.conf.
+    Apply(Channel),
 }
 
-/// The rules, from root's own files only. Pure, so each is tested.
-fn decide(req: &Request, own: &Version, auto: bool, last: Option<&State>, now: u64) -> Verdict {
+/// The rules, from root's own files only (`settings` is root's `/etc/crew/crew.conf`; the worker's
+/// request never decides whether a test build is taken). Pure, so each is tested.
+fn decide(req: &Request, own: &Version, settings: UpdateSettings, last: Option<&State>, now: u64) -> Verdict {
     if req.version <= *own {
         return Verdict::Done(format!(
             "crew {own} is installed, not older than the requested {}; nothing to do",
             req.version
         ));
     }
-    if req.version.is_prerelease() {
+    if req.version.is_prerelease() && !settings.pre {
         return Verdict::Done(format!(
-            "{} is a test build; the root updater applies stable releases only",
+            "{} is a test build; [update] pre is off in /etc/crew/crew.conf, so the root updater applies stable \
+             releases only",
             req.version
         ));
     }
-    if !auto {
+    if !settings.auto {
         return Verdict::Done(
             "[update] auto is off in /etc/crew/crew.conf: the owner installs updates (sudo crew install --system)"
                 .to_owned(),
@@ -122,7 +128,7 @@ fn decide(req: &Request, own: &Version, auto: bool, last: Option<&State>, now: u
             req.version
         ));
     }
-    Verdict::Apply
+    Verdict::Apply(if settings.pre { Channel::Pre } else { Channel::Stable })
 }
 
 /// `crew root-update`.
@@ -154,7 +160,7 @@ pub(crate) fn run(layout: &Layout) -> Result<()> {
     let own: Version = env!("CARGO_PKG_VERSION")
         .parse()
         .map_err(|e: String| CrewError::Local(format!("this build's own version: {e}")))?;
-    match decide(&req, &own, settings.auto, last.as_ref(), now) {
+    match decide(&req, &own, settings, last.as_ref(), now) {
         Verdict::Wait(why) => {
             say(&why);
             Ok(())
@@ -163,9 +169,14 @@ pub(crate) fn run(layout: &Layout) -> Result<()> {
             say(&why);
             request::remove(&places.state_dir, &places.request, worker)
         }
-        Verdict::Apply => {
+        Verdict::Apply(channel) => {
             let runner = PathRunner::for_root(root.uid());
-            apply(layout, &places, worker, req, now, &runner, &mut say)
+            let as_root = AsRoot {
+                at_least: req.version,
+                run_as: worker,
+                channel,
+            };
+            apply(layout, &places, as_root, now, &runner, &mut say)
         }
     }
 }
@@ -206,13 +217,13 @@ fn lock(path: &Path) -> Result<File> {
 fn apply(
     layout: &Layout,
     places: &Places,
-    worker: (u32, u32),
-    req: Request,
+    as_root: AsRoot,
     now: u64,
     runner: &dyn Runner,
     say: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let version = req.version.to_string();
+    let worker = as_root.run_as;
+    let version = as_root.at_least.to_string();
     let record = |ok: bool, result: &str| State {
         last_attempt: now,
         ok,
@@ -221,10 +232,6 @@ fn apply(
     };
     // Recorded first: an attempt cut short counts as a failed one.
     backoff::write(&places.record, &record(false, "started"))?;
-    let as_root = AsRoot {
-        at_least: req.version,
-        run_as: worker,
-    };
     let outcome = (|| {
         let key = update::pinned_key(layout)?.ok_or_else(|| {
             CrewError::Local(
@@ -329,36 +336,89 @@ mod tests {
         }
     }
 
+    /// Root's `[update]`: `auto = true`, and `pre` as given.
+    fn conf(pre: bool) -> UpdateSettings {
+        UpdateSettings {
+            auto: true,
+            pre,
+            require_signature: None,
+        }
+    }
+
+    const STABLE: Verdict = Verdict::Apply(Channel::Stable);
+
     #[test]
     fn the_request_is_a_hint_root_checks_against_its_own_files() {
         let own = v("0.2.2");
-        assert_eq!(decide(&req("0.3.0"), &own, true, None, 10), Verdict::Apply);
+        assert_eq!(decide(&req("0.3.0"), &own, conf(false), None, 10), STABLE);
         for (version, why) in [
             ("0.2.2", "not older than the requested"),
             ("0.2.1", "not older than the requested"),
             ("0.2.2-1", "not older than the requested"),
-            ("0.3.0-1", "stable releases only"),
+            ("0.3.0-1", "[update] pre is off in /etc/crew/crew.conf"),
         ] {
             assert!(
-                matches!(decide(&req(version), &own, true, None, 10), Verdict::Done(w) if w.contains(why)),
+                matches!(decide(&req(version), &own, conf(false), None, 10), Verdict::Done(w) if w.contains(why)),
                 "{version}"
             );
         }
-        assert!(matches!(decide(&req("0.3.0"), &own, false, None, 10), Verdict::Done(w) if w.contains("auto is off")));
+        let off = UpdateSettings::default();
+        assert!(matches!(decide(&req("0.3.0"), &own, off, None, 10), Verdict::Done(w) if w.contains("auto is off")));
+    }
+
+    #[test]
+    fn a_test_build_only_with_pre_in_roots_own_conf() {
+        let own = v("0.2.2");
+        let pre = Verdict::Apply(Channel::Pre);
+        assert_eq!(decide(&req("0.3.0-1"), &own, conf(true), None, 10), pre);
+        // With `pre` the channel is `Pre` for a stable request too: `pick` takes the higher slot.
+        assert_eq!(decide(&req("0.3.0"), &own, conf(true), None, 10), pre);
+        // Every other rule still holds for a test build.
+        for (version, why) in [
+            ("0.2.2-1", "not older than the requested"),
+            ("0.2.1-9", "not older than the requested"),
+        ] {
+            assert!(
+                matches!(decide(&req(version), &own, conf(true), None, 10), Verdict::Done(w) if w.contains(why)),
+                "{version}"
+            );
+        }
+        let no_auto = UpdateSettings {
+            auto: false,
+            ..conf(true)
+        };
+        assert!(
+            matches!(decide(&req("0.3.0-1"), &own, no_auto, None, 10), Verdict::Done(w) if w.contains("auto is off"))
+        );
+        let ok = last(1000, true);
+        assert!(matches!(
+            decide(&req("0.3.0-1"), &own, conf(true), Some(&ok), 1599),
+            Verdict::Wait(_)
+        ));
+        // An installed test build moves on to its stable release, with `pre` or without.
+        let testing = v("0.3.0-1");
+        assert_eq!(decide(&req("0.3.0"), &testing, conf(false), None, 10), STABLE);
+        assert_eq!(decide(&req("0.3.0"), &testing, conf(true), None, 10), pre);
+        assert_eq!(decide(&req("0.3.0-2"), &testing, conf(true), None, 10), pre);
+        assert!(matches!(
+            decide(&req("0.3.0-1"), &testing, conf(true), None, 10),
+            Verdict::Done(w) if w.contains("not older than the requested")
+        ));
     }
 
     #[test]
     fn one_update_per_ten_minutes_and_an_hour_after_a_failure() {
         let own = v("0.2.2");
         let r = req("0.3.0");
+        let on = conf(false);
         let ok = last(1000, true);
-        assert!(matches!(decide(&r, &own, true, Some(&ok), 1599), Verdict::Wait(w) if w.contains("10 minutes")));
-        assert_eq!(decide(&r, &own, true, Some(&ok), 1600), Verdict::Apply);
+        assert!(matches!(decide(&r, &own, on, Some(&ok), 1599), Verdict::Wait(w) if w.contains("10 minutes")));
+        assert_eq!(decide(&r, &own, on, Some(&ok), 1600), STABLE);
         let failed = last(1000, false);
-        assert!(matches!(decide(&r, &own, true, Some(&failed), 4599), Verdict::Wait(w) if w.contains("4600")));
-        assert_eq!(decide(&r, &own, true, Some(&failed), 4600), Verdict::Apply);
+        assert!(matches!(decide(&r, &own, on, Some(&failed), 4599), Verdict::Wait(w) if w.contains("4600")));
+        assert_eq!(decide(&r, &own, on, Some(&failed), 4600), STABLE);
         assert!(
-            matches!(decide(&r, &own, true, Some(&failed), 5), Verdict::Wait(_)),
+            matches!(decide(&r, &own, on, Some(&failed), 5), Verdict::Wait(_)),
             "a clock set back"
         );
     }

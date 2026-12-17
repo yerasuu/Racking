@@ -14,7 +14,7 @@ use crew::client::{CrewError, Result};
 use crate::install::claude_md::{self, Place};
 use crate::update::Version;
 
-/// More than `{"version":"X.Y.Z","requested_at":N}` ever needs.
+/// More than `{"version":"X.Y.Z-N","requested_at":N}` ever needs.
 pub(crate) const MAX_BYTES: u64 = 1024;
 
 /// What a request says, checked.
@@ -127,6 +127,9 @@ mod tests {
     fn only_a_version_and_a_time_are_read() {
         let r = parse(r#"{"version":"0.3.0","requested_at":1234}"#).expect("parses");
         assert_eq!((r.version.to_string(), r.requested_at), ("0.3.0".to_owned(), 1234));
+        // A test build is a valid request; whether root takes it is `decide`'s, from root's crew.conf.
+        let r = parse(r#"{"version":"0.3.0-1","requested_at":1}"#).expect("a test build parses");
+        assert!(r.version.is_prerelease() && r.version.to_string() == "0.3.0-1");
         for (bad, why) in [
             ("", "not an update request"),
             ("{", "not an update request"),
@@ -137,6 +140,9 @@ mod tests {
             ),
             (r#"{"version":"latest","requested_at":1}"#, "not a semver version"),
             (r#"{"version":"0.3.0+evil","requested_at":1}"#, "build metadata"),
+            (r#"{"version":"0.3.0-1+evil","requested_at":1}"#, "build metadata"),
+            (r#"{"version":"0.3.0-01","requested_at":1}"#, "not a semver version"),
+            (r#"{"version":"0.3.0-","requested_at":1}"#, "not a semver version"),
             (r#"{"version":3,"requested_at":1}"#, "not an update request"),
             (r#"{"version":"0.3.0","requested_at":-1}"#, "not an update request"),
         ] {

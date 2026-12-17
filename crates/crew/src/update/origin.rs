@@ -23,7 +23,7 @@ pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Which published builds count (decision #41): `Stable` only the releases
 /// `X.Y.Z`, `Pre` the test builds `X.Y.Z-N` as well.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     Stable,
     Pre,

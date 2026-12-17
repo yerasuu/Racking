@@ -212,6 +212,9 @@ pub struct AsRoot {
     pub at_least: Version,
     /// The worker's uid and gid, for every `--version` run.
     pub run_as: (u32, u32),
+    /// `Pre` only when root's own crew.conf says `[update] pre = true`; on `Pre` a stable release
+    /// newer than the test build still wins (`pick`).
+    pub channel: Channel,
 }
 
 /// One run of `crew update`: where it says what it does (stdout for the command, the daemon's
@@ -264,8 +267,8 @@ pub fn update_at(
 }
 
 /// `crew root-update`'s update of root's `crew` at `exe` and the `crewwire-mcp` beside it: the
-/// stable channel, a pinned key and a signature always required (whatever crew.conf says), the
-/// rules of `AsRoot`. Everything else is `update_at`'s.
+/// channel of `AsRoot`, a pinned key and a signature always required (whatever crew.conf says),
+/// the rules of `AsRoot`. Everything else is `update_at`'s.
 ///
 /// # Errors
 ///
@@ -282,7 +285,7 @@ pub fn update_as_root(
             "the root updater applies signed binaries only, and needs the pinned key /etc/crew/update.pub".to_owned(),
         ));
     }
-    update_with(c, Channel::Stable, signing, exe, Some(as_root), say)
+    update_with(c, as_root.channel, signing, exe, Some(as_root), say)
 }
 
 fn update_with(
