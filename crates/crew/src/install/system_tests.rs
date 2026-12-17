@@ -786,7 +786,6 @@ fn the_unit_texts_run_root_update_hardened() {
     let service = updater::service_unit_text();
     for line in [
         "Type=oneshot",
-        "User=root",
         "ExecStart=/usr/local/bin/crew root-update",
         "ProtectSystem=strict",
         "ReadWritePaths=/usr/local/bin /var/lib/crew /var/lib/crew-update /etc/crew /run",
@@ -797,6 +796,14 @@ fn the_unit_texts_run_root_update_hardened() {
         assert!(service.contains(&format!("\n{line}\n")), "{line}");
     }
     assert!(!service.contains("PrivateNetwork"), "it downloads from the LAN server");
+    // `User=` (even `User=root`) makes systemd take away the right to setuid: the probe of the new
+    // binary as the worker got EPERM on a real machine (task #175).
+    assert!(
+        !service
+            .lines()
+            .any(|l| l.starts_with("User=") || l.starts_with("Group=")),
+        "no User= or Group= in the root updater's unit"
+    );
     let path = updater::path_unit_text();
     assert!(path.contains("\nPathChanged=/var/lib/crew/update-request.json\n"));
     assert!(path.contains("\nUnit=crew-update.service\n"));

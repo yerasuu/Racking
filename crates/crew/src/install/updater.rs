@@ -43,8 +43,8 @@ pub(crate) fn service_unit_text() -> String {
          \n\
          [Service]\n\
          Type=oneshot\n\
-         User=root\n\
-         Group=root\n\
+         # No `User=root`: a system service runs as root anyway, and with `User=` set systemd takes away\n\
+         # the process's right to `setuid` (the probe of the new binary runs as the worker and got EPERM).\n\
          ExecStart={BIN_DIR}/crew root-update\n\
          # Download, checks and the restart of {UNIT_NAME} (which drains for up to 120 s).\n\
          TimeoutStartSec=600\n\
