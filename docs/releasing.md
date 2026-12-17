@@ -1,6 +1,6 @@
 # Releasing
 
-Stable releases only: `X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` test builds are tagged locally and never pushed (decision #41).
+`X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` prereleases are tagged locally and never pushed (decision #41). Prereleases are made on `develop` itself: bump the version in its own commit, tag it `vX.Y.Z-N` on `develop`, build, sign and publish it (`crew update --pre` installs it). `main` is touched only for a stable release, so it holds stable versions only.
 
 ## Steps (the owner pushes)
 
