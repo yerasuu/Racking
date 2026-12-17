@@ -375,8 +375,28 @@ fn pair_prints_no_note_for_a_server_without_the_field() {
     let url = format!("http://{}", listener.local_addr().expect("addr"));
     let fake = std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().expect("accept");
+        // The whole request first: answering and closing after a partial read makes the client see a
+        // reset and retry on a new connection, which this one-shot server no longer accepts.
+        let mut request = Vec::new();
         let mut buf = [0u8; 4096];
-        let _ = conn.read(&mut buf);
+        loop {
+            let n = conn.read(&mut buf).expect("read the request");
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            if let Some(end) = text.find("\r\n\r\n") {
+                let len = text[..end]
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if request.len() >= end + 4 + len {
+                    break;
+                }
+            }
+            if n == 0 {
+                break;
+            }
+        }
         let body = r#"{"a":"windows","b":"pc2","state":"confirmed","via":"admin"}"#;
         let _ = write!(
             conn,
