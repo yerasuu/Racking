@@ -275,6 +275,48 @@ pub struct Layout {
     env_overrides: bool,
     overrides: Overrides,
     detail: Detail,
+    /// A system install on this machine that is not this uid's (the owner's own login): `crew`
+    /// resolved the user install, whose `crew.conf` is not the worker's.
+    system_elsewhere: Option<SystemElsewhere>,
+}
+
+/// The system install of this machine, seen from a uid that is neither root nor its worker.
+#[derive(Clone, Debug)]
+pub struct SystemElsewhere {
+    pub worker_user: String,
+    /// Root's `crew.conf`, the worker's server and token.
+    pub crew_conf: PathBuf,
+    /// Where the installer put root's `crew`, which only root's updater replaces.
+    pub bin_dir: PathBuf,
+}
+
+impl SystemElsewhere {
+    /// Says whose config `command` should use: printed when this uid's own credentials come from
+    /// its user `crew.conf` (`used`), which may hold a token from before the worker was linked.
+    #[must_use]
+    pub fn warning(&self, command: &str, used: &Path) -> String {
+        format!(
+            "warning: this machine is a system install: the agent's config is {} (root's, readable by {}); \
+             this uid is not the worker, so crew used its own {}, whose token may be stale (401 bad_token); \
+             run it as the worker: sudo -u {} crew {command}",
+            self.crew_conf.display(),
+            self.worker_user,
+            used.display(),
+            self.worker_user,
+        )
+    }
+
+    /// The same, appended to the error of a uid that has no credentials of its own.
+    #[must_use]
+    pub fn hint(&self, command: &str) -> String {
+        format!(
+            "this machine is a system install: the agent's config is {} (root's, readable by {}); run it as \
+             the worker: sudo -u {} crew {command}",
+            self.crew_conf.display(),
+            self.worker_user,
+            self.worker_user,
+        )
+    }
 }
 
 impl Layout {
@@ -311,7 +353,14 @@ impl Layout {
             ),
             // Any other uid is a person or agent of its own (the owner's main agent on the same
             // machine): the system install is not theirs.
-            Some(uid) if uid != install.worker_uid && uid != 0 => Self::user_with(env),
+            Some(uid) if uid != install.worker_uid && uid != 0 => Self {
+                system_elsewhere: Some(SystemElsewhere {
+                    crew_conf: root.path(&install.policy_dir).join(CREW_CONF),
+                    bin_dir: root.path(&install.bin_dir),
+                    worker_user: install.worker_user,
+                }),
+                ..Self::user_with(env)
+            },
             Some(uid) => {
                 let (sudo, refused) = system::grant(facts, root, &install);
                 Self {
@@ -330,6 +379,7 @@ impl Layout {
                         refused,
                         as_root: uid == 0 || uid == root.uid(),
                     },
+                    system_elsewhere: None,
                 }
             }
         }
@@ -346,6 +396,7 @@ impl Layout {
             env_overrides: false,
             overrides: Overrides::default(),
             detail: Detail::Broken(why),
+            system_elsewhere: None,
         }
     }
 
@@ -374,6 +425,7 @@ impl Layout {
                 crew_config: env("CREW_CONFIG"),
             },
             detail: Detail::User,
+            system_elsewhere: None,
         }
     }
 
@@ -391,7 +443,14 @@ impl Layout {
             env_overrides: false,
             overrides: Overrides::default(),
             detail: Detail::User,
+            system_elsewhere: None,
         }
+    }
+
+    /// The machine's system install when this uid resolved the user install beside it.
+    #[must_use]
+    pub fn system_elsewhere(&self) -> Option<&SystemElsewhere> {
+        self.system_elsewhere.as_ref()
     }
 
     #[must_use]

@@ -16,15 +16,28 @@ use crate::layout::{Install, Layout};
 ///
 /// A file that cannot be read, or no URL or no token anywhere.
 pub fn credentials(layout: &Layout) -> Result<(String, String)> {
+    credentials_from(layout).map(|(url, token, _)| (url, token))
+}
+
+/// `credentials`, plus the default `crew.conf` when it supplied the URL or the token: the file a
+/// uid beside a system install must be told is not the worker's (`Layout::system_elsewhere`).
+///
+/// # Errors
+///
+/// As `credentials`.
+pub fn credentials_from(layout: &Layout) -> Result<(String, String, Option<PathBuf>)> {
     credentials_in(layout, &|name| crate::legacy::var_os(name))
 }
 
 #[cfg(test)]
 fn credentials_with(env: &dyn Fn(&str) -> Option<OsString>) -> Result<(String, String)> {
-    credentials_in(&Layout::user_with(env), env)
+    credentials_in(&Layout::user_with(env), env).map(|(url, token, _)| (url, token))
 }
 
-fn credentials_in(layout: &Layout, env: &dyn Fn(&str) -> Option<OsString>) -> Result<(String, String)> {
+fn credentials_in(
+    layout: &Layout,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Result<(String, String, Option<PathBuf>)> {
     // A system install's worker gets its server and token from root's crew.conf only: from its
     // own environment it could point itself at a server it chose.
     let var = |name: &str| env(name).filter(|v| !v.is_empty() && layout.env_overrides());
@@ -41,8 +54,13 @@ fn credentials_in(layout: &Layout, env: &dyn Fn(&str) -> Option<OsString>) -> Re
         fill(&text, &mut url, &mut token);
     }
     // Skipped once both keys are set, so an unreadable default file cannot break an explicit setup.
+    let mut used = None;
     if let (Some(path), true) = (&default_file, url.is_none() || token.is_none()) {
+        let before = (url.is_some(), token.is_some());
         read_default(path, &mut url, &mut token)?;
+        if before != (url.is_some(), token.is_some()) {
+            used = Some(path.clone());
+        }
     }
     let at = default_file.map_or_else(String::new, |p| format!(", or put it in {}", p.display()));
     let url = url.ok_or_else(|| {
@@ -55,7 +73,7 @@ fn credentials_in(layout: &Layout, env: &dyn Fn(&str) -> Option<OsString>) -> Re
             "set CREW_TOKEN (ask the server owner) or `token = \"...\"` in CREW_CONFIG{at}"
         ))
     })?;
-    Ok((url, token))
+    Ok((url, token, used))
 }
 
 /// The `crew daemon` switches of `crew.conf`: `daemon_inject_main`, `daemon_notify` and
@@ -676,11 +694,45 @@ mod tests {
         assert_eq!(layout.install(), Install::System, "{}", layout.install_line());
         assert_eq!(
             credentials_in(&layout, &env).expect("root's file"),
-            pair("http://root", "root")
+            ("http://root".to_owned(), "root".to_owned(), Some(dir.join("crew.conf")))
         );
         fs::remove_file(dir.join("crew.conf")).expect("remove");
         let err = credentials_in(&layout, &env).expect_err("no file").to_string();
         assert!(err.contains(&dir.join("crew.conf").display().to_string()), "{err}");
+    }
+
+    /// The owner's own uid beside a system install (rtx): the user install, whose `crew.conf` is
+    /// reported as used so `crew` can warn that it is not the worker's.
+    #[test]
+    fn another_uid_beside_a_system_install_reports_its_own_file() {
+        use crate::layout::SystemRoot;
+        use crate::layout::system::tests::{Fake, install_toml};
+        let home = Home::new("elsewhere");
+        home.write_default("url = \"http://old\"\ntoken = \"stale\"\n");
+        let mut f = Fake::with_install(&install_toml("actions", ""));
+        f.euid = Some(4321);
+        let resolve = |vars: &[(&str, &str)]| {
+            let mut map: HashMap<String, OsString> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).into())).collect();
+            map.insert("APPDATA".to_owned(), home.0.clone().into());
+            map.insert("XDG_CONFIG_HOME".to_owned(), home.0.clone().into());
+            let env = |n: &str| map.get(n).cloned();
+            let layout = Layout::resolve_with(&f, &SystemRoot::real(), &env);
+            assert_eq!(layout.install(), Install::User);
+            let elsewhere = layout.system_elsewhere().expect("the machine's system install");
+            assert_eq!(elsewhere.crew_conf, Path::new("/etc/crew/crew.conf"));
+            credentials_in(&layout, &env).expect("credentials")
+        };
+        let conf = home.0.join("crew/crew.conf");
+        assert_eq!(
+            resolve(&[]),
+            ("http://old".to_owned(), "stale".to_owned(), Some(conf.clone()))
+        );
+        assert_eq!(
+            resolve(&[("CREW_TOKEN", "t")]).2,
+            Some(conf),
+            "the URL still comes from it"
+        );
+        assert_eq!(resolve(&[("CREW_URL", "http://e"), ("CREW_TOKEN", "t")]).2, None);
     }
 
     #[test]

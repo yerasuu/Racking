@@ -49,7 +49,11 @@ impl Tree {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_crew"));
+        self.command_of(Path::new(env!("CARGO_BIN_EXE_crew")), args)
+    }
+
+    fn command_of(&self, program: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -161,6 +165,68 @@ fn another_uid_on_the_machine_keeps_the_user_install() {
     let t = Tree::new("other");
     t.install(t.uid + 1, "sudo = \"actions\"\n");
     assert_eq!(line(&t.show(), "install:"), "install: user");
+}
+
+/// The owner's own uid on rtx: the user install, whose stale `crew.conf` used to fail as a bare
+/// `401 bad_token`. `crew` now says whose config the agent's is; and `crew update` run on root's
+/// `crew` is refused with the root updater's way.
+#[test]
+fn the_owners_uid_beside_a_system_install_is_told_whose_config_it_is() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let t = Tree::new("owner");
+    t.install(t.uid + 1, "sudo = \"actions\"\n");
+    let user_conf = t.root.join("home/.config/crew/crew.conf");
+    fs::create_dir_all(user_conf.parent().expect("dir")).expect("config dir");
+    fs::write(&user_conf, "url = \"http://127.0.0.1:9\"\ntoken = \"stale\"\n").expect("conf");
+    let whoami = |cmd: &mut Command| {
+        let out = cmd.output().expect("whoami");
+        (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let mut cmd = t.command(&["whoami"]);
+    cmd.env_remove("CREW_URL").env_remove("CREW_TOKEN");
+    let (code, err) = whoami(&mut cmd);
+    assert_eq!(code, Some(1), "a warning, then the transport error: {err}");
+    let warning = line(&err, "crew: warning: this machine is a system install");
+    assert!(
+        warning.contains(&t.root.join("etc/crew/crew.conf").display().to_string())
+            && warning.contains(&user_conf.display().to_string())
+            && warning.ends_with("sudo -u crew-worker crew whoami"),
+        "{err}"
+    );
+    // Both from the environment: the default file is not used, so nothing to warn about.
+    let (_, err) = whoami(&mut t.command(&["whoami"]));
+    assert!(!err.contains("system install"), "{err}");
+    // No credentials at all: the usage error names the worker's config.
+    fs::remove_file(&user_conf).expect("rm");
+    let mut cmd = t.command(&["whoami"]);
+    cmd.env_remove("CREW_URL").env_remove("CREW_TOKEN");
+    let (code, err) = whoami(&mut cmd);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("sudo -u crew-worker crew whoami"), "{err}");
+
+    // `crew update` from root's bin directory: refused before any server is asked.
+    let bin = t.root.join("usr/local/bin");
+    fs::create_dir_all(&bin).expect("bin");
+    fs::copy(env!("CARGO_BIN_EXE_crew"), bin.join("crew")).expect("copy crew");
+    let run = |args: &[&str]| {
+        let mut cmd = t.command_of(&bin.join("crew"), args);
+        cmd.env_remove("CREW_URL").env_remove("CREW_TOKEN");
+        cmd
+    };
+    let out = run(&["update", "--pre"]).output().expect("update");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("crew root-update") && err.contains("[update] pre = true"),
+        "{err}"
+    );
+    // `--check` is not refused: it goes on to the credentials, which this uid has none of here.
+    let out = run(&["update", "--check"]).output().expect("update --check");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "no credentials of its own: {err}");
+    assert!(!err.contains("crew root-update"), "{err}");
 }
 
 #[test]

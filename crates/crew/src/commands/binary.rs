@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crew::client::{CrewError, Result};
-use crew::layout::{Install, Layout};
+use crew::layout::{Install, Layout, SystemElsewhere};
 
 use crate::update;
 use crate::{Opts, connect};
@@ -30,6 +30,11 @@ pub(crate) fn self_update(layout: &Layout, args: &[String]) -> Result<()> {
     };
     if let Some(why) = update_refused(layout.install(), opts.flag("check")) {
         return Err(CrewError::Usage(why.to_owned()));
+    }
+    if !opts.flag("check")
+        && let Some(why) = owner_update_refused(layout.system_elsewhere(), std::env::current_exe().ok().as_deref())
+    {
+        return Err(CrewError::Usage(why));
     }
     let c = connect(layout)?;
     if opts.flag("check") {
@@ -59,6 +64,27 @@ fn update_refused(install: Install, check: bool) -> Option<&'static str> {
          --system` from the new binary, or let root's updater apply signed releases (crew install --system \
          --update-key FILE); crew update --check still tells whether one exists",
     )
+}
+
+/// Why the owner's own uid (which resolves the user install beside a system install) must not
+/// run `crew update` on root's `crew`: it cannot write root's bin directory, and its credentials are
+/// its own user `crew.conf`, not the worker's, so it would fail late and confusingly (a stale
+/// token's 401, or a refused rename). Root's updater owns that binary. A `crew` of the owner's own
+/// elsewhere (a user install beside the system one) updates as before.
+fn owner_update_refused(elsewhere: Option<&SystemElsewhere>, exe: Option<&Path>) -> Option<String> {
+    let elsewhere = elsewhere?;
+    let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let exe = canonical(exe?);
+    (exe.parent() == Some(canonical(&elsewhere.bin_dir).as_path())).then(|| {
+        format!(
+            "this machine is a system install and {} is root's crew: crew update does not replace it. Its updater is \
+             root's `crew root-update` (crew-update.service, set up by sudo crew install --system --update-key FILE), \
+             automatic with `[update] auto = true` in {conf}; test builds (X.Y.Z-N) also need `[update] pre = true` \
+             there. crew update --check still tells whether one exists",
+            exe.display(),
+            conf = elsewhere.crew_conf.display(),
+        )
+    })
 }
 
 pub(crate) fn publish(layout: &Layout, args: &[String]) -> Result<()> {
@@ -115,6 +141,36 @@ mod tests {
         assert!(update_refused(Install::Broken, false).is_some());
         assert!(update_refused(Install::System, true).is_none());
         assert!(update_refused(Install::User, false).is_none());
+    }
+
+    #[test]
+    fn the_owners_uid_does_not_update_roots_crew() {
+        let dir = std::env::temp_dir().join(format!("crew-owner-update-{}", std::process::id()));
+        let bin = dir.join("usr/local/bin");
+        std::fs::create_dir_all(&bin).expect("bin");
+        let elsewhere = SystemElsewhere {
+            worker_user: "crew-worker".to_owned(),
+            crew_conf: "/etc/crew/crew.conf".into(),
+            bin_dir: bin.clone(),
+        };
+        let why = owner_update_refused(Some(&elsewhere), Some(&bin.join("crew"))).expect("root's crew");
+        assert!(
+            why.contains("crew root-update")
+                && why.contains("[update] pre = true")
+                && why.contains("/etc/crew/crew.conf"),
+            "{why}"
+        );
+        assert_eq!(
+            owner_update_refused(Some(&elsewhere), Some(&dir.join("crew"))),
+            None,
+            "the owner's own crew"
+        );
+        assert_eq!(
+            owner_update_refused(None, Some(&bin.join("crew"))),
+            None,
+            "no system install"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

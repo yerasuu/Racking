@@ -285,8 +285,22 @@ impl Opts {
     }
 }
 
+/// The command being run, for the hint `connect` prints beside a system install.
+static COMMAND: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 fn connect(layout: &Layout) -> Result<Client> {
-    let (url, token) = config::credentials(layout)?;
+    let command = COMMAND.get().map_or("...", String::as_str);
+    // The owner's own uid on a system install's machine resolves the user install by design (its
+    // own main agent may live there), so its credentials are its own; say so rather than let a
+    // stale token from before the worker was linked fail as a bare 401.
+    let elsewhere = layout.system_elsewhere();
+    let (url, token, used) = match (config::credentials_from(layout), elsewhere) {
+        (Err(CrewError::Usage(why)), Some(e)) => return Err(CrewError::Usage(format!("{why}; {}", e.hint(command)))),
+        (got, _) => got?,
+    };
+    if let (Some(e), Some(used)) = (elsewhere, used) {
+        eprintln!("crew: {}", e.warning(command, &used));
+    }
     Ok(Client::new(&url, &token)?.identified(env!("CARGO_PKG_VERSION")))
 }
 
@@ -321,6 +335,7 @@ fn run(all_args: &[String], invoked: crew::legacy::Invoked) -> Result<()> {
         crew::out!("{USAGE}");
         return Ok(());
     };
+    let _ = COMMAND.set(command.clone());
     // Before `connect()`, like `guide`: asking for help must work with no server, token or config.
     if rest
         .iter()

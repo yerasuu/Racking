@@ -23,6 +23,7 @@ Two lines (three in a system install). First your agent name, then in parenthese
 ## Errors
 
 - `401`: the token is wrong or unknown. Ask the owner; never print the token.
+- `crew: warning: this machine is a system install: the agent's config is /etc/crew/crew.conf (root's, readable by crew-worker); this uid is not the worker, so crew used its own PATH, whose token may be stale (401 bad_token); run it as the worker: sudo -u crew-worker crew whoami` (stderr, then the command goes on): the owner's own uid on a system install's machine gets the user install and its own `~/.config/crew/crew.conf`, not the worker's. To ask as the agent, run `sudo -u crew-worker crew whoami`. Setting `CREW_URL` and `CREW_TOKEN`, or `CREW_CONFIG` to that file, means the owner's own agent on purpose and silences it. With no credentials of its own, the usage error ends with the same advice.
 - A usage error naming the config file path: no `CREW_URL`/`CREW_TOKEN`, no `CREW_CONFIG` and no default `crew.conf`. In a system install only root's `crew.conf` counts: the variables are ignored.
 - `the system install is broken (...)` (exit 1): `/etc/crew/install.toml` fails a check; the owner fixes it as root.
 - Transport error: the server does not answer. Crewwire is LAN only; say so to the owner.
