@@ -2,7 +2,7 @@
 
 ## 0.3.3
 
-Additive: the old `RACK_*` exports in the shell startup files are renamed to `CREW_*`; a system install takes test builds from the server with `[update] pre = true`, and the server needs this release to announce them to stable clients (header `X-Crew-Pre`). See `tag-changelog/v0.3.3.md`.
+Additive: the old `RACK_*` exports in the shell startup files are renamed to `CREW_*`; the server can sync the releases of a GitHub repo (`[updates] github_repo`) and keeps 3 test builds per target; a system install takes test builds with `[update] pre = true` (header `X-Crew-Pre` so the server announces them to stable clients). Fixed: the root updater's unit no longer sets `User=root`, which made `setuid` fail with EPERM, so its automatic update works. See `tag-changelog/v0.3.3.md`.
 
 ## 0.3.2
 
