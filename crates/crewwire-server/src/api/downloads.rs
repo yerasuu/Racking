@@ -99,6 +99,8 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
 /// the server holds a `crew` newer than the one the caller declares in `X-Crew-Version`.
 /// The target is `X-Crew-Target` when valid; else the only target of its `X-Crew-Os`
 /// (Windows has one); else unknown, and the notice lists the targets that have one.
+/// `X-Crew-Pre: 1` (exactly `1`) counts the pre slot for a caller on a stable version too: a
+/// daemon whose owner set `[update] pre = true`. Any other value, or none, leaves it out.
 /// A missing or invalid header, or a failure to read the slots, means no notice: it
 /// must never fail the answer it rides on.
 fn update_notice(app: &App, call: &Call<'_>) -> Option<Value> {
@@ -115,7 +117,8 @@ fn update_notice(app: &App, call: &Call<'_>) -> Option<Value> {
     } else {
         Program::Crew
     };
-    match app.dist.notice(program, &current, target) {
+    let pre = call.header("X-Crew-Pre").map(str::trim) == Some("1");
+    match app.dist.notice(program, &current, target, pre) {
         Ok(notice) => notice,
         Err(e) => {
             tracing::warn!(target: "crewwire::dist", error = %e.message, "could not build the update notice");

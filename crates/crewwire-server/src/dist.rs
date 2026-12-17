@@ -177,14 +177,21 @@ impl Dist {
     /// The update notice for a caller running `current` (decision #128): the newest
     /// `crew` listed for its target that is newer than `current`, or with no known
     /// target, the newest over every target and the targets that have one. Only the
-    /// stable slot counts, plus the pre slot when the caller itself runs a test build,
-    /// as `crew update` and `crew update --pre` would pick. A notice only: no path,
+    /// stable slot counts, plus the pre slot when the caller itself runs a test build or
+    /// asks for test builds (`pre`, its `X-Crew-Pre: 1`), as `crew update` and
+    /// `crew update --pre` would pick. A notice only: no path,
     /// hash or signature, which the client reads from the manifest. None when nothing is newer.
     /// Only `program` counts, `crew` or for a client from before the rename `rack`: `crew update`
     /// installs `crewwire-mcp` along with it, from the manifest.
-    pub fn notice(&self, program: Program, current: &Version, target: Option<Target>) -> ApiResult<Option<Value>> {
+    pub fn notice(
+        &self,
+        program: Program,
+        current: &Version,
+        target: Option<Target>,
+        pre: bool,
+    ) -> ApiResult<Option<Value>> {
         let _read = self.lock.read().unwrap_or_else(PoisonError::into_inner);
-        let slots: &[Slot] = if current.is_prerelease() {
+        let slots: &[Slot] = if pre || current.is_prerelease() {
             &[Slot::Stable, Slot::Pre]
         } else {
             &[Slot::Stable]
@@ -650,7 +657,7 @@ mod tests {
         );
         // The notice stays about crew.
         assert_eq!(
-            dist.notice(Program::Crew, &version("0.1.0"), Some(windows))
+            dist.notice(Program::Crew, &version("0.1.0"), Some(windows), false)
                 .expect("notice"),
             None
         );
@@ -807,7 +814,7 @@ mod tests {
             Some(Code::NotFound)
         );
         assert!(
-            dist.notice(Program::Rack, &version("0.0.1"), Some(linux))
+            dist.notice(Program::Rack, &version("0.0.1"), Some(linux), false)
                 .expect("notice")
                 .is_none()
         );
@@ -838,7 +845,7 @@ mod tests {
         let dist = Dist::open(&dir.0, Updates::default()).expect("open");
         let (linux, windows) = (Target::LinuxX86_64, Target::WindowsX86_64);
         assert!(
-            dist.notice(Program::Crew, &version("0.1.0"), Some(linux))
+            dist.notice(Program::Crew, &version("0.1.0"), Some(linux), false)
                 .expect("notice")
                 .is_none()
         );
@@ -870,7 +877,8 @@ mod tests {
         )
         .expect("linux test build");
 
-        let notice = |v: &str, t| dist.notice(Program::Crew, &version(v), t).expect("notice");
+        let notice = |v: &str, t| dist.notice(Program::Crew, &version(v), t, false).expect("notice");
+        let notice_pre = |v: &str, t| dist.notice(Program::Crew, &version(v), t, true).expect("notice");
         assert_eq!(
             notice("0.1.0", Some(linux)),
             Some(json!({"version": "0.2.0", "target_known": true}))
@@ -896,6 +904,26 @@ mod tests {
             notice("0.1.9-1", Some(linux)),
             Some(json!({"version": "0.4.0-1", "target_known": true}))
         );
+        // A stable caller that asks for test builds (`X-Crew-Pre: 1`) hears of them too.
+        assert_eq!(
+            notice_pre("0.1.0", Some(linux)),
+            Some(json!({"version": "0.4.0-1", "target_known": true}))
+        );
+        assert_eq!(
+            notice_pre("0.2.0", Some(windows)),
+            Some(json!({"version": "0.3.0", "target_known": true})),
+            "with no test build for its target, the stable slot still counts"
+        );
+        assert_eq!(
+            notice_pre("0.1.0", None),
+            Some(json!({"version": "0.4.0-1", "target_known": false, "targets": [linux.as_str(), windows.as_str()]}))
+        );
+        assert_eq!(notice_pre("0.4.0-1", Some(linux)), None, "equal is not newer");
+        assert_eq!(
+            notice_pre("0.4.0", Some(linux)),
+            None,
+            "the release is newer than its test build"
+        );
         assert_eq!(
             notice("0.1.0", None),
             Some(json!({"version": "0.3.0", "target_known": false, "targets": [linux.as_str(), windows.as_str()]}))
@@ -907,7 +935,7 @@ mod tests {
         assert_eq!(notice("0.3.0", None), None);
         // A client from before the rename hears of its own program's slot, `rack`, only.
         assert_eq!(
-            dist.notice(Program::Rack, &version("0.1.0"), Some(linux))
+            dist.notice(Program::Rack, &version("0.1.0"), Some(linux), false)
                 .expect("notice"),
             None
         );
@@ -921,7 +949,7 @@ mod tests {
         )
         .expect("rack");
         assert_eq!(
-            dist.notice(Program::Rack, &version("0.1.0"), Some(linux))
+            dist.notice(Program::Rack, &version("0.1.0"), Some(linux), false)
                 .expect("notice"),
             Some(json!({"version": "0.2.5", "target_known": true}))
         );

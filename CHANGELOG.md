@@ -2,7 +2,7 @@
 
 ## 0.3.3
 
-Additive: the user install and `crew guide --refresh` rename the old `RACK_*` exports in the shell startup files to `CREW_*` and report any other line. See `tag-changelog/v0.3.3.md`.
+Additive: the old `RACK_*` exports in the shell startup files are renamed to `CREW_*`; a system install takes test builds from the server with `[update] pre = true`, and the server needs this release to announce them to stable clients (header `X-Crew-Pre`). See `tag-changelog/v0.3.3.md`.
 
 ## 0.3.2
 

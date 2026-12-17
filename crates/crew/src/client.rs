@@ -320,6 +320,8 @@ pub struct Client {
     version: Option<String>,
     /// `X-Crew-Client` sent on every request once set: `daemon` for `crew daemon`.
     label: Option<&'static str>,
+    /// `X-Crew-Pre: 1` sent on every request once set: the update notice counts test builds too.
+    pre: bool,
 }
 
 impl Client {
@@ -335,6 +337,7 @@ impl Client {
             auth: format!("Bearer {token}"),
             version: None,
             label: None,
+            pre: false,
         })
     }
 
@@ -365,14 +368,25 @@ impl Client {
         self
     }
 
-    /// The headers every request carries: the token, the label once `labelled`, and once
-    /// `identified` version, OS and target.
+    /// With `pre`, makes every request carry `X-Crew-Pre: 1`, so the server's update notice counts
+    /// its test builds even while this client runs a stable version. For `crew daemon` when its
+    /// owner set `[update] pre = true`, the one caller that acts on the notice; without `pre` no
+    /// header is sent and the notice is what it always was.
+    #[must_use]
+    pub fn wanting_test_builds(mut self, pre: bool) -> Self {
+        self.pre = pre;
+        self
+    }
+
+    /// The headers every request carries: the token, the label once `labelled`, `X-Crew-Pre` once
+    /// `wanting_test_builds(true)`, and once `identified` version, OS and target.
     fn headers<B>(&self, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
         let req = req.header("Authorization", &self.auth);
         let req = match self.label {
             Some(label) => req.header("X-Crew-Client", label),
             None => req,
         };
+        let req = if self.pre { req.header("X-Crew-Pre", "1") } else { req };
         match &self.version {
             Some(v) => req
                 .header("X-Crew-Version", v)
@@ -907,6 +921,44 @@ mod tests {
         )
         .expect("answer");
         assert_eq!(all.line(), "g1 sent to 1 of 1: b");
+    }
+
+    /// The headers of one GET `client` makes, as a one-shot HTTP server on loopback sees them.
+    fn sent_headers(client: impl FnOnce(&str) -> Client) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("addr"));
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).expect("read") == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            let mut stream = stream;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .expect("answer");
+            head
+        });
+        let _: Value = client(&url).get("/whoami").expect("get");
+        server.join().expect("server").to_ascii_lowercase()
+    }
+
+    #[test]
+    fn x_crew_pre_only_when_test_builds_are_wanted() {
+        let plain = |url: &str| Client::new(url, "t").expect("client").identified("0.3.2");
+        let head = sent_headers(plain);
+        assert!(head.contains("x-crew-version: 0.3.2"), "{head}");
+        assert!(!head.contains("x-crew-pre"), "{head}");
+        let off = sent_headers(|url| plain(url).labelled("daemon").wanting_test_builds(false));
+        assert!(!off.contains("x-crew-pre"), "{off}");
+        let on = sent_headers(|url| plain(url).labelled("daemon").wanting_test_builds(true));
+        assert!(on.contains("x-crew-pre: 1\r\n"), "{on}");
     }
 
     #[test]

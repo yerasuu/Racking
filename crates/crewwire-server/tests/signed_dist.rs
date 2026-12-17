@@ -726,3 +726,45 @@ fn clients_from_before_the_rename_keep_their_headers_and_their_slot() {
         Some(b"mcp".to_vec())
     );
 }
+
+#[test]
+fn a_stable_caller_hears_of_test_builds_only_with_x_crew_pre() {
+    let s = Server::start("");
+    assert_eq!(s.publish(LINUX, ADMIN, b"stable", "0.3.0", None).0, 200);
+    assert_eq!(s.publish(LINUX, ADMIN, b"pre", "0.3.1-1", None).0, 200);
+    let version = ("X-Crew-Version", "0.3.0");
+    let target = ("X-Crew-Target", "x86_64-unknown-linux-gnu");
+    // Without the header, or with any value but `1`, a stable caller hears of the stable slot only.
+    for extra in [None, Some("0"), Some("true"), Some("yes"), Some("")] {
+        let mut headers = vec![version, target];
+        if let Some(v) = extra {
+            headers.push(("X-Crew-Pre", v));
+        }
+        let (status, who) = s.get("/whoami", PEER, &headers);
+        assert_eq!((status, who.get("update")), (200, None), "{extra:?}: {who}");
+    }
+    // `X-Crew-Pre: 1` counts the pre slot, on every route that carries the notice.
+    let pre = ("X-Crew-Pre", "1");
+    let (_, who) = s.get("/whoami", PEER, &[version, target, pre]);
+    assert_eq!(
+        who["update"],
+        json!({"version": "0.3.1-1", "target_known": true}),
+        "{who}"
+    );
+    let (_, inbox) = s.get("/inbox/wait?timeout=0", PEER, &[version, target, pre]);
+    assert_eq!(inbox["update"]["version"], "0.3.1-1", "{inbox}");
+    let (_, deliveries) = s.get(
+        "/deliveries/wait?timeout=0",
+        PEER,
+        &[version, target, pre, ("X-Crew-Client", "daemon")],
+    );
+    assert_eq!(deliveries["update"]["version"], "0.3.1-1", "{deliveries}");
+    // A newer stable release still wins over an older test build.
+    assert_eq!(s.publish(LINUX, ADMIN, b"stable", "0.3.1", None).0, 200);
+    let (_, who) = s.get("/whoami", PEER, &[version, target, pre]);
+    assert_eq!(
+        who["update"],
+        json!({"version": "0.3.1", "target_known": true}),
+        "{who}"
+    );
+}

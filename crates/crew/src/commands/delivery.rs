@@ -146,8 +146,12 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
         Some(dir) => PathBuf::from(dir),
         None => layout.spool_dir()?,
     };
+    let update = config::update_settings(layout)?;
+    // `[update] pre` asks the server's notice for test builds too (`X-Crew-Pre: 1`), so the daemon
+    // of a stable install hears of them; user and system installs alike run this daemon.
     let client = connect(layout)?
         .labelled("daemon")
+        .wanting_test_builds(update.pre)
         .with_timeout(crate::daemon::HTTP_TIMEOUT);
     let ran = crate::daemon::Daemon {
         client: &client,
@@ -171,7 +175,7 @@ pub(crate) fn daemon(layout: &Layout, args: &[String]) -> Result<()> {
             settings.child
         },
         child_caps: settings.child_caps,
-        update: config::update_settings(layout)?,
+        update,
     }
     .run();
     match ran {
