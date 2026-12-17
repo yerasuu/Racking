@@ -41,6 +41,7 @@ jobs:
         with: { fetch-depth: 0 }
       - run: shellcheck -S warning scripts/*.sh scripts/modes/*.sh scripts/autonomy/*.sh install/install.sh deploy/install.sh deploy/docker/*.sh
       - run: bash -n scripts/release-gate.sh
+      - run: bash -n scripts/prune-prereleases.sh
       - run: bash -n scripts/sign-release.sh
       # The signing helper's dry run needs no key and no minisign: it checks SHA256SUMS and prints the commands.
       - name: sign-release.sh dry run on a fake release

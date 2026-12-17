@@ -1,10 +1,14 @@
 name: Release
 
-# Builds the clients and the unsigned per-target binaries for each stable tag and attaches them to the GitHub release,
-# where install/install.sh and install/install.ps1 download them from.
+# Builds the clients and the unsigned per-target binaries for each stable tag vX.Y.Z and each test build tag vX.Y.Z-N
+# and attaches them to the GitHub release, where install/install.sh and install/install.ps1 download them from.
+# A vX.Y.Z-N tag (made on develop) is published as a GitHub prerelease with the notes of its X.Y.Z, and only the 3
+# newest prereleases are kept (scripts/prune-prereleases.sh).
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-[0-9]+'
 
 permissions:
   contents: write
@@ -146,9 +150,37 @@ jobs:
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
           cd ..
-          gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" \
-            --notes-file "tag-changelog/$GITHUB_REF_NAME.md"
+          # A test build vX.Y.Z-N is a prerelease (never "latest") and shares the notes of its stable X.Y.Z.
+          if [[ $GITHUB_REF_NAME == *-* ]]; then
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --prerelease \
+              --notes-file "tag-changelog/${GITHUB_REF_NAME%-*}.md"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" \
+              --notes-file "tag-changelog/$GITHUB_REF_NAME.md"
+          fi
       # TODO(owner): build provenance (actions/attest-build-provenance) is not wired: its full commit SHA cannot be
       # looked up offline and unpinned actions are not allowed here. Pin it, add `id-token: write` and
       # `attestations: write` to this job's permissions, and attest `dist/*`. Releases are signed offline
       # with minisign instead (docs/signing.md).
+
+  # Only for test builds: keep the 3 newest prereleases by SemVer precedence and delete the older ones with their
+  # tags. The list is limited to prereleases, and the script ignores any tag that is not vX.Y.Z-N.
+  prune:
+    name: keep the 3 newest prereleases
+    if: contains(github.ref_name, '-')
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Delete the older prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --limit 1000 --json tagName,isPrerelease \
+            --jq '.[] | select(.isPrerelease) | .tagName' > prereleases.txt
+          scripts/prune-prereleases.sh < prereleases.txt > delete.txt
+          while read -r tag; do
+            echo "deleting prerelease $tag"
+            gh release delete "$tag" --cleanup-tag --yes
+          done < delete.txt

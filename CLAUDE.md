@@ -54,8 +54,9 @@ an MCP tool is undocumented. A new command or MCP tool therefore needs its table
 ## Versioning
 
 Decision #41. `X.Y.Z` is a stable release, tagged `vX.Y.Z` and pushed; `X.Y.Z-N` (N = 1, 2, ...) is a test build
-before the stable `X.Y.Z`, tagged locally `vX.Y.Z-N` on `develop` itself (no `test/*` branches) and never pushed. `main` only ever
-holds stable releases: it is fast-forwarded to `develop` just for `X.Y.Z`. Precedence is SemVer 2.0.0
+before the stable `X.Y.Z`, tagged `vX.Y.Z-N` on `develop` itself (no `test/*` branches) and pushed: GitHub
+publishes it as a prerelease and the pipeline keeps only the 3 newest (`scripts/prune-prereleases.sh`). `main` only
+ever holds stable releases: it is fast-forwarded to `develop` just for `X.Y.Z`. Precedence is SemVer 2.0.0
 (`X.Y.Z-N < X.Y.Z`); build metadata `+...` is not used. A test build shares the release notes of its `X.Y.Z`:
 the `release.rs` gate and `crewwire-mcp`'s `main.rs` embed `tag-changelog/vMAJOR.MINOR.PATCH.md`. The SemVer
 grammar is parsed twice (server `types::Version`, `crew`'s `update::version`); both test against

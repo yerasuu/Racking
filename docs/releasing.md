@@ -1,6 +1,8 @@
 # Releasing
 
-`X.Y.Z` is tagged `vX.Y.Z` and pushed; `X.Y.Z-N` prereleases are tagged locally and never pushed (decision #41). Prereleases are made on `develop` itself: bump the version in its own commit, tag it `vX.Y.Z-N` on `develop`, build, sign and publish it (`crew update --pre` installs it). `main` is touched only for a stable release, so it holds stable versions only.
+`X.Y.Z` is tagged `vX.Y.Z` on `main` and pushed. `X.Y.Z-N` prereleases (decision #41) are tagged `vX.Y.Z-N` on `develop` itself and are pushed too: bump the version in its own commit, tag it on `develop`, and push `develop` and the tag. GitHub shows each one as a prerelease (never "latest") with the notes of its `X.Y.Z`, and the pipeline keeps only the 3 newest by SemVer precedence, deleting older prereleases and their tags. You still sign and publish the binaries for `crew update --pre` yourself. `main` is touched only for a stable release, so it holds stable versions only.
+
+Test build: steps 2, 3 and 6 below, then `git tag -s vX.Y.Z-N -m vX.Y.Z-N && git push origin develop vX.Y.Z-N` (the notes and `CHANGELOG.md` section of `X.Y.Z` must already exist).
 
 ## Steps (the owner pushes)
 
@@ -17,9 +19,9 @@
 |---|---|---|
 | `ci.yml` | push to `main`/`develop`, pull requests | fmt, clippy, tests, the no-model part of `scripts/modes/run.sh`, shellcheck, the release gate rejecting an unprepared version, `docker build`, and the Windows client build |
 | `audit.yml` | weekly, and when `Cargo.lock` changes | `cargo audit` |
-| `release.yml` | push of a stable tag `vX.Y.Z` | `gate` (`scripts/release-gate.sh` plus fmt, clippy and tests), then the Linux and Windows builds, which check that `crew --version` equals the tag, then a GitHub release with the archives, `SHA256SUMS` and `tag-changelog/vX.Y.Z.md` as notes |
+| `release.yml` | push of a stable tag `vX.Y.Z` or a test build tag `vX.Y.Z-N` | `gate` (`scripts/release-gate.sh` plus fmt, clippy and tests), then the Linux and Windows builds, which check that `crew --version` equals the tag, then a GitHub release with the archives, `SHA256SUMS` and `tag-changelog/vX.Y.Z.md` as notes; for `vX.Y.Z-N` the release is marked prerelease, and a final `prune` job keeps the 3 newest prereleases (`scripts/prune-prereleases.sh`, SemVer order) and deletes the others with their tags |
 
-`scripts/release-gate.sh` refuses a tag that is not annotated, does not match the workspace version or the `Cargo.lock` entries of `crew`, `crewwire-server` and `crewwire-mcp`, has no `tag-changelog/vX.Y.Z.md` or no `CHANGELOG.md` section, or is not on `origin/main`. A failed gate stops the release before anything is built or published.
+`scripts/release-gate.sh` refuses a tag that is not annotated, does not match the workspace version or the `Cargo.lock` entries of `crew`, `crewwire-server` and `crewwire-mcp`, has no `tag-changelog/vX.Y.Z.md` or no `CHANGELOG.md` section, or is not on `origin/main` (a `vX.Y.Z-N` tag uses the notes and changelog section of `X.Y.Z` and must be on `origin/develop` instead). A failed gate stops the release before anything is built or published.
 
 ## Local build
 
