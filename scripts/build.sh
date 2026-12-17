@@ -32,7 +32,9 @@ mkdir -p dist/linux dist/windows
 # Nix-based toolchain links against a /nix/store loader that other machines do not have ("required file not found").
 command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null \
   || { echo "cargo-zigbuild and zig are needed (docs/building-windows.md)" >&2; exit 1; }
-cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 -p crewwire-cli -p crewwire-mcp -p crewwire-server
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 -p crewwire-cli -p crewwire-mcp
+# The server apart: its HTTPS client (rustls) must not be unified into `crew`'s build.
+cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu.2.28 -p crewwire-server
 lin=target/x86_64-unknown-linux-gnu/release
 cp "$lin/crew" "$lin/crewwire-mcp" "$lin/crewwire-server" dist/linux/
 for b in crew crewwire-mcp crewwire-server; do
