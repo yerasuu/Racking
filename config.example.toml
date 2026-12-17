@@ -87,6 +87,14 @@ token = "CHANGE-ME-windows-token"
 # `crew join` is confirmed, and pinned there only if its owner says yes after
 # comparing the key id (docs/signing.md). Never the secret key.
 # public_key = "RWQ...PASTE-THE-KEY-LINE-OF-crewwire.pub..."
+# Sync the releases published on GitHub instead of (or besides) `crew publish`
+# (decision #167): every sync_minutes (default 10, at least 5) the server reads
+# the repository's releases over HTTPS and stores the newest stable release and
+# the 3 newest test builds X.Y.Z-N, each binary only once its .minisig is on the
+# release (scripts/sign-release.sh --upload) and it matches SHA256SUMS. Without
+# github_repo the server never connects to GitHub. See docs/updating.md.
+# github_repo = "OWNER/REPOSITORY"
+# sync_minutes = 10
 
 # Deadlines after which a job is marked overdue (defaults shown, 1 to 2592000 s).
 # The sender sees it in GET /overdue (`crew overdue`) and may close it (`crew

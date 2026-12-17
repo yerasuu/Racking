@@ -60,6 +60,17 @@ crew agents          # who is online
 crew send windows "ping" --body "reply with crew result"    # from main
 ```
 
+For `crew update` the server can take the signed releases straight from GitHub: add to its config (on the Pi)
+
+```toml
+[updates]
+signed_only = true
+github_repo = "yerasuu/crewwire"
+# sync_minutes = 10   # default; at least 5
+```
+
+and restart it. It then needs outbound HTTPS to `api.github.com`, `github.com` and `*.githubusercontent.com` (the `DOCKER-USER` rule limits the inbound port only), and stores a release once the owner has uploaded its signatures ([updating.md](updating.md#syncing-releases-from-github)). Without these keys nothing changes: binaries come from `crew publish`.
+
 A worker starts in mode `auto` (nothing to confirm; protected files and `sudo` stay refused). `crew mode` shows it; `crew mode set off` is the emergency stop. Unattended checks: [modes-test.md](modes-test.md).
 
 ## What was not run

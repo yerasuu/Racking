@@ -46,13 +46,22 @@ struct RawConfig {
     updates: RawUpdates,
 }
 
-/// `[updates]` as written; `public_key` is checked into `Config::update_key`.
+/// `[updates]` as written; `public_key` is checked into `Config::update_key`, `github_repo` and
+/// `sync_minutes` into `Config::github_sync`.
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 struct RawUpdates {
     signed_only: bool,
     public_key: Option<String>,
+    github_repo: Option<String>,
+    sync_minutes: Option<u64>,
 }
+
+/// `[updates] sync_minutes` when the config sets none.
+const DEFAULT_SYNC_MINUTES: u64 = 10;
+/// The shortest and longest `sync_minutes`: GitHub allows 60 unauthenticated API calls an hour per
+/// address, and a day is the most a release should wait to reach the LAN.
+const SYNC_MINUTES_RANGE: std::ops::RangeInclusive<u64> = 5..=1440;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +112,49 @@ pub struct Config {
     /// `[updates] public_key`: the owner's minisign public key, offered to a joiner once its link is
     /// confirmed (decision #153). `None` when the config sets none.
     pub update_key: Option<UpdateKey>,
+    /// `[updates] github_repo` and `sync_minutes`: sync the releases published on GitHub into the
+    /// dist slots (decision #167). `None` (no `github_repo`) starts no thread and opens no connection.
+    pub github_sync: Option<GithubSync>,
+}
+
+/// What `[updates] github_repo` and `sync_minutes` ask for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubSync {
+    pub repo: GithubRepo,
+    /// The time between two sync cycles.
+    pub every: Duration,
+}
+
+/// `owner/name` of a GitHub repository, checked so it can only name a repository under
+/// `/repos/` of the API: one `/`, letters, digits, `_`, `.` and `-`, and no `.` or `..` part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubRepo(String);
+
+impl GithubRepo {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::str::FromStr for GithubRepo {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let part_ok = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 100
+                && p != "."
+                && p != ".."
+                && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        };
+        match s.split_once('/') {
+            Some((owner, name)) if part_ok(owner) && part_ok(name) => Ok(Self(s.to_owned())),
+            _ => Err(format!(
+                "`{}` is not owner/name of a GitHub repository (letters, digits, `_`, `.`, `-`)",
+                s.chars().take(80).collect::<String>()
+            )),
+        }
+    }
 }
 
 /// `[updates]`: what the server accepts as a `crew` binary to publish.
@@ -352,6 +404,27 @@ impl Config {
             .map(UpdateKey::parse)
             .transpose()
             .map_err(|e| format!("updates: public_key is {e}; paste the owner's .pub file (or its key line)"))?;
+        let github_sync = match raw.updates.github_repo.as_deref() {
+            Some(repo) => {
+                let repo: GithubRepo = repo.parse().map_err(|e| format!("updates: github_repo {e}"))?;
+                let minutes = raw.updates.sync_minutes.unwrap_or(DEFAULT_SYNC_MINUTES);
+                if !SYNC_MINUTES_RANGE.contains(&minutes) {
+                    return Err(format!(
+                        "updates: sync_minutes must be {} to {}",
+                        SYNC_MINUTES_RANGE.start(),
+                        SYNC_MINUTES_RANGE.end()
+                    ));
+                }
+                Some(GithubSync {
+                    repo,
+                    every: Duration::from_secs(minutes * 60),
+                })
+            }
+            None if raw.updates.sync_minutes.is_some() => {
+                return Err("updates: sync_minutes needs github_repo, the repository to sync from".to_owned());
+            }
+            None => None,
+        };
         let explicit = match &raw.permissions {
             Some(p) => send_lists(&p.send)?,
             None => BTreeMap::new(),
@@ -372,6 +445,7 @@ impl Config {
                 signed_only: raw.updates.signed_only,
             },
             update_key,
+            github_sync,
         })
     }
 }
@@ -648,6 +722,40 @@ mod tests {
         }
         let bad = cfg(&format!("{agents}[updates]\npublic_key = \"RWQ-not-a-key\"\n"));
         assert!(bad.is_err_and(|e| e.contains("public_key") && e.contains("not a minisign public key")));
+    }
+
+    #[test]
+    fn updates_github_sync_is_optional_and_checked() {
+        let agents = format!("[agents.a]\ntoken = \"{T1}\"\n[agents.b]\ntoken = \"{T2}\"\n");
+        assert_eq!(cfg(&agents).expect("config").github_sync, None, "off by default");
+        let with = |keys: &str| cfg(&format!("{agents}[updates]\n{keys}"));
+        let sync = with("github_repo = \"yerasuu/crewwire\"\n")
+            .expect("config")
+            .github_sync
+            .expect("sync");
+        assert_eq!(
+            (sync.repo.as_str(), sync.every),
+            ("yerasuu/crewwire", Duration::from_secs(600))
+        );
+        let sync = with("github_repo = \"a-b/c_d.e\"\nsync_minutes = 5\n")
+            .expect("config")
+            .github_sync
+            .expect("sync");
+        assert_eq!(sync.every, Duration::from_secs(300));
+        for bad in [
+            "github_repo = \"crewwire\"\n",
+            "github_repo = \"a/b/c\"\n",
+            "github_repo = \"../x\"\n",
+            "github_repo = \"a/..\"\n",
+            "github_repo = \"a/b?x=1\"\n",
+            "github_repo = \"a /b\"\n",
+            "github_repo = \"/b\"\n",
+            "github_repo = \"a/b\"\nsync_minutes = 4\n",
+            "github_repo = \"a/b\"\nsync_minutes = 1441\n",
+            "sync_minutes = 10\n",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

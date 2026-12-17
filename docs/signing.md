@@ -51,9 +51,19 @@ Options: `--dir DIR` (default `./release-X.Y.Z`), `--key FILE` (default `~/.mini
 
 Note what the checksum step proves: that the files you downloaded are the ones the release holds. It does not prove CI built them from the tagged source. Build provenance attestation is not wired yet (a TODO in `release.yml`: it needs a pinned action). For a stronger check, rebuild one binary with `scripts/build.sh` and compare hashes, which is only reproducible on the same toolchain.
 
-## 6. Publish to the server
+## 6. Upload the signatures (the server syncs from GitHub)
 
-The script prints one command per `crew` and `crewwire-mcp` binary; the server distributes both, each on its own (task #138), so `crewwire-mcp` goes with `--program crewwire-mcp`:
+When the server has `[updates] github_repo` set (decision #167, [updating.md](updating.md)), upload the signatures to the GitHub release and let the server fetch the rest:
+
+```sh
+scripts/sign-release.sh X.Y.Z --pub crewwire.pub --upload
+```
+
+After signing and verifying everything it runs `gh release upload vX.Y.Z FILE.minisig FILE.legacy.minisig ... --clobber` (`gh` must be logged in with write access to the repository; `--dry-run` prints the command). The flow is then: CI builds and creates the release, you download, sign and `--upload`, and within `sync_minutes` the server downloads each binary whose `.minisig` is on the release, checks it against `SHA256SUMS` and stores it with its signature, exactly as `crew publish --sig` would. A binary without its signature on the release is skipped and tried again next cycle, so nothing unsigned is ever offered; the server only checks the signature's shape, the clients verify it against the pinned key.
+
+## 6b. Publish to the server by hand (fallback)
+
+For a server without `github_repo`, or to publish at once, the script prints one command per `crew` and `crewwire-mcp` binary; the server distributes both, each on its own (task #138), so `crewwire-mcp` goes with `--program crewwire-mcp`:
 
 ```sh
 crew publish --target x86_64-unknown-linux-gnu --sig release-X.Y.Z/crew-x86_64-unknown-linux-gnu.minisig release-X.Y.Z/crew-x86_64-unknown-linux-gnu

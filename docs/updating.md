@@ -21,7 +21,7 @@ crew update             # crew updated 0.1.0 -> 0.2.0, then crewwire-mcp updated
 crew --version
 ```
 
-Versions are `X.Y.Z` for stable releases and `X.Y.Z-N` for test builds of the coming `X.Y.Z`, ordered by [SemVer](https://semver.org/spec/v2.0.0.html) precedence (`0.1.4-1 < 0.1.4-2 < 0.1.4`). The server keeps one of each per platform and `crew publish` puts a binary in the slot its version names, so publishing a test build never replaces the stable release. `crew update` installs stable releases only; `crew update --pre` takes the newer of the two (`crew update --check --pre` prints one line per channel). A machine on `0.1.4-1` moves to `0.1.4` with a plain `crew update` once it is published.
+Versions are `X.Y.Z` for stable releases and `X.Y.Z-N` for test builds of the coming `X.Y.Z`, ordered by [SemVer](https://semver.org/spec/v2.0.0.html) precedence (`0.1.4-1 < 0.1.4-2 < 0.1.4`). The server serves one of each per platform and `crew publish` puts a binary in the slot its version names, so publishing a test build never replaces the stable release. `crew update` installs stable releases only; `crew update --pre` takes the newer of the two (`crew update --check --pre` prints one line per channel). A machine on `0.1.4-1` moves to `0.1.4` with a plain `crew update` once it is published.
 
 `crew update` installs only a newer version, checks the size and SHA-256 from the server's manifest and, with the owner's key pinned, the owner's signature (below), and runs the new binary with `--version` before it replaces itself; if anything fails it keeps the current binary and says why. On Windows the previous binary is left as `crew.old` next to `crew.exe` and removed by the next update.
 
@@ -84,6 +84,25 @@ signed_only = true
 Then a publish without `--sig` gets `400`, for both programs, and the manifest lists (and the server serves) only signed binaries, so an unsigned binary published earlier disappears from it until it is published again with a signature. It is off by default so existing setups keep working. Clients see it as `signed_only` in the manifest and refuse to update without a pinned key.
 
 Every publish (with its result, signed or not) and every download (agent, program, target, version) is written to the audit log (`crew admin audit`), e.g. `crewwire-mcp x86_64-unknown-linux-gnu 0.2.0 signed`.
+
+## Syncing releases from GitHub
+
+Instead of publishing every binary with `crew publish`, the server can fetch the signed ones from the GitHub releases itself (decision #167):
+
+```toml
+[updates]
+signed_only = true
+github_repo = "OWNER/REPOSITORY"   # letters, digits, `_`, `.`, `-`; one `/`
+sync_minutes = 10                  # default 10, 5 to 1440
+```
+
+The flow is then: CI builds and creates the GitHub release (a prerelease for `vX.Y.Z-N`), the owner downloads it, signs it offline and uploads the signatures with `scripts/sign-release.sh X.Y.Z --upload` ([signing.md](signing.md)), and within `sync_minutes` the server picks it up. Each cycle, one at a time on a thread of its own:
+
+- reads `https://api.github.com/repos/OWNER/REPOSITORY/releases?per_page=30` (no token, `User-Agent: crewwire-server`), and takes the newest stable release (`vX.Y.Z`, not a prerelease) and the 3 newest test builds (`vX.Y.Z-N`, marked prerelease), newest by SemVer precedence, never by date; drafts and other tags are ignored;
+- for every target and for `crew` and `crewwire-mcp`, downloads `crew-TARGET[.exe]` (or `crewwire-mcp-...`) only when the slot is empty or holds an older version, and only when its `FILE.minisig` is on the release: a binary without it is skipped and tried again next cycle, so the server never offers an unsigned build it synced. The same binary goes to the old names' slots (`rack`, `racking-mcp`) with `FILE.legacy.minisig` (see "The rename from rack to crew");
+- checks each binary against the release's `SHA256SUMS` (a binary that does not match, or is not listed, is not stored) and stores it with its signature through the same code as `crew publish`, so `signed_only`, the manifest and the downloads are unchanged.
+
+It never replaces a stored version by an older or equal one, so a binary published by hand with a newer version stays, and it never removes one but by the pre slot's retention: the slot serves the newest test build and keeps the 2 it replaced under `older/VERSION/` next to it, for a rollback by hand (republish that file with `crew publish`). Downloads come only from `github.com`, `objects.githubusercontent.com` and `release-assets.githubusercontent.com` over HTTPS, redirects included, each binary at most 32 MiB. Each cycle is logged (`crewwire::github`: what it found, what it stored, why it skipped); a failed cycle waits longer before the next, up to 8 times `sync_minutes`, and a failed asset never stops the others. GitHub allows 60 API calls per hour without a token; a cycle makes one. Without `github_repo` the server opens no connection at all. `crew publish` keeps working beside it, as the fallback.
 
 ## Automatic updates
 

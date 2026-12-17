@@ -16,6 +16,9 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 sha2 = "0.10"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+# Fetches the releases published on GitHub (`[updates] github_repo`, decision #167) over HTTPS: rustls with
+# the ring provider and the webpki-roots CA bundle, so the server needs no system TLS library nor CA store.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4.5"

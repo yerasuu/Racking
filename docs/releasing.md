@@ -1,6 +1,6 @@
 # Releasing
 
-`X.Y.Z` is tagged `vX.Y.Z` on `main` and pushed. `X.Y.Z-N` prereleases (decision #41) are tagged `vX.Y.Z-N` on `develop` itself and are pushed too: bump the version in its own commit, tag it on `develop`, and push `develop` and the tag. GitHub shows each one as a prerelease (never "latest") with the notes of its `X.Y.Z`, and the pipeline keeps only the 3 newest by SemVer precedence, deleting older prereleases and their tags. You still sign and publish the binaries for `crew update --pre` yourself. `main` is touched only for a stable release, so it holds stable versions only.
+`X.Y.Z` is tagged `vX.Y.Z` on `main` and pushed. `X.Y.Z-N` prereleases (decision #41) are tagged `vX.Y.Z-N` on `develop` itself and are pushed too: bump the version in its own commit, tag it on `develop`, and push `develop` and the tag. GitHub shows each one as a prerelease (never "latest") with the notes of its `X.Y.Z`, and the pipeline keeps only the 3 newest by SemVer precedence, deleting older prereleases and their tags. You still sign the binaries for `crew update --pre` yourself: `scripts/sign-release.sh X.Y.Z-N --upload` puts the signatures on the GitHub prerelease, and a server with `[updates] github_repo` takes them within `sync_minutes` (or publish them with `--publish`). `main` is touched only for a stable release, so it holds stable versions only.
 
 Test build: steps 2, 3 and 6 below, then `git tag -s vX.Y.Z-N -m vX.Y.Z-N && git push origin develop vX.Y.Z-N` (the notes and `CHANGELOG.md` section of `X.Y.Z` must already exist).
 
@@ -29,7 +29,7 @@ Test build: steps 2, 3 and 6 below, then `git tag -s vX.Y.Z-N -m vX.Y.Z-N && git
 
 ## Not automated
 
-- The server image is not published to a registry; `docs/deploy.md` builds it on the host. The server binary reaches clients through `crew publish` (`docs/updating.md`).
-- Signing: the tag is signed by you; the pipeline checks that it is annotated, not the signature. The binaries CI attaches are unsigned: sign them offline with minisign and publish them as described in [signing.md](signing.md).
+- The server image is not published to a registry; `docs/deploy.md` builds it on the host. The `crew` and `crewwire-mcp` binaries reach clients through the server: it syncs the signed ones from the GitHub release when `[updates] github_repo` is set, or takes them from `crew publish` (`docs/updating.md`).
+- Signing: the tag is signed by you; the pipeline checks that it is annotated, not the signature. The binaries CI attaches are unsigned: sign them offline with minisign and upload the signatures to the release (`scripts/sign-release.sh X.Y.Z --upload`), or publish them, as described in [signing.md](signing.md).
 - The live part of the modes harness (real Claude Code sessions) costs money and needs a login, so CI does not run it; run `scripts/modes/run.sh` by hand before a release that touches the policy or the hook.
 - Nothing here was run on GitHub yet: the workflows were validated as YAML and the gate script against local tags only.

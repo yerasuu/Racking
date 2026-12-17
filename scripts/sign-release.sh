@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Sign the binaries of a downloaded release offline with minisign (decision #128, docs/signing.md).
 #
-#   scripts/sign-release.sh VERSION [--dir DIR] [--key FILE] [--pub FILE] [--dry-run] [--publish]
+#   scripts/sign-release.sh VERSION [--dir DIR] [--key FILE] [--pub FILE] [--dry-run] [--upload] [--publish]
 #
 # VERSION      X.Y.Z, or a test build X.Y.Z-N (published in the pre slot); a leading v is accepted
 # --dir DIR    the downloaded release assets (default ./release-VERSION; `gh release download vX.Y.Z -D DIR`)
 # --key FILE   minisign secret key (default ~/.minisign/crewwire.key, or the older ~/.minisign/racking.key when only
 #              that one exists); the password is asked once, see below
 # --pub FILE   minisign public key to verify each signature against (default ./crewwire.pub, or ./racking.pub)
-# --dry-run    check SHA256SUMS and print what would be signed and published; sign nothing, run nothing
-# --publish    after signing and verifying everything, run each `crew publish` (stops on the first failure)
+# --dry-run    check SHA256SUMS and print what would be signed, uploaded and published; sign nothing, run nothing
+# --upload     after signing and verifying everything, upload the .minisig and .legacy.minisig files to the
+#              GitHub release vVERSION (`gh release upload vVERSION FILES --clobber`); a server with
+#              `[updates] github_repo` picks the signed binaries up within its sync_minutes (decision #167)
+# --publish    after signing and verifying everything, run each `crew publish` (stops on the first failure); the
+#              fallback for a server that does not sync from GitHub. --upload and --publish may go together.
 # Steps: SHA256SUMS is verified first (any mismatch aborts), every binary NAME-TARGET[.exe] is signed to
 # FILE.minisig, every signature is verified, then the `crew publish --target T --sig FILE.minisig FILE` commands
 # are printed (`--program crewwire-mcp` added for crewwire-mcp-TARGET[.exe]). Archives (.tar.gz, .zip) are not signed. The script never reads or prints the key password: minisign asks for it once and the script signs with a temporary unencrypted copy of the key in RAM ($XDG_RUNTIME_DIR or /dev/shm), shredded on exit.
@@ -30,6 +34,7 @@ pub="./crewwire.pub"
 [ -e "$pub" ] || [ ! -e ./racking.pub ] || pub="./racking.pub"
 dry=0
 publish=0
+upload=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h | --help) usage; exit 0 ;;
@@ -38,6 +43,7 @@ while [ $# -gt 0 ]; do
     --pub) [ $# -ge 2 ] || die "--pub needs a value"; pub=$2; shift ;;
     --dry-run) dry=1 ;;
     --publish) publish=1 ;;
+    --upload) upload=1 ;;
     -*) echo "sign-release: unknown option: $1" >&2; usage >&2; exit 2 ;;
     *) [ -z "$version" ] || die "one VERSION only"; version=$1 ;;
   esac
@@ -48,6 +54,7 @@ version=${version#v}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || die "VERSION must be X.Y.Z or a test build X.Y.Z-N, got '$version'"
 [ -n "$dir" ] || dir="./release-$version"
 [ "$dry" = 0 ] || [ "$publish" = 0 ] || die "--dry-run and --publish exclude each other"
+[ "$dry" = 0 ] || [ "$upload" = 0 ] || die "--dry-run and --upload exclude each other"
 
 [ -d "$dir" ] || die "$dir is not a directory (gh release download v$version -D $dir)"
 [ -f "$dir/SHA256SUMS" ] || die "$dir/SHA256SUMS is missing"
@@ -112,6 +119,12 @@ if [ "$dry" = 1 ]; then
     echo "crew publish --target $t --version $version --program ${old_of[$f]} --sig $dir/$f.legacy.minisig $dir/$f"
   done
   not_published
+  sigs=()
+  for f in "${files[@]}"; do
+    sigs+=("$dir/$f.minisig")
+    [ -z "${flag_of[$f]+set}" ] || sigs+=("$dir/$f.legacy.minisig")
+  done
+  echo "gh release upload v$version ${sigs[*]} --clobber"
   exit 0
 fi
 
@@ -148,6 +161,22 @@ for f in "${files[@]}"; do
     minisign -Vm "$dir/$f" -p "$pub" -x "$dir/$sig" || die "signature $sig does not verify against $pub"
   done
 done
+
+# The signatures for the GitHub release: every .minisig written above, legacy ones included.
+sigs=()
+for f in "${files[@]}"; do
+  sigs+=("$dir/$f.minisig")
+  [ -z "${old_of[$f]+set}" ] || sigs+=("$dir/$f.legacy.minisig")
+done
+if [ "$upload" = 1 ]; then
+  command -v gh >/dev/null || die "gh is not installed (needed by --upload)"
+  echo "== uploading the signatures to the GitHub release v$version"
+  echo "+ gh release upload v$version ${sigs[*]} --clobber"
+  gh release upload "v$version" "${sigs[@]}" --clobber || die "gh release upload failed"
+else
+  echo "== upload the signatures with (not run; add --upload to run it)"
+  echo "gh release upload v$version ${sigs[*]} --clobber"
+fi
 
 cmds=()
 for f in "${publishable[@]}"; do

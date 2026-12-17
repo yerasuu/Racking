@@ -19,7 +19,11 @@
 //! next to the binary and shown in the manifest; the service checks its shape
 //! only and never verifies it. With `[updates] signed_only` an unsigned
 //! publish is refused and unsigned binaries are neither listed nor served.
-//! The only order the service applies is for the update notice (`notice`).
+//! The only order the service applies is for the update notice (`notice`) and for the
+//! older test builds the pre slot keeps (decision #167): a pre publish moves the build it
+//! replaces to `older/<version>/` beside it, with its meta, and keeps the `PRE_KEPT - 1`
+//! newest there by precedence, so the owner can roll back by hand; the manifest still shows
+//! the slot's own build only. The GitHub sync (`github`) publishes through `publish` too.
 
 use std::cmp::Ordering as Precedence;
 use std::fs::{self, File};
@@ -38,6 +42,10 @@ use crate::store::{Download, limits, receive_file};
 use crate::types::{Minisig, Program, Sha256Hex, Target, Version};
 
 const META: &str = "meta.json";
+/// The folder of a pre slot that keeps the test builds it held before, one folder per version.
+const OLDER: &str = "older";
+/// Test builds a pre slot keeps per program and target: the one it serves and the older ones.
+pub const PRE_KEPT: usize = 3;
 
 #[derive(Clone, Copy)]
 pub enum Slot {
@@ -266,6 +274,9 @@ impl Dist {
             let text = serde_json::to_vec(&meta).map_err(|e| ApiError::internal("encode the dist meta", &e))?;
             fs::write(&tmp_meta, text).map_err(|e| ApiError::internal("write the dist meta", &e))?;
             let _write = self.lock.write().unwrap_or_else(PoisonError::into_inner);
+            if let Slot::Pre = slot {
+                self.keep_older(program, &dir, target, version);
+            }
             fs::rename(&tmp, dir.join(program.file_name(target)))
                 .map_err(|e| ApiError::internal("store the published binary", &e))?;
             // A crash between the two renames leaves a meta whose sha256 no longer matches the
@@ -293,6 +304,55 @@ impl Dist {
             }
         }
         result
+    }
+
+    /// The version stored in `program`'s `slot` for `target`, signed or not, for the GitHub sync,
+    /// which never replaces it by an older or equal one. `None` while the slot is empty or its meta
+    /// holds a version that no longer parses.
+    pub fn stored_version(&self, program: Program, slot: Slot, target: Target) -> ApiResult<Option<Version>> {
+        let _read = self.lock.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(self.meta(program, slot, target)?.and_then(|m| m.version.parse().ok()))
+    }
+
+    /// Before a pre publish of `incoming` replaces the build in `dir`: moves that build and its
+    /// meta to `older/<its version>/` and prunes `older` to the `PRE_KEPT - 1` newest. Called under
+    /// the write lock. A failure here costs the rollback copy only, never the publish, so it is
+    /// logged and the publish goes on.
+    fn keep_older(&self, program: Program, dir: &Path, target: Target, incoming: &Version) {
+        let older = dir.join(OLDER);
+        let file = program.file_name(target);
+        let current = match self.meta(program, Slot::Pre, target) {
+            Ok(meta) => meta.and_then(|m| m.version.parse::<Version>().ok()),
+            Err(e) => {
+                tracing::warn!(target: "crewwire::dist", %program, %target, error = %e.message, "cannot read the pre slot's meta; its build is not kept");
+                None
+            }
+        };
+        // The incoming version becomes the slot's own: a copy of it under `older` would be a duplicate.
+        remove_dir_logged(&older.join(incoming.as_str()));
+        if let Some(current) = current.filter(|c| c.as_str() != incoming.as_str()) {
+            // The text passed `Version::from_str`: one path component, never `.` nor `..`.
+            let keep = older.join(current.as_str());
+            let moved = fs::create_dir_all(&keep)
+                .and_then(|()| fs::rename(dir.join(file), keep.join(file)))
+                .and_then(|()| fs::rename(dir.join(META), keep.join(META)));
+            if let Err(e) = moved {
+                tracing::warn!(target: "crewwire::dist", %program, %target, version = current.as_str(), error = %e, "could not keep the replaced test build");
+            }
+        }
+        let Ok(entries) = fs::read_dir(&older) else {
+            return;
+        };
+        // Only folders whose name is a version: anything else under `older` is left alone.
+        let mut kept: Vec<(Version, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter_map(|e| Some((e.file_name().to_str()?.parse::<Version>().ok()?, e.path())))
+            .collect();
+        kept.sort_by(|(a, _), (b, _)| b.precedence(a));
+        for (version, path) in kept.into_iter().skip(PRE_KEPT - 1) {
+            tracing::info!(target: "crewwire::dist", %program, %target, version = version.as_str(), "pruned an old test build");
+            remove_dir_logged(&path);
+        }
     }
 
     /// `dist/<target>` predates the slots and stays the stable one of `rack`, and
@@ -326,6 +386,14 @@ impl Dist {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(ApiError::internal("read the dist meta", &e)),
         }
+    }
+}
+
+fn remove_dir_logged(path: &Path) {
+    if let Err(e) = fs::remove_dir_all(path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(target: "crewwire::dist", path = %path.display(), error = %e, "could not remove an old test build");
     }
 }
 
@@ -502,7 +570,13 @@ mod tests {
         assert_eq!(m["prerelease"]["version"], "0.1.4-2");
         assert_eq!(read(&dist, Slot::Stable, linux), b"stable");
         assert_eq!(read(&dist, Slot::Pre, linux), b"test2");
-        assert_eq!(files_in(&dir.0.join("dist/pre/x86_64-unknown-linux-gnu")), 2);
+        let pre_dir = dir.0.join("dist/pre/x86_64-unknown-linux-gnu");
+        assert_eq!(files_in(&pre_dir), 3, "the binary, its meta and `older`");
+        assert_eq!(
+            fs::read(pre_dir.join("older/0.1.4-1/rack")).ok(),
+            Some(b"test1".to_vec()),
+            "the replaced test build is kept for a rollback"
+        );
 
         // A stable publish leaves the pre slot as it was; clients skip it once it is older.
         dist.publish(
@@ -524,6 +598,68 @@ mod tests {
                 .map(|e| e.code),
             Some(Code::NotFound)
         );
+    }
+
+    #[test]
+    fn the_pre_slot_keeps_the_three_newest_test_builds() {
+        let dir = TempDir::new("keep3");
+        let dist = Dist::open(&dir.0, Updates::default()).expect("open");
+        let linux = Target::LinuxX86_64;
+        let publish = |v: &str| {
+            dist.publish(
+                Program::Crew,
+                linux,
+                &version(v),
+                None,
+                &mut v.as_bytes(),
+                &sha(v.as_bytes()),
+            )
+            .unwrap_or_else(|e| panic!("{v}: {}", e.message));
+        };
+        let older = dir.0.join("dist/crew/pre/x86_64-unknown-linux-gnu/older");
+        let kept = || {
+            let mut names: Vec<String> = fs::read_dir(&older)
+                .map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        // Published out of order: the order that counts is precedence, so 0.3.3-10 beats 0.3.3-9.
+        for v in ["0.3.3-9", "0.3.3-2", "0.3.3-10", "0.3.3-3"] {
+            publish(v);
+        }
+        assert_eq!(
+            dist.stored_version(Program::Crew, Slot::Pre, linux)
+                .ok()
+                .flatten()
+                .map(|v| v.as_str().to_owned()),
+            Some("0.3.3-3".to_owned())
+        );
+        assert_eq!(
+            kept(),
+            ["0.3.3-10", "0.3.3-9"],
+            "two older ones beside the slot's own, 0.3.3-2 pruned"
+        );
+        assert_eq!(fs::read(older.join("0.3.3-10/crew")).ok(), Some(b"0.3.3-10".to_vec()));
+        let meta: Meta =
+            serde_json::from_slice(&fs::read(older.join("0.3.3-10/meta.json")).expect("meta")).expect("json");
+        assert_eq!(meta.version, "0.3.3-10");
+        // Republishing a kept version makes it the slot's own and drops its copy.
+        publish("0.3.3-10");
+        assert_eq!(kept(), ["0.3.3-3", "0.3.3-9"]);
+        // The same version again replaces the slot only.
+        publish("0.3.3-10");
+        assert_eq!(kept(), ["0.3.3-3", "0.3.3-9"]);
+        let m = dist.manifest().expect("manifest");
+        assert_eq!(
+            m["programs"]["crew"]["prerelease"]["version"], "0.3.3-10",
+            "the manifest keeps its shape"
+        );
+        assert_eq!(m["programs"]["crew"]["prerelease"].as_object().map(Map::len), Some(2));
+        // The stable slot keeps nothing older.
+        publish("0.3.2");
+        publish("0.3.3");
+        assert!(!dir.0.join("dist/crew/x86_64-unknown-linux-gnu/older").exists());
     }
 
     #[test]

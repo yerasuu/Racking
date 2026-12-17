@@ -18,6 +18,7 @@ mod validate;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -65,7 +66,7 @@ const JSON_REQUEST_BYTES: u64 = (limits::REPORT_BYTES * 6 + 64 * 1024) as u64;
 /// Shared state of the running service.
 pub struct App {
     pub store: Store,
-    dist: Dist,
+    dist: Arc<Dist>,
     registry: Registry,
     send_rules: SendRules,
     presence: Presence,
@@ -87,7 +88,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: &Config, store: Store, dist: Dist, clock: Clock) -> Result<Self, String> {
+    pub fn new(config: &Config, store: Store, dist: Arc<Dist>, clock: Clock) -> Result<Self, String> {
         let registry = Registry::new(config, store.managed_agents()?)?;
         let send_rules = SendRules::new(config.send_rules.enforced(), config.send_rules.explicit().clone());
         let names = registry.names();

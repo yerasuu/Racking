@@ -173,7 +173,7 @@ tested on Linux; Windows and macOS have the user mode and the clients only.
 | [docs/deploy.md](docs/deploy.md) | The server in Docker, or as a systemd user service on Linux or a Raspberry Pi. |
 | [docs/install-modes.md](docs/install-modes.md) | The user and system install modes: files, guarantees, verify, uninstall, revoking `full`. |
 | [docs/mcp.md](docs/mcp.md) | The MCP adapter. |
-| [docs/updating.md](docs/updating.md) | `crew update`, `crew publish` and release channels. |
+| [docs/updating.md](docs/updating.md) | `crew update`, `crew publish`, the GitHub release sync (`[updates] github_repo`) and release channels. |
 | [docs/releasing.md](docs/releasing.md), [docs/signing.md](docs/signing.md) | Cutting a release and signing its binaries offline. |
 | [docs/hooks/](docs/hooks/) | Opt-in Claude Code hooks that wake an idle session. |
 | [docs/modes-test.md](docs/modes-test.md), [docs/autonomy-test.md](docs/autonomy-test.md) | The end-to-end tests of worker modes and autonomy against real Claude Code sessions. |

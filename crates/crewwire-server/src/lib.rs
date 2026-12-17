@@ -8,6 +8,7 @@ mod clock;
 pub mod config;
 mod dist;
 mod error;
+mod github;
 mod invite;
 mod net;
 mod pairing;
@@ -21,6 +22,7 @@ mod types;
 mod update_key;
 
 use std::net::SocketAddr;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,6 +30,7 @@ use std::time::{Duration, Instant};
 pub use api::guide;
 pub use clock::Clock;
 pub use config::Config;
+pub use github::Source as GithubSource;
 pub use pairing::{Bootstrap, Redeemed, Waited};
 
 /// A started server. Dropping it leaves the server running; call `stop` or
@@ -38,6 +41,8 @@ pub struct Running {
     addr: SocketAddr,
     grace: Duration,
     acceptor: JoinHandle<()>,
+    /// Stops the GitHub release sync, when `[updates] github_repo` started one.
+    sync_stop: Option<Sender<()>>,
 }
 
 /// Starts a shutdown from another thread, such as the one that waits for signals.
@@ -46,6 +51,7 @@ pub struct Running {
 pub struct Shutdown {
     server: Weak<tiny_http::Server>,
     app: Arc<api::App>,
+    sync_stop: Option<Sender<()>>,
 }
 
 impl Shutdown {
@@ -54,6 +60,10 @@ impl Shutdown {
     pub fn begin(&self) {
         tracing::info!(target: "crewwire::server", "shutting down: no new requests, long polls answer now");
         self.app.close();
+        if let Some(stop) = &self.sync_stop {
+            // An error means the sync thread is gone already.
+            let _ = stop.send(());
+        }
         if let Some(server) = self.server.upgrade() {
             server.unblock();
         }
@@ -80,6 +90,7 @@ impl Running {
         Shutdown {
             server: Arc::downgrade(&self.server),
             app: Arc::clone(&self.app),
+            sync_stop: self.sync_stop.clone(),
         }
     }
 
@@ -100,9 +111,13 @@ impl Running {
             app,
             grace,
             acceptor,
+            sync_stop,
             ..
         } = self;
         Self::join(acceptor);
+        if let Some(stop) = sync_stop {
+            let _ = stop.send(());
+        }
         // Again, in case the listener died on its own and nobody called `begin`.
         app.close();
         // Dropping the last strong reference closes the listening socket and stops
@@ -164,13 +179,23 @@ pub fn start(config: &Config) -> Result<Running, String> {
 ///
 /// As `start`.
 pub fn start_with_clock(config: &Config, clock: Clock) -> Result<Running, String> {
+    start_with_source(config, clock, GithubSource::github())
+}
+
+/// Like `start_with_clock`, with the GitHub release sync (`[updates] github_repo`) reading from
+/// `source` instead of GitHub; tests pass a fake on loopback.
+///
+/// # Errors
+///
+/// As `start`.
+pub fn start_with_source(config: &Config, clock: Clock, source: GithubSource) -> Result<Running, String> {
     let store = store::Store::open(&config.data_dir)?
         .with_open_task_limit(config.limits.open_tasks_per_pair)
         .with_open_job_limit(config.limits.open_jobs_per_sender)
         .with_upload_rules(store::UploadRules::new(&config.limits, &config.quota))
         .with_receipts(clock.clone(), config.delivery.into());
-    let dist = dist::Dist::open(&config.data_dir, config.updates)?;
-    let app = Arc::new(api::App::new(config, store, dist, clock)?);
+    let dist = Arc::new(dist::Dist::open(&config.data_dir, config.updates)?);
+    let app = Arc::new(api::App::new(config, store, Arc::clone(&dist), clock)?);
     if config.public_bind {
         tracing::warn!(
             target: "crewwire::server",
@@ -193,12 +218,19 @@ pub fn start_with_clock(config: &Config, clock: Clock) -> Result<Running, String
             .spawn(move || accept_loop(&server, &app))
             .map_err(|e| format!("cannot start the acceptor thread: {e}"))?
     };
+    // After the listener, so a server that cannot bind never reaches out to GitHub.
+    let sync_stop = config
+        .github_sync
+        .as_ref()
+        .map(|sync| github::spawn(sync, source, dist))
+        .transpose()?;
     Ok(Running {
         server,
         app,
         addr,
         grace: config.shutdown_grace,
         acceptor,
+        sync_stop,
     })
 }
 
