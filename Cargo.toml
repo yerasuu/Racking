@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/crewwire-server", "crates/crew", "crates/crewwire-mcp"]
 
 [workspace.package]
-version = "0.3.3-5"
+version = "0.3.3-6"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
